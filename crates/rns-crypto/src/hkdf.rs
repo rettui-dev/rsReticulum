@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use hkdf::Hkdf;
 use sha2::Sha256;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Per RFC 5869, HKDF-SHA256 can emit at most 255 * HashLen = 8160 bytes.
 const MAX_OUTPUT_LENGTH: usize = 255 * 32;
@@ -23,31 +24,36 @@ pub enum HkdfError {
 /// HKDF-SHA256 key derivation (RFC 5869).
 ///
 /// `length` is capped at 8160 bytes. `salt = None` uses 32 zero bytes as
-/// specified by the RFC; `info = None` uses an empty context string.
+/// specified by the RFC; `info = None` uses an empty context string. The
+/// output is wiped when it is dropped.
 pub fn hkdf_sha256(
     length: usize,
     ikm: &[u8],
     salt: Option<&[u8]>,
     info: Option<&[u8]>,
-) -> Result<Vec<u8>, HkdfError> {
+) -> Result<Zeroizing<Vec<u8>>, HkdfError> {
     if length > MAX_OUTPUT_LENGTH {
         return Err(HkdfError::OutputTooLong(length));
     }
 
     let hk = Hkdf::<Sha256>::new(salt, ikm);
-    let mut okm = vec![0u8; length];
+    let mut okm = Zeroizing::new(vec![0u8; length]);
     hk.expand(info.unwrap_or(b""), &mut okm)
         .map_err(|_| HkdfError::ExpansionFailed)?;
     Ok(okm)
 }
 
-/// Derive the 64-byte session key used for RNS link encryption:
-/// `HKDF-SHA256(length=64, ikm=shared_secret, salt=identity_hash, info=None)`.
-pub fn derive_key_64(shared_secret: &[u8], salt: &[u8]) -> Result<[u8; 64], HkdfError> {
-    let okm = hkdf_sha256(64, shared_secret, Some(salt), None)?;
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&okm);
-    Ok(out)
+/// Derive 64 key bytes with the caller-provided salt:
+/// `HKDF-SHA256(length=64, ikm=shared_secret, salt=salt, info=None)`.
+/// Identity encryption passes the identity hash. Link key derivation instead
+/// selects its key length by mode and uses the Link ID as salt.
+/// The key is expanded straight into its return buffer, which is wiped on drop.
+pub fn derive_key_64(shared_secret: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 64]>, HkdfError> {
+    let mut okm = Zeroizing::new([0u8; 64]);
+    Hkdf::<Sha256>::new(Some(salt), shared_secret)
+        .expand(b"", &mut okm[..])
+        .map_err(|_| HkdfError::ExpansionFailed)?;
+    Ok(okm)
 }
 
 #[cfg(test)]
@@ -84,5 +90,12 @@ mod tests {
     fn test_derive_key_64() {
         let key = derive_key_64(b"shared_secret", b"salt_value").unwrap();
         assert_eq!(key.len(), 64);
+        let cases: [(&[u8], &[u8]); 2] = [(b"shared_secret", b"salt_value"), (&[7; 32], &[9; 16])];
+        for (ikm, salt) in cases {
+            assert_eq!(
+                &derive_key_64(ikm, salt).unwrap()[..],
+                &hkdf_sha256(64, ikm, Some(salt), None).unwrap()[..]
+            );
+        }
     }
 }

@@ -4,8 +4,10 @@
 pub mod buffer_stream;
 pub mod config;
 pub mod constants;
+mod deferred_request;
 pub mod destination_resolver;
 pub mod destination_runtime;
+mod inbound_link_packet;
 pub mod interface_factory;
 mod interface_registry;
 pub mod jobs;
@@ -17,7 +19,6 @@ pub mod link_session;
 pub mod platform;
 pub mod probe;
 pub mod remote_management;
-pub mod remote_management_schema;
 pub mod resource_source;
 pub mod reticulum;
 pub mod rncp;
@@ -65,8 +66,9 @@ pub mod prelude {
     pub use rns_interface::rnode::{
         RNodeCapabilityAdmissionError, RNodeCapabilityAdmissionFailureClass, RNodeCapabilityState,
         RNodeConfigurationState, RNodeDetectionState, RNodeFirmwareCompatibility,
-        RNodeObservedRadioState, RNodeRuntimePhase, RNodeRuntimeReason, RNodeRuntimeSnapshot,
-        RNodeSpawnError, RNodeStartupOptions, RNodeTransmitFlowState, RNodeTransportClass,
+        RNodeObservedRadioState, RNodePortFailureClass, RNodeRuntimePhase, RNodeRuntimeReason,
+        RNodeRuntimeSnapshot, RNodeSpawnError, RNodeStartupOptions, RNodeTransmitFlowState,
+        RNodeTransportClass,
     };
     pub use rns_link::link::{CloseReason, ResourceStrategy};
     pub use rns_transport::path_recovery::{

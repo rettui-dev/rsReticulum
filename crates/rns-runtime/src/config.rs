@@ -3,6 +3,9 @@
 //! multiline values, `#` comments outside quotes, and boolean variants
 //! `True`/`Yes`/`On`/`1`.
 
+pub mod ifac;
+pub mod ifac_lock;
+
 use std::collections::HashMap;
 use std::path::Path;
 use thiserror::Error;
@@ -69,6 +72,26 @@ impl ConfigSection {
 
     pub fn get_bool_or(&self, key: &str, default: bool) -> bool {
         self.get_bool(key).unwrap_or(default)
+    }
+
+    /// Whether either `interface_enabled` or `enabled` parses as true. Missing
+    /// or invalid boolean values do not enable an interface; callers that reject
+    /// malformed enable settings must also check `invalid_enable_key`.
+    pub fn interface_enabled(&self) -> bool {
+        self.get_bool("interface_enabled") == Some(true) || self.get_bool("enabled") == Some(true)
+    }
+
+    /// Whether the section sets `interface_enabled` or `enabled` at all.
+    pub fn has_enable_key(&self) -> bool {
+        self.has("interface_enabled") || self.has("enabled")
+    }
+
+    /// The first present enable key that does not parse as a boolean, including
+    /// a list value. Returns `None` when both are absent or valid.
+    pub fn invalid_enable_key(&self) -> Option<&'static str> {
+        ["interface_enabled", "enabled"]
+            .into_iter()
+            .find(|key| self.has(key) && self.get_bool(key).is_none())
     }
 
     pub fn get_int(&self, key: &str) -> Option<i64> {
@@ -161,8 +184,9 @@ impl Config {
         Self::default()
     }
 
-    /// Mirrors Python ConfigObj file loading, including normal OS symlink
-    /// following. Security policy for config paths must be enforced by callers.
+    /// Read and parse a UTF-8 config, then validate the configured remote
+    /// management, blackhole and interface-discovery identity hash lists.
+    /// Normal OS symlink following applies; callers enforce config-path policy.
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path)?;
         let mut config = Self::parse(&content)?;

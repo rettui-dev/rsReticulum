@@ -1,5 +1,9 @@
 # Rust API
 
+This guide describes the 1.4.0 API, published as v1.4.0. For the 1.3.0
+tools and libraries, use the documentation at that tag. The [1.4 migration
+guide](migrations/1.4.md) covers source and configuration changes.
+
 Application code should begin with `rns_runtime::prelude`. It collects the
 runtime handle and the commonly used identity, destination, packet, Link,
 request, Channel, Resource, interface, and shutdown types without wrapping or
@@ -68,6 +72,8 @@ Upstream packet IPC is unauthenticated: successful RPC authenticates the control
 endpoint, not the identity of the packet socket. Selecting a trustworthy matching
 pair remains the application's responsibility. These policies do not move
 AutoInterface's interoperable UDP ports or alter Reticulum wire formats.
+
+The [capacity, IFAC and receipt migration guide](migrations/capacity-and-receipts.md) describes the current 1.4 source boundary, including custom-driver ownership and application-controlled admission.
 
 ## Stability
 

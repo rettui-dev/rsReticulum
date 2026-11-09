@@ -22,8 +22,10 @@ use crate::rnode_capabilities::RNodeRadioAdmission;
 use crate::rnode_capability_preflight::RNodeCapabilityPreflight;
 use crate::rnode_protocol::{
     RNodeProtocolFrame, RNodeProtocolState, RNodeProtocolTarget, RNodeReadiness,
+    RNodeReadinessEvidence,
 };
 use crate::traits::InterfaceId;
+#[cfg(test)]
 use rns_transport::messages::TransportMessage;
 
 const MIN_TRANSFER_TIMEOUT: Duration = Duration::from_millis(1);
@@ -305,6 +307,18 @@ pub(crate) enum UsbReadResult {
 
 pub(crate) trait UsbReaderBackend: Send + 'static {
     fn read(&mut self) -> Result<UsbReadResult, String>;
+}
+
+/// Bulk IN request size: exactly one max-size packet. A longer request stays
+/// open when the device's data ends on a packet boundary without a ZLP, times
+/// out, and usbdevfs then discards everything it had received.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const fn usb_bulk_read_size(max_packet_size: i32) -> i32 {
+    if max_packet_size > 0 && max_packet_size <= 1_024 {
+        max_packet_size
+    } else {
+        64
+    }
 }
 
 pub(crate) enum UsbConnectionCleanup<O> {
@@ -878,6 +892,26 @@ impl UsbInboundState {
         }
     }
 
+    /// The setting this generation's radio definitively rejected.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn definitive_rejection(&self) -> Option<RNodeReadinessEvidence> {
+        self.projection
+            .as_ref()
+            .and_then(|projection| projection.protocol.definitive_rejection())
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn stopped_for_configuration_rejection(&mut self, rejected: RNodeReadinessEvidence) {
+        if let Some(gate) = &self.tx_gate {
+            gate.close();
+        }
+        if let Some(projection) = self.projection.as_mut() {
+            projection
+                .publisher
+                .stopped_for_configuration_rejection(rejected);
+        }
+    }
+
     /// Return the lifecycle publisher after one physical USB generation ends.
     ///
     /// Framing and protocol evidence are intentionally generation-local, but
@@ -906,7 +940,7 @@ pub(crate) async fn forward_usb_read_chunk(
     bytes: &[u8],
     id: InterfaceId,
     received_bytes: &AtomicU64,
-    transport_tx: &mpsc::Sender<TransportMessage>,
+    transport_tx: &rns_transport::messages::InterfaceTransportSender,
     stop_rx: &mut mpsc::Receiver<()>,
 ) -> UsbInboundOutcome {
     forward_usb_read_chunk_inner(
@@ -926,7 +960,7 @@ async fn forward_usb_read_chunk_inner(
     bytes: &[u8],
     id: InterfaceId,
     received_bytes: &AtomicU64,
-    transport_tx: &mpsc::Sender<TransportMessage>,
+    transport_tx: &rns_transport::messages::InterfaceTransportSender,
     stop_rx: &mut mpsc::Receiver<()>,
     deadline: Option<tokio::time::Instant>,
 ) -> UsbInboundOutcome {
@@ -992,7 +1026,7 @@ pub(crate) async fn drain_usb_reader_tail(
     state: &mut UsbInboundState,
     id: InterfaceId,
     received_bytes: &AtomicU64,
-    transport_tx: &mpsc::Sender<TransportMessage>,
+    transport_tx: &rns_transport::messages::InterfaceTransportSender,
     stop_rx: &mut mpsc::Receiver<()>,
     deadline: tokio::time::Instant,
 ) -> UsbReadDrainOutcome {
@@ -1457,7 +1491,7 @@ pub(crate) async fn run_usb_rnode_startup<O: UsbConnectionLifecycle>(
     // admission, without making ROM availability a normal-startup requirement.
     // Preserve only detect/firmware evidence; queued RF echoes, READY permits,
     // DATA and partial framing cannot establish post-init operational readiness.
-    let mut protocol = RNodeProtocolState::new(target);
+    let mut protocol = RNodeProtocolState::with_effective_settings(target);
     let mut deframer = kiss::RawKissDeframer::new();
     let mut observe = |event| -> Result<(), UsbWriteFailure> {
         let UsbIoEvent::Read(bytes) = event else {
@@ -2195,6 +2229,15 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn bulk_reads_request_exactly_one_max_size_packet() {
+        assert_eq!(usb_bulk_read_size(64), 64);
+        assert_eq!(usb_bulk_read_size(512), 512);
+        assert_eq!(usb_bulk_read_size(0), 64);
+        assert_eq!(usb_bulk_read_size(-1), 64);
+        assert_eq!(usb_bulk_read_size(4_096), 64);
+    }
+
     fn usb_candidate(
         device_name: &str,
         vendor_id: u16,
@@ -2577,7 +2620,7 @@ mod tests {
                     &framed_protocol_frames(evidence),
                     1,
                     &AtomicU64::new(0),
-                    &transport,
+                    &crate::traits::test_registered_sender(1, transport.clone()),
                     &mut inbound_stop
                 )
                 .await,
@@ -2907,12 +2950,14 @@ mod tests {
         kiss::frame_with_command_into(rnode::CMD_RESET, &[0xF8], &mut bytes);
         kiss::frame_with_command_into(kiss::CMD_DATA, &[1, 2, 3], &mut bytes);
         let received = AtomicU64::new(0);
+        let bound_transport = crate::traits::test_registered_sender(1, transport.clone());
         let episode_start = tokio::time::Instant::now();
         tokio::time::timeout(USB_PROTOCOL_READINESS_DEADLINE * 2, async {
             tokio::select! {
                 exit = pump => assert_eq!(exit.unwrap(), UsbTxPumpExit::ReadinessTimedOut),
                 result = forward_usb_read_chunk(
-                    &mut inbound, &bytes, 1, &received, &transport, &mut inbound_stop_rx
+                    &mut inbound, &bytes, 1, &received,
+                &bound_transport, &mut inbound_stop_rx
                 ) => panic!("full transport queue cannot conclude before pump expiry: {result:?}"),
             }
         })
@@ -3284,6 +3329,69 @@ mod tests {
             .await;
     }
 
+    /// A cold amplifier board echoes the requested power, then its floor once
+    /// on: the generation must report a terminal rejection and never open TX.
+    #[tokio::test]
+    async fn effective_usb_generation_reports_a_definitive_rejection() {
+        let target = RNodeProtocolTarget::new(915_000_000, 125_000, 7, 5, 2);
+        let (mut publisher, driver) =
+            rnode::new_rnode_driver_observation(rnode::RNodeTransportClass::Usb);
+        publisher.connection_established();
+        let mut inbound = UsbInboundState::projected_with_protocol_state(
+            RNodeProtocolState::with_effective_settings(target),
+            publisher,
+        );
+        let gate = UsbTxGate::new(false, Arc::new(AtomicBool::new(false)));
+        inbound.attach_tx_gate(gate.clone());
+
+        let (_stop_tx, mut stop_rx) = mpsc::channel(1);
+        let (transport_tx, _transport_rx) = mpsc::channel(1);
+        let mut floor = post_radio_on_echoes(target);
+        floor[2] = (rnode::CMD_TXPOWER, vec![13]);
+        assert_eq!(
+            forward_usb_read_chunk(
+                &mut inbound,
+                &framed_protocol_frames(required_protocol_frames(target)),
+                0x88,
+                &AtomicU64::new(0),
+                &crate::traits::test_registered_sender(0x88, transport_tx.clone()),
+                &mut stop_rx,
+            )
+            .await,
+            UsbInboundOutcome::Complete
+        );
+        assert_eq!(inbound.definitive_rejection(), None);
+        assert_eq!(
+            forward_usb_read_chunk(
+                &mut inbound,
+                &framed_protocol_frames(floor),
+                0x88,
+                &AtomicU64::new(0),
+                &crate::traits::test_registered_sender(0x88, transport_tx),
+                &mut stop_rx,
+            )
+            .await,
+            UsbInboundOutcome::Complete
+        );
+        assert_eq!(
+            inbound.definitive_rejection(),
+            Some(RNodeReadinessEvidence::TransmitPower)
+        );
+        assert!(!gate.can_send());
+
+        inbound.stopped_for_configuration_rejection(RNodeReadinessEvidence::TransmitPower);
+        let stopped = driver.snapshot();
+        assert_eq!(stopped.phase, rnode::RNodeRuntimePhase::Stopped);
+        assert_eq!(
+            stopped.reason,
+            Some(rnode::RNodeRuntimeReason::ConfigurationRejected)
+        );
+        assert_eq!(
+            stopped.configuration_rejection,
+            Some(RNodeReadinessEvidence::TransmitPower)
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ordinary_usb_startup_discards_preinit_rf_ready_and_partial_frames() {
         struct PreinitReader(Option<Vec<u8>>);
@@ -3336,6 +3444,7 @@ mod tests {
         for (command, frame) in required_protocol_frames(USB_TEST_TARGET)
             .into_iter()
             .skip(2)
+            .chain(post_radio_on_echoes(USB_TEST_TARGET))
         {
             inbound.project_frame(command, &frame);
         }
@@ -3367,6 +3476,22 @@ mod tests {
             (rnode::CMD_CR, vec![target.coding_rate]),
             (rnode::CMD_TXPOWER, vec![target.tx_power]),
             (rnode::CMD_RADIO_STATE, vec![rnode::RADIO_STATE_ON]),
+        ]
+    }
+
+    /// What RNode firmware echoes for the settings re-asserted after
+    /// `RADIO_STATE_ON` when the hardware uses them as requested.
+    fn post_radio_on_echoes(target: RNodeProtocolTarget) -> [(u8, Vec<u8>); 3] {
+        [
+            (
+                rnode::CMD_FREQUENCY,
+                target.frequency.to_be_bytes().to_vec(),
+            ),
+            (
+                rnode::CMD_BANDWIDTH,
+                target.bandwidth.to_be_bytes().to_vec(),
+            ),
+            (rnode::CMD_TXPOWER, vec![target.tx_power]),
         ]
     }
 
@@ -3784,7 +3909,7 @@ mod tests {
                 &[0xBB, kiss::FEND],
                 0x66,
                 &received,
-                &transport_tx,
+                &crate::traits::test_registered_sender(0x66, transport_tx.clone()),
                 &mut stop_rx,
             )
             .await,
@@ -3796,10 +3921,14 @@ mod tests {
         assert_eq!(
             forward_usb_read_chunk(
                 &mut inbound,
-                &framed_protocol_frames(required_protocol_frames(target)),
+                &framed_protocol_frames(
+                    required_protocol_frames(target)
+                        .into_iter()
+                        .chain(post_radio_on_echoes(target))
+                ),
                 0x66,
                 &received,
-                &transport_tx,
+                &crate::traits::test_registered_sender(0x66, transport_tx.clone()),
                 &mut stop_rx,
             )
             .await,
@@ -3919,8 +4048,12 @@ mod tests {
         let stale_enqueued = Arc::new(AtomicBool::new(false));
         let response = capability_response(0xB8);
         let stale_rf = framed_protocol_frames(required_protocol_frames(target).into_iter().skip(2));
-        let post_init =
-            framed_protocol_frames(required_protocol_frames(target).into_iter().skip(2));
+        let post_init = framed_protocol_frames(
+            required_protocol_frames(target)
+                .into_iter()
+                .skip(2)
+                .chain(post_radio_on_echoes(target)),
+        );
         let reader = SeparateStaleReader {
             writer_calls: calls.clone(),
             capability_reads: response.chunks(512).map(|chunk| chunk.to_vec()).collect(),
@@ -3995,7 +4128,7 @@ mod tests {
                 &bytes,
                 0x77,
                 &AtomicU64::new(0),
-                &transport_tx,
+                &crate::traits::test_registered_sender(0x77, transport_tx.clone()),
                 &mut stop_rx,
             )
             .await,
@@ -4027,7 +4160,7 @@ mod tests {
                     chunk,
                     0x55,
                     &received,
-                    &transport_tx,
+                    &crate::traits::test_registered_sender(0x55, transport_tx.clone()),
                     &mut stop_rx,
                 )
                 .await,
@@ -4042,7 +4175,12 @@ mod tests {
             snapshot.configuration,
             rnode::RNodeConfigurationState::Verified
         );
-        match transport_rx.recv().await.expect("projected packet") {
+        match transport_rx
+            .recv()
+            .await
+            .map(crate::traits::test_event_body)
+            .expect("projected packet")
+        {
             TransportMessage::Inbound(packet) => {
                 assert_eq!(packet.raw.as_ref(), payload);
                 assert_eq!(packet.interface_id, 0x55);
@@ -4077,7 +4215,7 @@ mod tests {
                 &wire,
                 7,
                 &received,
-                &transport_tx,
+                &crate::traits::test_registered_sender(7, transport_tx.clone()),
                 &mut stop_rx,
             )
             .await,
@@ -4104,7 +4242,7 @@ mod tests {
                 &ready_blocked,
                 8,
                 &AtomicU64::new(0),
-                &transport_tx,
+                &crate::traits::test_registered_sender(8, transport_tx.clone()),
                 &mut stop_rx,
             )
             .await,
@@ -4146,7 +4284,7 @@ mod tests {
                 &mut inbound,
                 9,
                 &AtomicU64::new(0),
-                &transport_tx,
+                &crate::traits::test_registered_sender(9, transport_tx.clone()),
                 &mut stop_rx,
                 tokio::time::Instant::now() + Duration::from_secs(1),
             )
@@ -4212,7 +4350,7 @@ mod tests {
                 &late_detect,
                 10,
                 &AtomicU64::new(0),
-                &transport_tx,
+                &crate::traits::test_registered_sender(10, transport_tx.clone()),
                 &mut stop_rx,
             )
             .await,
@@ -4656,7 +4794,7 @@ mod tests {
                 &kiss::frame(&[1, 2, 3]),
                 1,
                 &AtomicU64::new(0),
-                &forward_transport,
+                &crate::traits::test_registered_sender(1, forward_transport.clone()),
                 &mut forward_stop_rx,
             )
             .await
@@ -4836,7 +4974,7 @@ mod tests {
                     &kiss::frame(&[1, 3, 5]),
                     2,
                     &AtomicU64::new(0),
-                    &transport_tx,
+                    &crate::traits::test_registered_sender(2, transport_tx.clone()),
                     &mut stop_rx,
                 ),
             )
@@ -4845,7 +4983,10 @@ mod tests {
             UsbInboundOutcome::Complete
         );
         assert!(matches!(
-            transport_rx.recv().await,
+            transport_rx
+                .recv()
+                .await
+                .map(crate::traits::test_event_body),
             Some(TransportMessage::Inbound(_))
         ));
 
@@ -4890,14 +5031,19 @@ mod tests {
                 &mut inbound,
                 77,
                 &received,
-                &transport_tx,
+                &crate::traits::test_registered_sender(77, transport_tx.clone()),
                 &mut stop_rx,
                 tokio::time::Instant::now() + Duration::from_secs(1),
             )
             .await,
             UsbReadDrainOutcome::Drained
         );
-        match transport_rx.recv().await.expect("forwarded packet") {
+        match transport_rx
+            .recv()
+            .await
+            .map(crate::traits::test_event_body)
+            .expect("forwarded packet")
+        {
             TransportMessage::Inbound(packet) => {
                 assert_eq!(packet.raw.as_ref(), payload);
                 assert_eq!(packet.interface_id, 77);
@@ -4914,7 +5060,7 @@ mod tests {
                 &kiss::frame(&second_payload),
                 77,
                 &received,
-                &transport_tx,
+                &crate::traits::test_registered_sender(77, transport_tx.clone()),
                 &mut stop_rx,
             )
             .await,
@@ -4962,7 +5108,7 @@ mod tests {
                 &mut UsbInboundState::new(),
                 77,
                 &received,
-                &transport_tx,
+                &crate::traits::test_registered_sender(77, transport_tx.clone()),
                 &mut stop_rx,
                 deadline,
             )
@@ -5124,7 +5270,7 @@ mod tests {
                                 &bytes,
                                 91,
                                 &received,
-                                &transport_tx,
+                                &crate::traits::test_registered_sender(91, transport_tx.clone()),
                                 &mut stop_rx,
                             )
                             .await,
@@ -5139,7 +5285,7 @@ mod tests {
                                 &mut inbound,
                                 91,
                                 &received,
-                                &transport_tx,
+                                &crate::traits::test_registered_sender(91, transport_tx.clone()),
                                 &mut stop_rx,
                                 tokio::time::Instant::now() + Duration::from_secs(1),
                             )
@@ -5155,7 +5301,12 @@ mod tests {
         .await
         .expect("simultaneous completion did not settle");
 
-        match transport_rx.recv().await.expect("forwarded reader tail") {
+        match transport_rx
+            .recv()
+            .await
+            .map(crate::traits::test_event_body)
+            .expect("forwarded reader tail")
+        {
             TransportMessage::Inbound(packet) => assert_eq!(packet.raw.as_ref(), [7, 8, 9]),
             _ => panic!("unexpected transport message"),
         }
@@ -5188,7 +5339,7 @@ mod tests {
                 &mut UsbInboundState::new(),
                 9,
                 &received,
-                &transport_tx,
+                &crate::traits::test_registered_sender(9, transport_tx.clone()),
                 &mut stop_rx,
                 tokio::time::Instant::now() + Duration::from_secs(1),
             )

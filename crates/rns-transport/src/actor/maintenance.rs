@@ -45,6 +45,9 @@ impl TransportActor {
             self.cull_stale_tunnel_paths(now);
             self.cull_path_interface_suppressions(now);
             self.cull_local_link_route_attempts(now);
+            // A persisted path whose interface never returns expires too.
+            self.pending_path_entries
+                .retain(|entry| entry.expires > now);
 
             // Drop entries pointing to interfaces that have gone away —
             // those routes could never be used anyway.
@@ -500,13 +503,27 @@ impl TransportActor {
                 if let Some(entry) = self.interfaces.get(&iface_id)
                     && let Some(background) = crate::background_egress::lookup(&entry.tx)
                 {
+                    if !entry.accepts_clear_packet(raw.len()) {
+                        self.interfaces
+                            .get_mut(&iface_id)
+                            .expect("existing interface")
+                            .announce_queue
+                            .remove(idx);
+                        continue;
+                    }
                     let bytes = if let Some(key) = &entry.ifac_key {
-                        Bytes::from(crate::ifac::ifac_sign(&raw, key, entry.ifac_size))
+                        let Ok(wire) = crate::ifac::try_ifac_sign(&raw, key, entry.ifac_size)
+                        else {
+                            continue;
+                        };
+                        Bytes::from(wire)
                     } else {
                         raw.clone()
                     };
                     let expires = entry.announce_queue[idx].time + QUEUED_ANNOUNCE_LIFE;
-                    if let Some(receipt) = background.try_offer(bytes, expires, now) {
+                    if let Some(receipt) =
+                        background.try_offer_owned(bytes, expires, now, entry.owner.clone())
+                    {
                         self.announce_pressure.offered += 1;
                         self.offered_announces.insert(
                             iface_id,
@@ -521,7 +538,7 @@ impl TransportActor {
                                 policy: (
                                     entry.bitrate,
                                     entry.announce_cap.to_bits(),
-                                    entry.ifac_key,
+                                    entry.ifac_key.clone(),
                                     entry.ifac_size,
                                 ),
                                 receipt,
@@ -573,13 +590,7 @@ impl TransportActor {
                     "releasing held announce"
                 );
 
-                self.on_inbound(crate::messages::InboundPacket {
-                    raw: announce.raw,
-                    interface_id: announce.receiving_interface_id,
-                    rssi: None,
-                    snr: None,
-                    q: None,
-                });
+                self.on_released_announce(announce);
             }
         }
     }
@@ -679,49 +690,13 @@ impl TransportActor {
         }
     }
 
-    /// On interface drop: remove tunnel-bound paths and re-announce the
-    /// affected local destinations on remaining interfaces.
+    /// On interface drop the interface names no tunnel, and the tunnels
+    /// bound to it keep their paths for their next synthesis.
     pub(super) fn void_tunnel_interface(&mut self, interface_id: InterfaceId) {
-        let mut voided_destinations: Vec<[u8; 16]> = Vec::new();
-
-        let tunnel_ids: Vec<[u8; 32]> = self
-            .tunnel_table
-            .iter()
-            .filter(|(_, entry)| entry.interface_id == interface_id)
-            .map(|(id, _)| *id)
-            .collect();
-
-        for tunnel_id in &tunnel_ids {
-            if let Some(tunnel) = self.tunnel_table.get(tunnel_id) {
-                for dest_hash in tunnel.tunnel_paths.keys() {
-                    voided_destinations.push(*dest_hash);
-                    self.path_table.remove(dest_hash);
-                    self.state_dirty = true;
-                }
-            }
-            if let Some(tunnel) = self.tunnel_table.get_mut(tunnel_id) {
-                // Sentinel 0 marks the tunnel as bound to no interface until
-                // a fresh synthesis arrives and rebinds it.
-                tunnel.interface_id = 0;
-                debug!(
-                    tunnel_id = hex::encode(&tunnel_id[..16]),
-                    "voided tunnel interface"
-                );
-            }
-        }
-
-        for dest_hash in &voided_destinations {
-            if self.local_destinations.contains(dest_hash)
-                && let Some(tx) = self.destination_channels.get(dest_hash)
-                && let Err(e) =
-                    tx.try_send(crate::link_messages::DestinationEvent::AnnounceRequested(
-                        crate::link_messages::AnnounceRequest::normal(String::new()),
-                    ))
-            {
-                self.channel_drops += 1;
-                warn!(dest = hex::encode(dest_hash), drops = self.channel_drops, err = %e,
-                                "failed to send re-announce after tunnel void (channel full)");
-            }
+        let voided = self.tunnel_table.void_interface(interface_id);
+        if voided > 0 {
+            debug!(interface_id, voided, "voided tunnel interface");
+            self.state_dirty = true;
         }
     }
 }

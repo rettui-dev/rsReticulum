@@ -1,5 +1,10 @@
-//! USB serial RNode over Android USB-C OTG via JNI to `UsbManager`. 115200 8N1.
+//! RNode over Android USB host access through JNI to `UsbManager`. The
+//! driver supports a single CDC-ACM function or CP2102-compatible USB UART
+//! (`10c4:ea60`), with bulk IN and OUT endpoints on the same data interface.
+//! Setup requires successful 8N1 configuration and matched DTR/RTS assertion,
+//! defaulting to 115200 baud; enumeration alone does not establish compatibility.
 
+use rns_transport::messages::{InterfacePacketCapacity, InterfaceTransportSender};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,7 +20,10 @@ use crate::android_usb_lifecycle::{
     UsbReadDrainOutcome, UsbReadResult, UsbReaderBackend, UsbShutdownReport, UsbTransferError,
     UsbTxGate, UsbTxPumpExit, UsbWriterBackend, drain_usb_reader_tail, forward_usb_read_chunk,
     resolve_usb_device, run_usb_rnode_capability_startup, run_usb_rnode_startup, run_usb_tx_pump,
-    spawn_owned_usb_io,
+    spawn_owned_usb_io, usb_bulk_read_size,
+};
+use crate::android_usb_setup::{
+    UsbEndpointDescriptor, UsbInterfaceDescriptor, configure_serial_port, select_serial_port,
 };
 #[cfg(test)]
 use crate::kiss;
@@ -42,7 +50,9 @@ const USB_DETACH_ACK_DEADLINE: Duration = Duration::from_millis(500);
 const USB_WORKER_JOIN_DEADLINE: Duration = Duration::from_millis(1_250);
 const USB_RECONNECT_DELAY: Duration = Duration::from_secs(rnode::RECONNECT_WAIT);
 
-/// USB VIDs of serial chipsets commonly used by RNode hardware.
+/// Vendor-ID allowlist used to filter and label enumerated USB devices.
+/// This is an enumeration inventory, not a driver compatibility promise.
+/// Connection requires CDC-ACM or supported CP210x setup and RNode protocol.
 pub const KNOWN_VIDS: &[(u16, &str)] = &[
     (0x0403, "FTDI"),
     (0x10C4, "Silicon Labs CP210x"),
@@ -156,9 +166,9 @@ pub fn stop_android_usb_rnode_interface(id: InterfaceId) {
     let _ = request_android_usb_rnode_stop(id);
 }
 
-/// Request stop and wait until the JNI workers have joined and Java ownership
-/// is either safely closed or explicitly quarantined. Idempotent; unknown ids
-/// have already left the interface registry.
+/// Request stop and wait for the owner's shutdown report. A successful result
+/// means workers joined and ownership closed; unresolved ownership is
+/// quarantined and reported as an error. Unknown IDs return `Ok(())`.
 pub async fn stop_android_usb_rnode_interface_and_wait(id: InterfaceId) -> Result<(), String> {
     let Some(mut stop_handle) = request_android_usb_rnode_stop(id) else {
         return Ok(());
@@ -238,9 +248,11 @@ pub struct AndroidUsbConfig {
     pub mode: InterfaceMode,
     /// Gate each TX on the radio's CMD_READY. Python default: off.
     pub flow_control: bool,
-    /// Short-term airtime cap, percent (0.0..=100.0). `None` = unlimited.
+    /// Short-term airtime cap, percent (0.0..=100.0). `None` sends no command
+    /// and leaves the device's corresponding setting unchanged.
     pub st_alock: Option<f32>,
-    /// Long-term airtime cap, percent (0.0..=100.0). `None` = unlimited.
+    /// Long-term airtime cap, percent (0.0..=100.0). `None` sends no command
+    /// and leaves the device's corresponding setting unchanged.
     pub lt_alock: Option<f32>,
     /// Station-ID beacon: seconds between IDs, sent only after data TX.
     pub id_interval: Option<u64>,
@@ -568,10 +580,8 @@ pub async fn resolve_android_usb_device_selector(
 }
 
 /// Return whether Android has already granted this app access to `device_name`.
-///
-/// This is deliberately a probe only. Android permission prompts are owned by
-/// the Activity bridge because JNI cannot safely create the required
-/// `PendingIntent`/`BroadcastReceiver` interaction here.
+/// This is a permission probe and never opens a prompt. The embedding Activity
+/// bridge is responsible for requesting access.
 pub async fn has_usb_permission(device_name: &str) -> Result<bool, String> {
     let dev_name = device_name.to_string();
     tokio::task::spawn_blocking(move || {
@@ -643,10 +653,16 @@ fn jni_failure(env: &jni::JNIEnv, context: &str, error: impl std::fmt::Display) 
     format!("{context}: {error}")
 }
 
+fn usb_int_property(env: &jni::JNIEnv, object: JObject<'_>, method: &str) -> Result<i32, String> {
+    env.call_method(object, method, "()I", &[])
+        .map_err(|error| jni_failure(env, method, error))?
+        .i()
+        .map_err(|error| jni_failure(env, method, error))
+}
+
 struct JniUsbConnectionOwner {
     connection: Option<GlobalRef>,
-    data_interface: Option<GlobalRef>,
-    interface_claimed: bool,
+    claimed_interfaces: Vec<GlobalRef>,
     device_name: String,
     lease_phase: JniUsbLeasePhase,
     attached: Arc<AtomicBool>,
@@ -663,6 +679,7 @@ struct JniUsbReader {
     device_name: String,
     attached: Arc<AtomicBool>,
     idle_polls: u8,
+    read_size: i32,
 }
 
 struct PendingAndroidUsbOpen {
@@ -757,8 +774,9 @@ fn unregister_android_usb_presence(device_name: &str, attached: &Arc<AtomicBool>
     }
 }
 
-/// Invalidate the exact active physical generation from Android's USB detach
-/// broadcast. Unknown and stale device paths are harmless no-ops.
+/// Mark the currently registered connection for `device_name` as detached
+/// and wake reconnect loops. Unknown paths are ignored. Selection uses the
+/// path alone; callers must supply the current detach notification.
 pub fn notify_android_usb_device_detached(device_name: &str) {
     if let Some(attached) = android_usb_presence_registry()
         .lock()
@@ -838,13 +856,13 @@ fn drop_worker_global_refs_attached(
 ) {
     let connection = connection.take();
     let endpoint = endpoint.take();
-    if let Some(vm) = JAVA_VM.get() {
-        if let Ok(env) = vm.attach_current_thread() {
-            drop(endpoint);
-            drop(connection);
-            drop(env);
-            return;
-        }
+    if let Some(vm) = JAVA_VM.get()
+        && let Ok(env) = vm.attach_current_thread()
+    {
+        drop(endpoint);
+        drop(connection);
+        drop(env);
+        return;
     }
     drop(endpoint);
     drop(connection);
@@ -918,8 +936,8 @@ impl UsbReaderBackend for JniUsbReader {
         if !self.attached.load(Ordering::Acquire) {
             return Err("Android USB device detached".into());
         }
+        let read_size = self.read_size;
         with_env(|env| {
-            const READ_SIZE: i32 = 1_024;
             let connection = self
                 .connection
                 .as_ref()
@@ -929,7 +947,7 @@ impl UsbReaderBackend for JniUsbReader {
                 .as_ref()
                 .ok_or("USB reader endpoint already released")?;
             let buffer = env
-                .new_byte_array(READ_SIZE)
+                .new_byte_array(read_size)
                 .map_err(|error| jni_failure(env, "USB read buffer allocation", error))?;
             let value = env
                 .call_method(
@@ -939,7 +957,7 @@ impl UsbReaderBackend for JniUsbReader {
                     &[
                         JValue::Object(endpoint.as_obj()),
                         JValue::Object(buffer.into()),
-                        JValue::Int(READ_SIZE),
+                        JValue::Int(read_size),
                         JValue::Int(USB_READ_TIMEOUT_MS),
                     ],
                 )
@@ -991,9 +1009,9 @@ impl UsbReaderBackend for JniUsbReader {
                 return Ok(UsbReadResult::Idle);
             }
             self.idle_polls = 0;
-            if read > READ_SIZE {
+            if read > read_size {
                 return Err(format!(
-                    "USB bulk read returned invalid length {read} (capacity {READ_SIZE})"
+                    "USB bulk read returned invalid length {read} (capacity {read_size})"
                 ));
             }
             let bytes = env
@@ -1033,30 +1051,34 @@ impl UsbConnectionLifecycle for JniUsbConnectionOwner {
                 close_connection: error,
             };
         };
-        let release_interface = if self.interface_claimed {
-            match self.data_interface.as_ref() {
-                Some(data_interface) => env
-                    .call_method(
-                        connection.as_obj(),
-                        "releaseInterface",
-                        "(Landroid/hardware/usb/UsbInterface;)Z",
-                        &[JValue::Object(data_interface.as_obj())],
-                    )
-                    .map_err(|error| jni_failure(&env, "releaseInterface", error))
-                    .and_then(|value| {
-                        value
-                            .z()
-                            .map_err(|error| jni_failure(&env, "releaseInterface result", error))
-                    })
-                    .and_then(|released| {
-                        released
-                            .then_some(())
-                            .ok_or_else(|| "Java releaseInterface returned false".into())
-                    }),
-                None => Err("claimed USB interface reference is missing".into()),
+        let mut release_errors = Vec::new();
+        for interface in self.claimed_interfaces.iter().rev() {
+            let release = env
+                .call_method(
+                    connection.as_obj(),
+                    "releaseInterface",
+                    "(Landroid/hardware/usb/UsbInterface;)Z",
+                    &[JValue::Object(interface.as_obj())],
+                )
+                .map_err(|error| jni_failure(&env, "releaseInterface", error))
+                .and_then(|value| {
+                    value
+                        .z()
+                        .map_err(|error| jni_failure(&env, "releaseInterface result", error))
+                })
+                .and_then(|released| {
+                    released
+                        .then_some(())
+                        .ok_or_else(|| "Java releaseInterface returned false".to_string())
+                });
+            if let Err(error) = release {
+                release_errors.push(error);
             }
-        } else {
+        }
+        let release_interface = if release_errors.is_empty() {
             Ok(())
+        } else {
+            Err(release_errors.join("; "))
         };
         // close is unconditional, including releaseInterface(false/error).
         let close_connection = env
@@ -1097,9 +1119,9 @@ impl UsbConnectionLifecycle for JniUsbConnectionOwner {
         // The joined workers have already dropped their temporary refs. Only
         // a proven close releases the canonical refs, and does so while this
         // cleanup thread is still JNI-attached.
-        let data_interface = self.data_interface.take();
+        let interfaces = std::mem::take(&mut self.claimed_interfaces);
         let connection = self.connection.take();
-        drop(data_interface);
+        drop(interfaces);
         drop(connection);
         drop(env);
         UsbConnectionCleanup::Closed { release_interface }
@@ -1214,24 +1236,18 @@ fn open_usb_serial_attached(
         let attached = Arc::new(AtomicBool::new(true));
         let mut owner = JniUsbConnectionOwner {
             connection: Some(connection_ref),
-            data_interface: None,
-            interface_claimed: false,
+            claimed_interfaces: Vec::new(),
             device_name: dev_name.to_string(),
             lease_phase: JniUsbLeasePhase::Opening,
             attached: attached.clone(),
         };
 
-        let setup = (|| -> Result<(GlobalRef, GlobalRef), String> {
-            // CDC-Data (0x0A) or vendor-specific (0xFF), with a matched
-            // IN/OUT endpoint pair from one interface.
-            let iface_count = env
-                .call_method(device, "getInterfaceCount", "()I", &[])
-                .map_err(|error| jni_failure(env, "getInterfaceCount", error))?
-                .i()
-                .map_err(|error| jni_failure(env, "USB interface count", error))?;
-            let mut data_iface = JObject::null();
-            let mut ep_in = JObject::null();
-            let mut ep_out = JObject::null();
+        let setup = (|| -> Result<(GlobalRef, GlobalRef, i32), String> {
+            let vendor_id = usb_int_property(env, device, "getVendorId")?;
+            let product_id = usb_int_property(env, device, "getProductId")?;
+            let iface_count = usb_int_property(env, device, "getInterfaceCount")?;
+            let mut interfaces = Vec::new();
+            let mut descriptors = Vec::new();
             for interface_index in 0..iface_count {
                 let interface = env
                     .call_method(
@@ -1243,22 +1259,13 @@ fn open_usb_serial_attached(
                     .map_err(|error| jni_failure(env, "getInterface", error))?
                     .l()
                     .map_err(|error| jni_failure(env, "USB interface object", error))?;
-                let class = env
-                    .call_method(interface, "getInterfaceClass", "()I", &[])
-                    .map_err(|error| jni_failure(env, "getInterfaceClass", error))?
-                    .i()
-                    .map_err(|error| jni_failure(env, "USB interface class", error))?;
-                if class != 0x0A && class != 0xFF {
-                    continue;
-                }
-
-                let endpoint_count = env
-                    .call_method(interface, "getEndpointCount", "()I", &[])
-                    .map_err(|error| jni_failure(env, "getEndpointCount", error))?
-                    .i()
-                    .map_err(|error| jni_failure(env, "USB endpoint count", error))?;
-                let mut candidate_in = JObject::null();
-                let mut candidate_out = JObject::null();
+                let number = u16::try_from(usb_int_property(env, interface, "getId")?)
+                    .map_err(|_| "Invalid USB interface number".to_string())?;
+                let alternate_setting = usb_int_property(env, interface, "getAlternateSetting")?;
+                let class = usb_int_property(env, interface, "getInterfaceClass")?;
+                let subclass = usb_int_property(env, interface, "getInterfaceSubclass")?;
+                let endpoint_count = usb_int_property(env, interface, "getEndpointCount")?;
+                let mut endpoints = Vec::new();
                 for endpoint_index in 0..endpoint_count {
                     let endpoint = env
                         .call_method(
@@ -1270,79 +1277,109 @@ fn open_usb_serial_attached(
                         .map_err(|error| jni_failure(env, "getEndpoint", error))?
                         .l()
                         .map_err(|error| jni_failure(env, "USB endpoint object", error))?;
-                    let direction = env
-                        .call_method(endpoint, "getDirection", "()I", &[])
-                        .map_err(|error| jni_failure(env, "getEndpointDirection", error))?
-                        .i()
-                        .map_err(|error| jni_failure(env, "USB endpoint direction", error))?;
-                    if direction == 0x80 {
-                        candidate_in = endpoint;
-                    } else {
-                        candidate_out = endpoint;
-                    }
+                    endpoints.push(UsbEndpointDescriptor {
+                        direction: usb_int_property(env, endpoint, "getDirection")?,
+                        transfer_type: usb_int_property(env, endpoint, "getType")?,
+                    });
+                    env.delete_local_ref(endpoint).map_err(|error| {
+                        jni_failure(env, "USB descriptor endpoint release", error)
+                    })?;
                 }
-                if !candidate_in.is_null() && !candidate_out.is_null() {
-                    data_iface = interface;
-                    ep_in = candidate_in;
-                    ep_out = candidate_out;
-                    break;
-                }
+                interfaces.push(interface);
+                descriptors.push(UsbInterfaceDescriptor {
+                    number,
+                    alternate_setting,
+                    class,
+                    subclass,
+                    endpoints,
+                });
             }
-            if data_iface.is_null() {
-                return Err("No CDC-ACM interface found".into());
+            let port = select_serial_port(vendor_id, product_id, &descriptors)?;
+            // CDC control and data claims belong to the same cleanup owner.
+            // A partial claim or setup failure closes this whole connection.
+            for index in [
+                Some(port.control_interface),
+                (port.data_interface != port.control_interface).then_some(port.data_interface),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let interface = interfaces[index];
+                let reference = env
+                    .new_global_ref(interface)
+                    .map_err(|error| jni_failure(env, "USB interface global reference", error))?;
+                let claimed = env
+                    .call_method(
+                        connection,
+                        "claimInterface",
+                        "(Landroid/hardware/usb/UsbInterface;Z)Z",
+                        &[JValue::Object(interface), JValue::Bool(1)],
+                    )
+                    .map_err(|error| jni_failure(env, "claimInterface", error))?
+                    .z()
+                    .map_err(|error| jni_failure(env, "claimInterface result", error))?;
+                if !claimed {
+                    return Err("Java claimInterface returned false".into());
+                }
+                owner.claimed_interfaces.push(reference);
             }
 
-            owner.data_interface = Some(
-                env.new_global_ref(data_iface)
-                    .map_err(|error| jni_failure(env, "USB interface global reference", error))?,
-            );
-            let claimed = env
-                .call_method(
-                    connection,
-                    "claimInterface",
-                    "(Landroid/hardware/usb/UsbInterface;Z)Z",
-                    &[JValue::Object(data_iface), JValue::Bool(1)],
-                )
-                .map_err(|error| jni_failure(env, "claimInterface", error))?
-                .z()
-                .map_err(|error| jni_failure(env, "claimInterface result", error))?;
-            if !claimed {
-                return Err("Java claimInterface returned false".into());
-            }
-            owner.interface_claimed = true;
-
-            // CDC SET_LINE_CODING remains best-effort for vendor chipsets.
-            let mut line_coding = [0u8; 7];
-            line_coding[0..4].copy_from_slice(&baud_rate.to_le_bytes());
-            line_coding[6] = 8;
-            if let Ok(line_coding_array) = env.byte_array_from_slice(&line_coding) {
-                let _ = env.call_method(
+            configure_serial_port(&port, baud_rate, |request| {
+                let payload = env
+                    .byte_array_from_slice(request.payload)
+                    .map_err(|error| jni_failure(env, "USB setup payload", error))?;
+                env.call_method(
                     connection,
                     "controlTransfer",
                     "(IIII[BII)I",
                     &[
-                        JValue::Int(0x21),
-                        JValue::Int(0x20),
-                        JValue::Int(0),
-                        JValue::Int(0),
-                        JValue::Object(line_coding_array.into()),
-                        JValue::Int(7),
+                        JValue::Int(i32::from(request.request_type)),
+                        JValue::Int(i32::from(request.request)),
+                        JValue::Int(i32::from(request.value)),
+                        JValue::Int(i32::from(request.index)),
+                        JValue::Object(payload.into()),
+                        JValue::Int(request.payload.len() as i32),
                         JValue::Int(USB_WRITE_TIMEOUT_MS),
                     ],
-                );
-            }
-            clear_pending_jni_exception(env);
+                )
+                .map_err(|error| jni_failure(env, "USB serial controlTransfer", error))?
+                .i()
+                .map_err(|error| jni_failure(env, "USB serial controlTransfer result", error))
+            })?;
 
+            let endpoint_at = |index: usize| {
+                env.call_method(
+                    interfaces[port.data_interface],
+                    "getEndpoint",
+                    "(I)Landroid/hardware/usb/UsbEndpoint;",
+                    &[JValue::Int(index as i32)],
+                )
+                .map_err(|error| jni_failure(env, "getEndpoint", error))?
+                .l()
+                .map_err(|error| jni_failure(env, "USB selected endpoint", error))
+            };
+            let ep_in = endpoint_at(port.input_endpoint)?;
+            let ep_out = endpoint_at(port.output_endpoint)?;
+
+            let max_packet_size = env
+                .call_method(ep_in, "getMaxPacketSize", "()I", &[])
+                .map_err(|error| jni_failure(env, "getMaxPacketSize", error))?
+                .i()
+                .map_err(|error| jni_failure(env, "USB endpoint packet size", error))?;
             let input_endpoint = env
                 .new_global_ref(ep_in)
                 .map_err(|error| jni_failure(env, "USB input endpoint global reference", error))?;
             let output_endpoint = env
                 .new_global_ref(ep_out)
                 .map_err(|error| jni_failure(env, "USB output endpoint global reference", error))?;
-            Ok((input_endpoint, output_endpoint))
+            Ok((
+                input_endpoint,
+                output_endpoint,
+                usb_bulk_read_size(max_packet_size),
+            ))
         })();
 
-        let (input_endpoint, output_endpoint) = match setup {
+        let (input_endpoint, output_endpoint, read_size) = match setup {
             Ok(endpoints) => endpoints,
             Err(error) => return Err(cleanup_failed_android_usb_open(owner, error)),
         };
@@ -1371,6 +1408,7 @@ fn open_usb_serial_attached(
                 device_name: dev_name.to_string(),
                 attached,
                 idle_polls: 0,
+                read_size,
             },
         ))
     });
@@ -1383,8 +1421,8 @@ fn open_usb_serial_attached(
     result
 }
 
-/// Open the device and claim its CDC data interface. The returned owner is the
-/// only component allowed to release the interface and close the connection;
+/// Open the device, claim its serial interfaces, and configure its USB UART.
+/// The returned owner alone releases those interfaces and closes the connection;
 /// its read/write workers hold temporary global references only until joined.
 async fn open_usb_serial(
     device_name: &str,
@@ -1597,6 +1635,8 @@ pub async fn spawn_android_usb_rnode_interface_with_driver_and_options(
     transport_tx: mpsc::Sender<TransportMessage>,
     options: RNodeStartupOptions,
 ) -> Result<SpawnedRNodeInterface, RNodeSpawnError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     config.validate_device_selector()?;
     config.validate().map_err(|error| {
         InterfaceError::SendFailed(format!("rnode config {}: {error}", error.field()))
@@ -1750,6 +1790,7 @@ pub async fn spawn_android_usb_rnode_interface_with_driver_and_options(
             let mut stop_requested = false;
             let mut drain_reader_tail = false;
             let mut terminal_reason = RNodeRuntimeReason::ConnectionLost;
+            let mut configuration_rejected = None;
 
             loop {
                 tokio::select! {
@@ -1853,7 +1894,21 @@ pub async fn spawn_android_usb_rnode_interface_with_driver_and_options(
                                     outcome = forwarding => outcome,
                                 };
                                 match outcome {
-                                    UsbInboundOutcome::Complete => {}
+                                    UsbInboundOutcome::Complete => {
+                                        // Retrying settings the radio cannot use
+                                        // only fails again; shutdown detaches it.
+                                        if let Some(rejected) = inbound.definitive_rejection() {
+                                            tracing::warn!(
+                                                name = %read_name,
+                                                rejected = ?rejected,
+                                                "Android USB RNode rejected the configured settings"
+                                            );
+                                            configuration_rejected = Some(rejected);
+                                            terminal_reason =
+                                                RNodeRuntimeReason::ConfigurationRejected;
+                                            break;
+                                        }
+                                    }
                                     UsbInboundOutcome::StopRequested => {
                                         stop_requested = true;
                                         terminal_reason = RNodeRuntimeReason::StopRequested;
@@ -1927,6 +1982,7 @@ pub async fn spawn_android_usb_rnode_interface_with_driver_and_options(
                     terminal_reason,
                     RNodeRuntimeReason::TransportConsumerClosed
                         | RNodeRuntimeReason::DriverTerminated
+                        | RNodeRuntimeReason::ConfigurationRejected
                 );
             if terminal {
                 inbound.shutting_down(terminal_reason);
@@ -1956,7 +2012,10 @@ pub async fn spawn_android_usb_rnode_interface_with_driver_and_options(
             online_task.store(false, Ordering::SeqCst);
 
             if terminal {
-                inbound.stopped(terminal_reason);
+                match configuration_rejected {
+                    Some(rejected) => inbound.stopped_for_configuration_rejection(rejected),
+                    None => inbound.stopped(terminal_reason),
+                }
                 shutdown_status_tx.send_replace(AndroidUsbShutdownStatus::Complete(report));
                 return;
             }
@@ -2003,6 +2062,8 @@ pub async fn spawn_android_usb_rnode_interface_with_driver_and_options(
     );
     let interface = InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(500, 508, false),
         parent_id: None,
         name,
         mode: config.mode,
@@ -2024,10 +2085,9 @@ pub async fn spawn_android_usb_rnode_interface_with_driver_and_options(
     Ok(SpawnedRNodeInterface { interface, driver })
 }
 
-/// Push an already-KISS-framed control frame through the raw USB writer,
-/// bypassing the transport CMD_DATA wrapper. The canonical caller is the
-/// BLE→serial handoff, which sends `[FEND, CMD_BT_CTRL, 0x00, FEND]` to turn
-/// off the RNode's BT radio before the USB link takes over.
+/// Enqueue an already-KISS-framed control message on the supplied raw USB
+/// writer channel, bypassing the transport CMD_DATA wrapper. Success confirms
+/// queue admission, not device receipt or execution.
 pub async fn send_raw_frame(
     writer: &mpsc::Sender<Vec<u8>>,
     frame: Vec<u8>,

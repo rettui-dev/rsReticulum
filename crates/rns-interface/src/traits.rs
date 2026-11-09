@@ -6,8 +6,10 @@ use tokio::sync::mpsc;
 
 pub type InterfaceId = u64;
 
-/// Handle returned by every `spawn_*`: write channel, status flag, and read task.
+/// Common transport handle: write channel, status flag, and read task.
 pub struct InterfaceHandle {
+    pub owner: rns_transport::messages::InterfaceOwner,
+    pub packet_capacity: rns_transport::messages::InterfacePacketCapacity,
     pub id: InterfaceId,
     /// Parent interface for dynamically spawned children such as accepted TCP,
     /// Backbone or I2P peers.
@@ -20,9 +22,7 @@ pub struct InterfaceHandle {
     pub online: Arc<AtomicBool>,
     pub rxb: Option<Arc<AtomicU64>>,
     pub txb: Option<Arc<AtomicU64>>,
-    /// Optional live aggregate inspection source carried into the transport
-    /// actor. This field intentionally makes pre-freeze struct literals update
-    /// explicitly so new interface drivers choose whether they expose stats.
+    /// Optional live aggregate inspection source carried into the transport actor.
     pub inspection: Option<rns_transport::messages::InterfaceInspectionSource>,
     pub tx: mpsc::Sender<Bytes>,
     pub read_task: tokio::task::JoinHandle<()>,
@@ -50,7 +50,68 @@ pub(crate) async fn handoff_accepted_interface(
     }
 }
 
-/// Interface operating mode. Byte values are on-wire constants.
+/// The transport identity a client signs its tunnel syntheses with (Python
+/// `Transport.identity`). Debug shows only its hash.
+#[derive(Clone)]
+pub struct TunnelIdentity(pub Arc<rns_identity::identity::Identity>);
+
+impl TunnelIdentity {
+    /// Build a fresh synthesis using `python_name` as the Python-compatible
+    /// interface name. Returns `None` when the identity cannot sign.
+    pub fn synthesis(&self, python_name: &str) -> Option<Bytes> {
+        rns_transport::tunnel::build_tunnel_synthesis_packet(
+            &self.0,
+            rns_transport::tunnel::interface_hash(python_name),
+        )
+        .map(Bytes::from)
+    }
+}
+
+impl std::fmt::Debug for TunnelIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TunnelIdentity")
+            .field(&hex::encode(self.0.hash))
+            .finish()
+    }
+}
+
+/// A host as Python's interface `str()` renders it: IPv6 in brackets.
+pub(crate) fn python_host(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.contains(':') {
+        format!("[{host}]").into()
+    } else {
+        host.into()
+    }
+}
+
+/// Start a client connection as Python does: traffic queued during an outage
+/// is dropped (TCPInterface.py:314-315), then the connection's synthesis is
+/// queued, and only then does the interface report online.
+pub(crate) async fn open_client_connection(
+    outbound: &tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
+    after_outage: bool,
+    transport_tx: &rns_transport::messages::InterfaceTransportSender,
+    synthesis: Option<Bytes>,
+    online: &AtomicBool,
+) {
+    if after_outage {
+        let mut queued = outbound.lock().await;
+        while queued.try_recv().is_ok() {}
+    }
+    if let Some(raw_packet) = synthesis {
+        let _ = transport_tx
+            .send(
+                rns_transport::messages::TransportMessage::SynthesizeTunnel {
+                    interface_id: transport_tx.interface_id(),
+                    raw_packet,
+                },
+            )
+            .await;
+    }
+    online.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Interface operating mode. Numeric values match Reticulum interface mode constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 #[derive(Default)]
@@ -106,7 +167,8 @@ pub struct InterfaceDirection {
     pub repeat: bool,
 }
 
-/// Select an MTU for the given bitrate; `None` below 62.5 kbps minimum.
+/// Select an MTU for the given bitrate in bits per second. Returns `None`
+/// for rates at or below 62,500 bps.
 pub fn optimise_mtu(bitrate: u64) -> Option<u32> {
     if bitrate >= 1_000_000_000 {
         Some(524_288)
@@ -181,6 +243,45 @@ pub enum InterfaceError {
     Detached,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(test)]
+pub(crate) fn test_registered_sender(
+    id: rns_transport::messages::InterfaceId,
+    tx: tokio::sync::mpsc::Sender<rns_transport::messages::TransportMessage>,
+) -> rns_transport::messages::InterfaceTransportSender {
+    let sender = rns_transport::messages::InterfaceTransportSender::new(id, tx);
+    sender.owner().mark_registered();
+    sender
+}
+
+#[cfg(test)]
+pub(crate) fn test_event_body(
+    message: rns_transport::messages::TransportMessage,
+) -> rns_transport::messages::TransportMessage {
+    match message {
+        rns_transport::messages::TransportMessage::InterfaceEvent { message, .. } => *message,
+        message => message,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_event_for_handle(
+    message: rns_transport::messages::TransportMessage,
+    handle: &InterfaceHandle,
+) -> rns_transport::messages::TransportMessage {
+    match message {
+        rns_transport::messages::TransportMessage::InterfaceEvent {
+            interface_id,
+            owner,
+            message,
+        } => {
+            assert_eq!(interface_id, handle.id);
+            assert_eq!(owner, handle.owner);
+            *message
+        }
+        other => panic!("expected registration-bound interface event, got {other:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +399,8 @@ mod tests {
         started_rx.await.expect("read task should start");
 
         let handle = InterfaceHandle {
+            owner: rns_transport::messages::InterfaceOwner::new(),
+            packet_capacity: rns_transport::messages::InterfacePacketCapacity::base(1),
             id: 1,
             parent_id: Some(0),
             name: "rejected-child".to_string(),
@@ -341,6 +444,8 @@ mod tests {
         started_rx.await.expect("read task should start");
 
         let handle = InterfaceHandle {
+            owner: rns_transport::messages::InterfaceOwner::new(),
+            packet_capacity: rns_transport::messages::InterfacePacketCapacity::base(1),
             id: 2,
             parent_id: Some(0),
             name: "accepted-child".to_string(),

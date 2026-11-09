@@ -49,7 +49,8 @@ impl EphemeralKeys {
 
 /// Link request payload (Message 1: initiator -> destination).
 ///
-/// Wire format: `X25519_pub(32) || Ed25519_pub(32) || signalling(3)` — 67 bytes.
+/// Modern wire format: `X25519_pub(32) || Ed25519_pub(32) || signalling(3)`
+/// (67 bytes). Parsing also accepts the 64-byte legacy form without signalling.
 #[derive(Debug, Clone)]
 pub struct LinkRequestData {
     pub peer_x25519_pub: [u8; 32],
@@ -69,8 +70,9 @@ impl LinkRequestData {
 
     /// Parse a link request payload.
     ///
-    /// Python accepts exactly the legacy 64-byte key payload or the modern
-    /// 67-byte key payload with signalling. Other lengths are dropped.
+    /// Accepts exactly the legacy 64-byte key payload or modern 67-byte
+    /// payload, and validates the signalled MTU domain. It does not authenticate
+    /// the keys or enforce the endpoint's enabled cipher modes.
     pub fn unpack(data: &[u8]) -> Result<Self, HandshakeError> {
         if data.len() < ECPUBSIZE {
             return Err(HandshakeError::TooShort);
@@ -79,6 +81,7 @@ impl LinkRequestData {
             return Err(HandshakeError::InvalidLength(data.len()));
         }
 
+        rns_wire::link_signalling::parse_request_signalling(data)?;
         let mut x25519_pub = [0u8; 32];
         x25519_pub.copy_from_slice(&data[0..32]);
 
@@ -105,7 +108,9 @@ impl LinkRequestData {
 ///
 /// The hashable body is `flags_low_nibble || dest_hash || context || data[..ECPUBSIZE]`
 /// — the signalling trailer is intentionally excluded so both sides agree on the same
-/// link ID regardless of MTU/mode negotiation.
+/// link ID regardless of MTU/mode signalling. The flags are fixed to a SINGLE
+/// LINKREQUEST with context NONE. Short payloads are hashed as supplied;
+/// validate request shape separately with [`LinkRequestData::unpack`].
 pub fn compute_link_id(destination_hash: &[u8; 16], request_data: &[u8]) -> [u8; 16] {
     // LinkRequest(0x02) | DestinationType::Single(0x00); context is PacketContext::None.
     let flags_low_nibble = 0x02u8;
@@ -122,6 +127,11 @@ pub fn compute_link_id(destination_hash: &[u8; 16], request_data: &[u8]) -> [u8;
 }
 
 /// Compute the link ID from a full raw packet (for transport relay paths).
+/// The caller supplies a validated packet and its matching header type.
+///
+/// # Panics
+///
+/// Panics if `raw` is empty; see [`rns_wire::hash::link_id_from_raw`].
 pub fn compute_link_id_from_raw(raw: &[u8], header_type: rns_wire::flags::HeaderType) -> [u8; 16] {
     rns_wire::hash::link_id_from_raw(raw, header_type)
 }
@@ -131,6 +141,11 @@ pub fn compute_link_id_from_raw(raw: &[u8], header_type: rns_wire::flags::Header
 /// Wire format: `signature(64) || X25519_pub(32) || signalling(3)` — 99 bytes.
 /// The signature covers `link_id || responder_x25519_pub || identity_ed25519_pub || signalling`
 /// under the destination's long-term identity Ed25519 key.
+///
+/// Parsing also accepts a 96-byte legacy body, but this representation does
+/// not preserve trailer absence. Its `pack` and `validate` methods use the
+/// modern three-byte trailer. Use [`crate::link::Link::validate_proof`] with
+/// the original bytes to validate legacy or modern incoming proofs.
 #[derive(Debug, Clone)]
 pub struct LinkProofData {
     pub signature: [u8; 64],
@@ -208,7 +223,9 @@ impl LinkProofData {
     }
 
     /// Parse a proof payload, accepting exactly 96-byte legacy frames or
-    /// 99-byte frames with signalling.
+    /// 99-byte frames with signalling. Validates the MTU domain but not the
+    /// signature or endpoint mode policy. A legacy body receives default
+    /// signalling in this representation; see [`LinkProofData`].
     pub fn unpack(data: &[u8]) -> Result<Self, HandshakeError> {
         if data.len() < 96 {
             return Err(HandshakeError::TooShort);
@@ -217,6 +234,7 @@ impl LinkProofData {
             return Err(HandshakeError::InvalidLength(data.len()));
         }
 
+        rns_wire::link_signalling::parse_proof_signalling(data)?;
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&data[0..64]);
 
@@ -239,7 +257,10 @@ impl LinkProofData {
         })
     }
 
-    /// Verify the proof signature against the destination's identity public key.
+    /// Verify a modern proof signature, including this representation's trailer.
+    /// `peer_ed25519_pub` must be the destination identity bytes corresponding
+    /// to `identity_verify_key`. For an incoming legacy proof, use
+    /// [`crate::link::Link::validate_proof`] with the original packet payload.
     pub fn validate(
         &self,
         identity_verify_key: &Ed25519PublicKey,
@@ -259,7 +280,9 @@ impl LinkProofData {
     }
 }
 
-/// Perform the ECDH handshake and derive session keys.
+/// Perform ECDH and derive session keys. This primitive does not authenticate
+/// a handshake proof or enforce the current endpoint admission policy; see
+/// [`LinkKeys::derive`] for its supported modes and input responsibilities.
 pub fn perform_handshake(
     my_x25519_prv: &X25519PrivateKey,
     peer_x25519_pub_bytes: &[u8; 32],
@@ -272,6 +295,8 @@ pub fn perform_handshake(
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandshakeError {
+    #[error(transparent)]
+    Signalling(#[from] rns_wire::link_signalling::LinkSignallingError),
     #[error("handshake data too short")]
     TooShort,
     #[error("invalid handshake data length: {0}")]
@@ -527,7 +552,7 @@ mod tests {
             x25519_pub: [u8; 32],
             ed25519_pub: [u8; 32],
             mode in 0u8..=7,
-            mtu in 0u32..=crate::constants::MTU_BYTEMASK,
+            mtu in prop_oneof![Just(0u32), 500u32..=crate::constants::MTU_BYTEMASK],
         ) {
             let signalling = SignallingData::new(mode, mtu);
             // EphemeralKeys is the higher-level wrapper; we pack the
@@ -553,7 +578,7 @@ mod tests {
             signature: [u8; 64],
             responder_x25519_pub: [u8; 32],
             mode in 0u8..=7,
-            mtu in 0u32..=crate::constants::MTU_BYTEMASK,
+            mtu in prop_oneof![Just(0u32), 500u32..=crate::constants::MTU_BYTEMASK],
         ) {
             let signalling = SignallingData::new(mode, mtu);
             let proof = LinkProofData {
@@ -569,6 +594,19 @@ mod tests {
             prop_assert_eq!(unpacked.responder_x25519_pub, responder_x25519_pub);
             prop_assert_eq!(unpacked.signalling, signalling);
             prop_assert_eq!(unpacked.pack(), packed);
+        }
+
+        /// The representation packer remains permissive, but both handshake
+        /// parsers reject every nonzero offer below the supported Link floor.
+        #[test]
+        fn proptest_handshake_rejects_sub_base_mtu(mode in 0u8..=7, mtu in 1u32..500) {
+            let signalling = SignallingData::new(mode, mtu).pack();
+            let mut request = vec![0u8; ECPUBSIZE];
+            request.extend_from_slice(&signalling);
+            prop_assert!(LinkRequestData::unpack(&request).is_err());
+            let mut proof = vec![0u8; 96];
+            proof.extend_from_slice(&signalling);
+            prop_assert!(LinkProofData::unpack(&proof).is_err());
         }
     }
 }

@@ -3,6 +3,7 @@
 
 mod generation;
 
+use rns_transport::messages::{InterfacePacketCapacity, InterfaceTransportSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -38,8 +39,9 @@ type BleCentralEventStream = std::pin::Pin<Box<dyn futures::Stream<Item = Centra
 #[cfg(target_os = "android")]
 static BTLEPLUG_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Set from `JNI_OnLoad` after `btleplug::platform::init()` succeeds.
-/// Without it, btleplug has no JVM reference and every call panics.
+/// Record successful `btleplug::platform::init()` during Android JNI setup.
+/// This flag does not initialise btleplug itself; callers must complete that
+/// initialisation before setting it.
 #[cfg(target_os = "android")]
 pub fn mark_btleplug_initialized() {
     BTLEPLUG_INITIALIZED.store(true, Ordering::SeqCst);
@@ -58,7 +60,9 @@ use crate::rnode::{
 };
 use crate::rnode_capabilities::RNodeRadioAdmission;
 use crate::rnode_capability_preflight::{RNodeCapabilityPreflight, build_rnode_capability_request};
-use crate::rnode_protocol::{RNodeProtocolState, RNodeProtocolTarget, RNodeReadiness};
+use crate::rnode_protocol::{
+    RNodeProtocolState, RNodeProtocolTarget, RNodeReadiness, RNodeReadinessEvidence,
+};
 use crate::traits::{
     InterfaceDirection, InterfaceError, InterfaceHandle, InterfaceId, InterfaceMode,
 };
@@ -103,6 +107,11 @@ const RNODE_BLE_READINESS_TIMEOUT: Duration = Duration::from_secs(10);
 const RNODE_NATIVE_BRIDGE_ACK_COMMAND: u8 = 0xA0;
 const RNODE_NATIVE_BRIDGE_ACK_MAGIC: &[u8; 5] = b"RSBA\x01";
 const RNODE_NATIVE_BRIDGE_ACK_PAYLOAD_LEN: usize = RNODE_NATIVE_BRIDGE_ACK_MAGIC.len() + 8;
+/// Closed localhost-only record the driver sends the Android GATT owner when
+/// the radio never answered detection on this bridge generation. The owner
+/// consumes it, never forwards it to the radio, and replaces the physical link.
+const RNODE_NATIVE_BRIDGE_UNRESPONSIVE_COMMAND: u8 = 0xA1;
+const RNODE_NATIVE_BRIDGE_UNRESPONSIVE_MAGIC: &[u8; 5] = b"RSBU\x01";
 const RNODE_NATIVE_MAX_PACKET: usize = 508;
 const RNODE_NATIVE_MAX_ESCAPED_FRAME: usize = RNODE_NATIVE_MAX_PACKET * 2 + 3;
 const RNODE_NATIVE_ACK_MIN_WRITE_CHUNK: usize = BLE_DEFAULT_ATT_WRITE_PAYLOAD;
@@ -630,13 +639,22 @@ struct NativeHandshakeState<'a> {
     pre_ready_data_bytes: &'a mut usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeHandshakeOutcome {
+    Detected,
+    /// The bridge stayed open for the whole window and the radio never answered.
+    TimedOut,
+    /// Stop requested, the bridge closed, or its carry overflowed.
+    Ended,
+}
+
 async fn probe_native_rnode_handshake(
     tcp_read: &mut tokio::net::tcp::OwnedReadHalf,
     tcp_write: &mut tokio::net::tcp::OwnedWriteHalf,
     timeout: Duration,
     probe_interval: Duration,
     state: NativeHandshakeState<'_>,
-) -> bool {
+) -> NativeHandshakeOutcome {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let detect_seq = rnode::build_detect_sequence();
@@ -646,14 +664,14 @@ async fn probe_native_rnode_handshake(
 
     while std::time::Instant::now() < deadline {
         if !state.running_task.load(Ordering::SeqCst) {
-            return false;
+            return NativeHandshakeOutcome::Ended;
         }
 
         let now = std::time::Instant::now();
         if now >= next_probe {
             if let Err(e) = tcp_write.write_all(&detect_seq).await {
                 tracing::warn!(error = %e, "BLE RNode native detect probe write failed");
-                return false;
+                return NativeHandshakeOutcome::Ended;
             }
             let _ = tcp_write.flush().await;
             next_probe = std::time::Instant::now() + probe_interval;
@@ -671,9 +689,8 @@ async fn probe_native_rnode_handshake(
 
         let read = tokio::time::timeout(read_budget, tcp_read.read(&mut buf)).await;
         let n = match read {
-            Ok(Ok(0)) => return false,
+            Ok(Ok(0)) | Ok(Err(_)) => return NativeHandshakeOutcome::Ended,
             Ok(Ok(n)) => n,
-            Ok(Err(_)) => return false,
             Err(_) => continue,
         };
 
@@ -684,16 +701,16 @@ async fn probe_native_rnode_handshake(
             state.pre_ready_data,
             state.pre_ready_data_bytes,
         ) {
-            Ok(true) => return true,
+            Ok(true) => return NativeHandshakeOutcome::Detected,
             Ok(false) => {}
             Err(()) => {
                 tracing::warn!("native BLE pre-Ready DATA carry exceeded bound during handshake");
-                return false;
+                return NativeHandshakeOutcome::Ended;
             }
         }
     }
 
-    false
+    NativeHandshakeOutcome::TimedOut
 }
 
 enum BleCapabilityPreflightOutcome {
@@ -1110,7 +1127,8 @@ pub struct LinuxPairingPrompt {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LinuxPairingFinished {
     pub attempt_id: u64,
-    /// "ok", "cancelled", "timed_out", or a short BlueZ error string.
+    /// `"ok"` on success; otherwise the formatted interface error. Error strings
+    /// are descriptive text, not stable status codes.
     pub status: String,
 }
 
@@ -1186,16 +1204,10 @@ pub fn linux_submit_passkey(passkey: u32) -> bool {
     false
 }
 
-/// Tear down the in-flight pair attempt:
-///   1. Flip `aborted` so any subsequent `request_passkey` rejects without
-///      broadcasting a fresh prompt.
-///   2. Drop the oneshot so the current `request_passkey` (if any) resolves
-///      with `Canceled`.
-///   3. Notify the task running `linux_trigger_pairing` to drop its
-///      `device.pair()` future — bluer translates that drop into a BlueZ
-///      `CancelPairing` D-Bus call so the daemon stops retrying SMP.
-///   4. Drain any prompts queued in the broadcast channel so a relay that
-///      hasn't run since cancel can't surface a stale prompt.
+/// Cancel the in-flight Linux pairing attempt. Marks it aborted, drops the
+/// waiting passkey sender, and notifies the pairing task to cancel its pending
+/// operation. Already broadcast prompts are not removed; consumers must use
+/// attempt IDs and completion events to discard stale prompts.
 #[cfg(target_os = "linux")]
 pub fn linux_cancel_pairing() {
     let cancel_notify = if let Ok(mut guard) = LINUX_PAIRING_STATE.lock() {
@@ -1219,7 +1231,8 @@ pub fn linux_cancel_pairing() {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BleDeviceType {
-    /// Advertises the Nordic UART Service.
+    /// Classified as an RNode candidate by the scan filter; not authenticated
+    /// as RNode firmware.
     RNode,
     Unknown,
 }
@@ -1230,15 +1243,10 @@ pub struct BleDevice {
     pub address: String,
     pub rssi: Option<i16>,
     pub device_type: BleDeviceType,
-    /// True if the OS already has a bond with this device.
-    ///
-    /// Reliability by platform:
-    ///   - Android: ground truth (Kotlin reads `BluetoothDevice.bondState`).
-    ///   - Linux: ground truth (bluer's `device.is_paired()` queried in
-    ///     `scan_ble_devices`).
-    ///   - Apple (iOS / macOS) and Windows: always `false` — neither
-    ///     CoreBluetooth nor btleplug's WinRT backend exposes bond state.
-    ///     Embedding UIs should hide bonded-state badges on these platforms.
+    /// Paired-state observation. This module queries BlueZ on Linux, returning
+    /// false if the query fails; its other scan backends report false. Android
+    /// embedding code may populate this field from a native bond-state query.
+    /// False therefore does not always mean that the device is unpaired.
     pub bonded: bool,
 }
 
@@ -1375,25 +1383,15 @@ pub async fn ble_adapter_present() -> Result<bool, String> {
     }
 }
 
-/// Tags anything advertising the Nordic UART Service as `RNode`, the rest
-/// as `Unknown`.
+/// Scan for named RNode candidates. A result must have a name beginning with
+/// `RNode` and either advertise Nordic UART Service or report no service UUIDs.
+/// Unnamed and other devices are omitted. This is a discovery filter, not
+/// firmware or identity authentication.
 ///
-/// `bonded` semantics by platform:
-///   - **Linux**: queried directly from BlueZ via bluer's `device.is_paired()`.
-///     Ground truth.
-///   - **Android**: not used here — the Android frontend bypasses this
-///     function entirely and reads `BluetoothDevice.bondState` natively in
-///     Kotlin.
-///   - **Apple (iOS / macOS) and Windows**: always `false`. CoreBluetooth
-///     (by design, for privacy) and btleplug's WinRT backend don't expose
-///     bond state to apps. Embedding UIs should hide bonded-state badges on
-///     these platforms.
-///
-/// Apple bonded-state detection would require an objc2 bridge to
-/// `CBCentralManager.retrievePeripheralsWithIdentifiers(_:)` or a local cache.
-///
-/// Windows bonded-state detection would require a WinRT
-/// `BluetoothLEDevice.DeviceInformation.Pairing.IsPaired` binding.
+/// On Linux, `bonded` uses BlueZ's paired flag and is false when the query
+/// fails. This function reports false on other platforms; Android embedding
+/// code can obtain bond state separately through its native bridge. A false
+/// result outside Linux does not establish that no bond exists.
 pub async fn scan_ble_devices(timeout_secs: u64) -> Result<Vec<BleDevice>, String> {
     let adapter = get_adapter().await.map_err(|e| format!("{e}"))?;
 
@@ -1613,6 +1611,33 @@ impl NativePendingOutbound {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeBridgeAttach {
+    Attached,
+    Closed,
+    Stopped,
+}
+
+/// Wait without a deadline for the bridge's first byte, which only an attached
+/// GATT link produces. Nothing is consumed: the attach marker is an exact
+/// zero-count acknowledgement that every startup reducer already discards.
+async fn await_native_bridge_attach(
+    stream: &tokio::net::TcpStream,
+    running: &AtomicBool,
+) -> NativeBridgeAttach {
+    let mut first = [0u8; 1];
+    loop {
+        if !running.load(Ordering::SeqCst) {
+            return NativeBridgeAttach::Stopped;
+        }
+        match tokio::time::timeout(RUNNING_POLL, stream.peek(&mut first)).await {
+            Ok(Ok(0) | Err(_)) => return NativeBridgeAttach::Closed,
+            Ok(Ok(_)) => return NativeBridgeAttach::Attached,
+            Err(_) => {}
+        }
+    }
+}
+
 fn native_bridge_acknowledged_data_frames(command: u8, payload: &[u8]) -> Option<u64> {
     if command != RNODE_NATIVE_BRIDGE_ACK_COMMAND
         || payload.len() != RNODE_NATIVE_BRIDGE_ACK_PAYLOAD_LEN
@@ -1627,11 +1652,49 @@ fn native_bridge_acknowledged_data_frames(command: u8, payload: &[u8]) -> Option
     ))
 }
 
+fn native_bridge_unresponsive_frame() -> Vec<u8> {
+    let mut frame = Vec::with_capacity(RNODE_NATIVE_BRIDGE_UNRESPONSIVE_MAGIC.len() + 4);
+    kiss::frame_with_command_into(
+        RNODE_NATIVE_BRIDGE_UNRESPONSIVE_COMMAND,
+        RNODE_NATIVE_BRIDGE_UNRESPONSIVE_MAGIC,
+        &mut frame,
+    );
+    frame
+}
+
+async fn report_native_radio_unresponsive(tcp_write: &mut tokio::net::tcp::OwnedWriteHalf) {
+    use tokio::io::AsyncWriteExt;
+    let _ = tcp_write
+        .write_all(&native_bridge_unresponsive_frame())
+        .await;
+    let _ = tcp_write.flush().await;
+}
+
+/// Why a pre-Ready attempt failed, from the evidence that attempt gathered.
+fn attempt_failure_reason(state: &RNodeProtocolState, timed_out: bool) -> RNodeRuntimeReason {
+    let evidence = state.evidence();
+    if evidence.radio_initialisation_fault {
+        RNodeRuntimeReason::RadioInitialisationFault
+    } else if timed_out && !state.detection_observed() && evidence.firmware.is_none() {
+        RNodeRuntimeReason::DeviceUnresponsive
+    } else {
+        RNodeRuntimeReason::ConnectionAttemptFailed
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NativeStartupReductionError {
     MalformedBridgeAck,
     ActiveCarryOverflow,
     PreReadyDataOverflow,
+}
+
+/// At the readiness deadline the echoes in hand are the verdict, as upstream.
+fn deadline_rejection(state: &RNodeProtocolState) -> Option<RNodeReadinessEvidence> {
+    match state.readiness() {
+        RNodeReadiness::Blocked(blocker) => blocker.rejected_evidence(),
+        RNodeReadiness::Ready => None,
+    }
 }
 
 fn reduce_native_startup_bytes(
@@ -2547,6 +2610,8 @@ enum BleHandshakeOutcome {
     Stopped,
 }
 
+const DESKTOP_DETECT_TIMED_OUT: &str = "detect evidence timed out";
+
 async fn observe_desktop_ble_handshake<S, E>(
     notification_stream: &mut S,
     adapter_events: &mut E,
@@ -2606,7 +2671,7 @@ where
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
-                return BleHandshakeOutcome::Retry("detect evidence timed out");
+                return BleHandshakeOutcome::Retry(DESKTOP_DETECT_TIMED_OUT);
             }
         }
     }
@@ -2637,8 +2702,9 @@ fn project_ble_rnode_startup_bytes(
     projection
 }
 
-/// Auto-reconnect across drops; resolve_ble_target re-runs every retry so
-/// iOS RPA rotation heals automatically.
+/// Reconnect after connection loss, resolving the configured BLE target on
+/// each retry. Rediscovery depends on the target remaining identifiable;
+/// address changes do not guarantee a successful reconnect.
 pub async fn spawn_ble_rnode_interface(
     config: BleRNodeConfig,
     id: InterfaceId,
@@ -2651,11 +2717,10 @@ pub async fn spawn_ble_rnode_interface(
     )
 }
 
-/// Spawn a desktop BLE RNode interface with privacy-safe local observation.
+/// Spawn a btleplug-based BLE RNode interface with local driver observation.
 ///
-/// This retains btleplug ownership and the compatibility facade above. The
-/// native Android TCP bridge has its own lifecycle and is intentionally not
-/// projected here.
+/// This owns the btleplug connection. The native Android TCP bridge uses the
+/// separate `spawn_ble_rnode_interface_native_with_driver` entry point.
 pub async fn spawn_ble_rnode_interface_with_driver(
     config: BleRNodeConfig,
     id: InterfaceId,
@@ -2671,20 +2736,21 @@ pub async fn spawn_ble_rnode_interface_with_driver(
     .map_err(RNodeSpawnError::into_legacy_interface_error)
 }
 
-/// Spawn a desktop BLE RNode interface with an explicit startup policy.
+/// Spawn a btleplug-based BLE RNode interface with an explicit startup policy.
 ///
-/// BLE connection work remains asynchronous, so capability results arrive on
-/// the returned driver observation rather than as a late function error. A
-/// deterministic capability rejection on any connection generation publishes
-/// terminal [`RNodeRuntimeReason::CapabilityAdmissionRejected`]. A response
-/// timeout or transport loss retains the established BLE reconnect policy.
-/// [`RNodeStartupOptions::default`] preserves the historical wire sequence.
+/// Connection work is asynchronous, so capability outcomes arrive through the
+/// returned driver observation. Deterministic rejection on any generation
+/// publishes terminal [`RNodeRuntimeReason::CapabilityAdmissionRejected`].
+/// A response timeout or transport loss retains the reconnect policy.
+/// [`RNodeStartupOptions::default`] does not request EEPROM capability data.
 pub async fn spawn_ble_rnode_interface_with_driver_and_options(
     config: BleRNodeConfig,
     id: InterfaceId,
     transport_tx: mpsc::Sender<TransportMessage>,
     options: RNodeStartupOptions,
 ) -> Result<SpawnedRNodeInterface, RNodeSpawnError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     config.validate().map_err(|error| {
         InterfaceError::SendFailed(format!("rnode config {}: {error}", error.field()))
     })?;
@@ -2900,7 +2966,7 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                     continue;
                 }
             };
-            let mut protocol_state = RNodeProtocolState::new(protocol_target);
+            let mut protocol_state = RNodeProtocolState::with_effective_settings(protocol_target);
             let mut deframer = kiss::RawKissDeframer::new();
             ble_diag("[ble] sending detect sequence");
             trace_ble_lifecycle(generation_id, "detect_write", "started", None, None);
@@ -3003,7 +3069,13 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                         return;
                     }
                     BleCapabilityPreflightOutcome::Retry(reason) => {
-                        snapshot_publisher.connection_attempt_failed();
+                        snapshot_publisher.connection_attempt_failed_because(
+                            if reason == BleCapabilityRetry::ResponseTimedOut {
+                                RNodeRuntimeReason::DeviceUnresponsive
+                            } else {
+                                RNodeRuntimeReason::ConnectionAttemptFailed
+                            },
+                        );
                         tracing::warn!(
                             name = %log_name,
                             admission_failure = reason.log_class(),
@@ -3087,7 +3159,12 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                     }
                     BleHandshakeOutcome::Retry(reason) => {
                         trace_ble_lifecycle(generation_id, "detect_handshake", "retry", None, None);
-                        snapshot_publisher.connection_attempt_failed();
+                        snapshot_publisher.connection_attempt_failed_because(
+                            attempt_failure_reason(
+                                &protocol_state,
+                                reason == DESKTOP_DETECT_TIMED_OUT,
+                            ),
+                        );
                         tracing::warn!(
                             name = %log_name,
                             reason,
@@ -3223,12 +3300,16 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
             enum StartupReadinessOutcome {
                 Ready,
                 Retry(&'static str),
+                Rejected(RNodeReadinessEvidence),
                 Stopped,
             }
             let readiness_deadline = tokio::time::Instant::now() + RNODE_BLE_READINESS_TIMEOUT;
             let startup_outcome = loop {
                 if matches!(protocol_state.readiness(), RNodeReadiness::Ready) {
                     break StartupReadinessOutcome::Ready;
+                }
+                if let Some(rejected) = protocol_state.definitive_rejection() {
+                    break StartupReadinessOutcome::Rejected(rejected);
                 }
                 tokio::select! {
                     notification = notification_stream.next() => match notification {
@@ -3265,7 +3346,10 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                         }
                     }
                     _ = tokio::time::sleep_until(readiness_deadline) => {
-                        break StartupReadinessOutcome::Retry("typed readiness timed out");
+                        break match deadline_rejection(&protocol_state) {
+                            Some(rejected) => StartupReadinessOutcome::Rejected(rejected),
+                            None => StartupReadinessOutcome::Retry("typed readiness timed out"),
+                        };
                     }
                 }
             };
@@ -3276,6 +3360,19 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                         bluetooth_persistence_completed = true;
                     }
                     trace_ble_lifecycle(generation_id, "typed_readiness", "ready", None, None);
+                }
+                StartupReadinessOutcome::Rejected(rejected) => {
+                    // Retrying settings the radio cannot use only loops; the
+                    // radio stays as the reassertion left it (never RADIO_OFF).
+                    trace_ble_lifecycle(generation_id, "typed_readiness", "rejected", None, None);
+                    tracing::warn!(
+                        name = %log_name,
+                        rejected = ?rejected,
+                        "BLE RNode rejected the configured settings"
+                    );
+                    bounded_ble_disconnect(&conn.peripheral).await;
+                    snapshot_publisher.stopped_for_configuration_rejection(rejected);
+                    return;
                 }
                 StartupReadinessOutcome::Stopped => {
                     trace_ble_lifecycle(
@@ -3302,7 +3399,10 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                         _ => "retry",
                     };
                     trace_ble_lifecycle(generation_id, "typed_readiness", result_class, None, None);
-                    snapshot_publisher.connection_attempt_failed();
+                    snapshot_publisher.connection_attempt_failed_because(attempt_failure_reason(
+                        &protocol_state,
+                        false,
+                    ));
                     tracing::warn!(name = %log_name, reason, "BLE RNode did not reach Ready");
                     ble_diag(format!("[ble] readiness retry: {reason}"));
                     let _ =
@@ -3607,6 +3707,8 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
 
     let interface = InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(500, 508, false),
         parent_id: None,
         name,
         mode,
@@ -3629,9 +3731,13 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
     Ok(SpawnedRNodeInterface { interface, driver })
 }
 
-/// Android-only TCP-bridge variant. btleplug's deprecated JNI breaks on
-/// Android 14+, so Kotlin (`RatspeakBleGatt.kt`) owns the GATT lifecycle
-/// and forwards NUS bytes over `tcp_port`.
+/// TCP-bridge entry point used by the Android native BLE integration. Kotlin
+/// (`RatspeakBleGatt.kt`) owns GATT and forwards NUS bytes over `tcp_port`;
+/// this Rust function itself is available with feature `ble` on other targets.
+///
+/// Each TCP generation sends no startup bytes until the bridge produces its
+/// first byte. The Android bridge marks attachment with a zero-count
+/// acknowledgement.
 pub async fn spawn_ble_rnode_interface_native(
     config: BleRNodeConfig,
     id: InterfaceId,
@@ -3683,6 +3789,8 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
     tcp_port: u16,
     options: RNodeStartupOptions,
 ) -> Result<SpawnedRNodeInterface, RNodeSpawnError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     config.validate().map_err(|error| {
@@ -3780,8 +3888,32 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                 }
             };
 
+            match await_native_bridge_attach(&stream, &running_task).await {
+                NativeBridgeAttach::Attached => {}
+                NativeBridgeAttach::Stopped => {
+                    publish_ble_stopped(&mut snapshot_publisher, RNodeRuntimeReason::StopRequested);
+                    return;
+                }
+                NativeBridgeAttach::Closed => {
+                    snapshot_publisher.connection_attempt_failed();
+                    if reconnect_try_exhausted(&mut tries) {
+                        snapshot_publisher.stopped(RNodeRuntimeReason::DriverTerminated);
+                        return;
+                    }
+                    if wait_or_shutdown(Duration::from_secs(backoff), &running_task).await {
+                        publish_ble_stopped(
+                            &mut snapshot_publisher,
+                            RNodeRuntimeReason::StopRequested,
+                        );
+                        return;
+                    }
+                    backoff = (backoff * 2).min(RECONNECT_WAIT_MAX);
+                    continue;
+                }
+            }
+
             let (mut tcp_read, mut tcp_write) = stream.into_split();
-            let mut protocol_state = RNodeProtocolState::new(protocol_target);
+            let mut protocol_state = RNodeProtocolState::with_effective_settings(protocol_target);
             let mut startup_deframer = kiss::RawKissDeframer::new();
             let mut startup_pre_ready_data: Vec<Vec<u8>> = Vec::new();
             let mut startup_pre_ready_data_bytes = 0usize;
@@ -3811,7 +3943,15 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                         return;
                     }
                     BleCapabilityPreflightOutcome::Retry(reason) => {
-                        snapshot_publisher.connection_attempt_failed();
+                        let cause = if reason == BleCapabilityRetry::ResponseTimedOut {
+                            report_native_radio_unresponsive(&mut tcp_write).await;
+                            RNodeRuntimeReason::DeviceUnresponsive
+                        } else {
+                            RNodeRuntimeReason::ConnectionAttemptFailed
+                        };
+                        drop(tcp_read);
+                        drop(tcp_write);
+                        snapshot_publisher.connection_attempt_failed_because(cause);
                         tracing::warn!(
                             name = %log_name,
                             admission_failure = reason.log_class(),
@@ -3845,7 +3985,7 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                 // Preserve native bridge compatibility: either a confirmed
                 // detect response or any non-empty firmware response admits
                 // the connection in the legacy policy.
-                let detected = probe_native_rnode_handshake(
+                let handshake = probe_native_rnode_handshake(
                     &mut tcp_read,
                     &mut tcp_write,
                     RNODE_NATIVE_HANDSHAKE_TIMEOUT,
@@ -3859,7 +3999,7 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                     },
                 )
                 .await;
-                if !detected {
+                if handshake != NativeHandshakeOutcome::Detected {
                     if !running_task.load(Ordering::SeqCst) {
                         publish_ble_stopped(
                             &mut snapshot_publisher,
@@ -3867,7 +4007,18 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                         );
                         return;
                     }
-                    snapshot_publisher.connection_attempt_failed();
+                    let timed_out = handshake == NativeHandshakeOutcome::TimedOut;
+                    if timed_out {
+                        report_native_radio_unresponsive(&mut tcp_write).await;
+                    }
+                    // Release the bridge before backing off so the GATT owner
+                    // learns of the failure now, not after the backoff.
+                    drop(tcp_read);
+                    drop(tcp_write);
+                    snapshot_publisher.connection_attempt_failed_because(attempt_failure_reason(
+                        &protocol_state,
+                        timed_out,
+                    ));
                     tracing::warn!(
                         name = %log_name,
                         "BLE RNode handshake timed out — RNode did not respond to detect, retrying"
@@ -4004,6 +4155,7 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
             enum NativeStartupOutcome {
                 Ready,
                 Retry(&'static str),
+                Rejected(RNodeReadinessEvidence),
                 Stopped,
             }
             let mut startup_buf = [0u8; 4096];
@@ -4013,6 +4165,13 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
             let startup_outcome = loop {
                 if matches!(protocol_state.readiness(), RNodeReadiness::Ready) {
                     break NativeStartupOutcome::Ready;
+                }
+                if let Some(rejected) = protocol_state.definitive_rejection() {
+                    break NativeStartupOutcome::Rejected(rejected);
+                }
+                // Upstream treats ERROR_INITRADIO as an I/O failure and reconnects.
+                if protocol_state.evidence().radio_initialisation_fault {
+                    break NativeStartupOutcome::Retry("radio initialisation fault");
                 }
                 tokio::select! {
                     result = tcp_read.read(&mut startup_buf) => match result {
@@ -4057,7 +4216,10 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                         }
                     }
                     _ = tokio::time::sleep_until(readiness_deadline) => {
-                        break NativeStartupOutcome::Retry("typed readiness timed out");
+                        break match deadline_rejection(&protocol_state) {
+                            Some(rejected) => NativeStartupOutcome::Rejected(rejected),
+                            None => NativeStartupOutcome::Retry("typed readiness timed out"),
+                        };
                     }
                 }
             };
@@ -4068,6 +4230,17 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                         bluetooth_persistence_completed = true;
                     }
                 }
+                NativeStartupOutcome::Rejected(rejected) => {
+                    // Retrying settings the radio cannot use only loops; the
+                    // radio stays as the reassertion left it (never RADIO_OFF).
+                    tracing::warn!(
+                        name = %log_name,
+                        rejected = ?rejected,
+                        "BLE RNode native rejected the configured settings"
+                    );
+                    snapshot_publisher.stopped_for_configuration_rejection(rejected);
+                    return;
+                }
                 NativeStartupOutcome::Stopped => {
                     snapshot_publisher.shutting_down(RNodeRuntimeReason::StopRequested);
                     let _ = tcp_write.write_all(&rnode::build_detach_sequence()).await;
@@ -4076,8 +4249,16 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                     return;
                 }
                 NativeStartupOutcome::Retry(reason) => {
-                    snapshot_publisher.connection_attempt_failed();
-                    tracing::warn!(name = %log_name, reason, "BLE RNode native did not reach Ready");
+                    snapshot_publisher.connection_attempt_failed_because(attempt_failure_reason(
+                        &protocol_state,
+                        false,
+                    ));
+                    tracing::warn!(
+                        name = %log_name,
+                        reason,
+                        blocker = ?protocol_state.readiness(),
+                        "BLE RNode native did not reach Ready"
+                    );
                     if reconnect_try_exhausted(&mut tries) {
                         snapshot_publisher.stopped(RNodeRuntimeReason::DriverTerminated);
                         return;
@@ -4421,6 +4602,8 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
 
     let interface = InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(500, 508, false),
         parent_id: None,
         name,
         mode,
@@ -4586,7 +4769,7 @@ mod tests {
     #[test]
     fn native_startup_holds_pre_ready_data_and_preserves_post_ready_order() {
         let target = RNodeProtocolTarget::new(915_000_000, 125_000, 7, 5, 17);
-        let mut state = RNodeProtocolState::new(target);
+        let mut state = RNodeProtocolState::with_effective_settings(target);
         for (command, frame) in [
             (rnode::CMD_DETECT, vec![rnode::DETECT_RESP]),
             (
@@ -4616,6 +4799,10 @@ mod tests {
             rnode::CMD_RADIO_STATE,
             &[rnode::RADIO_STATE_ON],
         ));
+        same_read.extend(kiss::frame_with_command(
+            rnode::CMD_TXPOWER,
+            &[target.tx_power],
+        ));
         same_read.extend(kiss::frame(retained));
         let mut deframer = kiss::RawKissDeframer::new();
         let mut pre_ready_data = Vec::new();
@@ -4644,7 +4831,7 @@ mod tests {
     #[test]
     fn native_startup_carries_partial_data_begun_after_ready_into_active_read() {
         let target = RNodeProtocolTarget::new(915_000_000, 125_000, 7, 5, 17);
-        let mut state = RNodeProtocolState::new(target);
+        let mut state = RNodeProtocolState::with_effective_settings(target);
         for (command, frame) in [
             (rnode::CMD_DETECT, vec![rnode::DETECT_RESP]),
             (
@@ -4671,6 +4858,10 @@ mod tests {
         let split = framed.len() / 2;
         let mut first_read =
             kiss::frame_with_command(rnode::CMD_RADIO_STATE, &[rnode::RADIO_STATE_ON]);
+        first_read.extend(kiss::frame_with_command(
+            rnode::CMD_TXPOWER,
+            &[target.tx_power],
+        ));
         first_read.extend_from_slice(&framed[..split]);
 
         let mut startup_deframer = kiss::RawKissDeframer::new();
@@ -4705,7 +4896,7 @@ mod tests {
     #[test]
     fn native_startup_pre_ready_data_bound_exceeds_rnode_receive_buffer_and_fails_explicitly() {
         let target = RNodeProtocolTarget::new(915_000_000, 125_000, 7, 5, 17);
-        let mut state = RNodeProtocolState::new(target);
+        let mut state = RNodeProtocolState::with_effective_settings(target);
         let mut deframer = kiss::RawKissDeframer::new();
         let mut pre_ready_data = Vec::new();
         let mut pre_ready_data_bytes = 0;
@@ -5378,7 +5569,7 @@ mod tests {
 
         let mut deframer = kiss::RawKissDeframer::new();
         let frames = deframer.feed(&seq);
-        assert_eq!(frames.len(), 6);
+        assert_eq!(frames.len(), 9);
         assert_eq!(
             frames[0],
             (
@@ -5387,8 +5578,12 @@ mod tests {
             )
         );
         assert_eq!(
+            frames[5],
+            (rnode::CMD_RADIO_STATE, vec![rnode::RADIO_STATE_ON])
+        );
+        assert_eq!(
             frames.last().unwrap(),
-            &(rnode::CMD_RADIO_STATE, vec![rnode::RADIO_STATE_ON])
+            &(rnode::CMD_TXPOWER, vec![ble_cfg.tx_power])
         );
     }
 
@@ -5410,18 +5605,21 @@ mod tests {
 
         let mut deframer = kiss::RawKissDeframer::new();
         let frames = deframer.feed(&seq);
-        assert_eq!(frames.len(), 8);
+        assert_eq!(frames.len(), 11);
         assert_eq!(
             frames[0],
             (rnode::CMD_FREQUENCY, cfg.frequency.to_be_bytes().to_vec())
         );
         assert_eq!(
             frames.last().unwrap(),
-            &(rnode::CMD_RADIO_STATE, vec![rnode::RADIO_STATE_ON])
+            &(rnode::CMD_TXPOWER, vec![cfg.tx_power])
         );
         assert_eq!(frame_command_count(&frames, rnode::CMD_ST_ALOCK), 1);
         assert_eq!(frame_command_count(&frames, rnode::CMD_LT_ALOCK), 1);
-        let radio_on = frames.len() - 1;
+        let radio_on = frames
+            .iter()
+            .position(|frame| *frame == (rnode::CMD_RADIO_STATE, vec![rnode::RADIO_STATE_ON]))
+            .expect("RADIO_STATE_ON present");
         let st = frames
             .iter()
             .position(|(cmd, _)| *cmd == rnode::CMD_ST_ALOCK)
@@ -5723,7 +5921,7 @@ mod tests {
         );
         assert_eq!(
             frames.last(),
-            Some(&(rnode::CMD_RADIO_STATE, vec![rnode::RADIO_STATE_ON]))
+            Some(&(rnode::CMD_TXPOWER, vec![config.tx_power]))
         );
         assert!(frames.iter().all(|(command, _)| {
             !matches!(
@@ -5830,6 +6028,89 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_bridge_unresponsive_record_is_the_exact_android_contract() {
+        assert_eq!(
+            native_bridge_unresponsive_frame(),
+            [kiss::FEND, 0xA1, b'R', b'S', b'B', b'U', 0x01, kiss::FEND]
+        );
+    }
+
+    #[test]
+    fn attempt_failure_reason_names_faults_and_silence_only() {
+        let target = RNodeProtocolTarget::new(915_000_000, 125_000, 7, 5, 17);
+        let silent = RNodeProtocolState::new(target);
+        assert_eq!(
+            attempt_failure_reason(&silent, true),
+            RNodeRuntimeReason::DeviceUnresponsive
+        );
+        assert_eq!(
+            attempt_failure_reason(&silent, false),
+            RNodeRuntimeReason::ConnectionAttemptFailed
+        );
+        let mut answered = RNodeProtocolState::new(target);
+        answered.apply_frame(rnode::CMD_DETECT, &[rnode::DETECT_RESP]);
+        assert_eq!(
+            attempt_failure_reason(&answered, true),
+            RNodeRuntimeReason::ConnectionAttemptFailed
+        );
+        answered.apply_frame(rnode::CMD_ERROR, &[0x01]);
+        assert_eq!(
+            attempt_failure_reason(&answered, false),
+            RNodeRuntimeReason::RadioInitialisationFault
+        );
+    }
+
+    #[tokio::test]
+    async fn test_native_ble_handshake_probe_times_out_only_while_the_bridge_stays_open() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind native bridge loopback");
+        let address = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept native bridge");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(stream);
+        });
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect native bridge loopback");
+        let (mut read, mut write) = stream.into_split();
+        let target = RNodeProtocolTarget::new(915_000_000, 125_000, 7, 5, 17);
+        let mut protocol_state = RNodeProtocolState::new(target);
+        let mut deframer = kiss::RawKissDeframer::new();
+        let running = AtomicBool::new(true);
+        let mut pre_ready_data = Vec::new();
+        let mut pre_ready_data_bytes = 0;
+        macro_rules! probe {
+            ($timeout:expr) => {
+                probe_native_rnode_handshake(
+                    &mut read,
+                    &mut write,
+                    $timeout,
+                    Duration::from_millis(50),
+                    NativeHandshakeState {
+                        protocol_state: &mut protocol_state,
+                        deframer: &mut deframer,
+                        running_task: &running,
+                        pre_ready_data: &mut pre_ready_data,
+                        pre_ready_data_bytes: &mut pre_ready_data_bytes,
+                    },
+                )
+                .await
+            };
+        }
+        assert_eq!(
+            probe!(Duration::from_millis(200)),
+            NativeHandshakeOutcome::TimedOut
+        );
+        server.await.expect("native bridge server task");
+        assert_eq!(
+            probe!(Duration::from_secs(2)),
+            NativeHandshakeOutcome::Ended
+        );
+    }
+
     #[tokio::test]
     async fn test_native_ble_handshake_probe_accepts_loopback_batch() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5867,7 +6148,7 @@ mod tests {
         let mut pre_ready_data = Vec::new();
         let mut pre_ready_data_bytes = 0;
 
-        assert!(
+        assert_eq!(
             probe_native_rnode_handshake(
                 &mut read,
                 &mut write,
@@ -5881,7 +6162,8 @@ mod tests {
                     pre_ready_data_bytes: &mut pre_ready_data_bytes,
                 },
             )
-            .await
+            .await,
+            NativeHandshakeOutcome::Detected
         );
         assert!(pre_ready_data.is_empty());
         let legacy_request = server.await.expect("native bridge server task");
@@ -5897,6 +6179,14 @@ mod tests {
     }
 
     fn native_ready_response(config: &BleRNodeConfig) -> Vec<u8> {
+        native_cold_radio_response(config, config.tx_power)
+    }
+
+    /// Echoes of a radio that was off when the reassertion began: the first
+    /// transmit-power echo repeats the request, while the post-`RADIO_STATE_ON`
+    /// re-assertion reports `effective_tx_power`, as RNode firmware does behind
+    /// a power amplifier.
+    fn native_cold_radio_response(config: &BleRNodeConfig, effective_tx_power: u8) -> Vec<u8> {
         let mut response = kiss::frame_with_command(rnode::CMD_DETECT, &[rnode::DETECT_RESP]);
         response.extend(kiss::frame_with_command(
             rnode::CMD_FW_VERSION,
@@ -5926,6 +6216,18 @@ mod tests {
             rnode::CMD_RADIO_STATE,
             &[rnode::RADIO_STATE_ON],
         ));
+        response.extend(kiss::frame_with_command(
+            rnode::CMD_FREQUENCY,
+            &config.frequency.to_be_bytes(),
+        ));
+        response.extend(kiss::frame_with_command(
+            rnode::CMD_BANDWIDTH,
+            &config.bandwidth.to_be_bytes(),
+        ));
+        response.extend(kiss::frame_with_command(
+            rnode::CMD_TXPOWER,
+            &[effective_tx_power],
+        ));
         response
     }
 
@@ -5950,6 +6252,90 @@ mod tests {
             frames.extend(deframer.feed(&buffer[..count]));
         }
         frames
+    }
+
+    /// Android's bridge marks an attached GATT generation with a zero-count
+    /// acknowledgement.
+    async fn native_test_attach(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncWriteExt;
+
+        let mut attach = RNODE_NATIVE_BRIDGE_ACK_MAGIC.to_vec();
+        attach.extend_from_slice(&0u64.to_be_bytes());
+        stream
+            .write_all(&kiss::frame_with_command(
+                RNODE_NATIVE_BRIDGE_ACK_COMMAND,
+                &attach,
+            ))
+            .await
+            .expect("write native bridge attachment");
+    }
+
+    /// The bridge admits Rust before GATT exists; startup must not spend its
+    /// deadline, or leave stale probes queued, until the bridge attaches.
+    #[tokio::test]
+    async fn native_ble_sends_nothing_until_the_bridge_attaches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind unattached bridge");
+        let port = listener
+            .local_addr()
+            .expect("unattached bridge address")
+            .port();
+        let config = BleRNodeConfig::new("native-unattached", "ble://RNode 0544");
+        let server_config = config.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept unattached bridge");
+            let mut early = [0u8; 64];
+            assert!(
+                tokio::time::timeout(
+                    RNODE_BLE_CAPABILITY_PREFLIGHT_TIMEOUT * 3,
+                    stream.read(&mut early),
+                )
+                .await
+                .is_err(),
+                "nothing may be written before the bridge attaches"
+            );
+
+            native_test_attach(&mut stream).await;
+            native_test_read_through_command(&mut stream, rnode::CMD_MCU).await;
+            let mut handshake = kiss::frame_with_command(rnode::CMD_DETECT, &[rnode::DETECT_RESP]);
+            handshake.extend(kiss::frame_with_command(
+                rnode::CMD_FW_VERSION,
+                &[rnode::REQUIRED_FW_VER_MAJ, rnode::REQUIRED_FW_VER_MIN],
+            ));
+            stream.write_all(&handshake).await.expect("write handshake");
+            native_test_read_through_command(&mut stream, rnode::CMD_MCU).await;
+            stream
+                .write_all(&native_ready_response(&server_config))
+                .await
+                .expect("write Ready evidence");
+            let mut trailing = [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut trailing)).await;
+        });
+
+        let (transport_tx, _transport_rx) = mpsc::channel(8);
+        let spawned = spawn_ble_rnode_interface_native_with_driver_and_options(
+            config,
+            0xB1E0_0544,
+            transport_tx,
+            port,
+            RNodeStartupOptions::default(),
+        )
+        .await
+        .expect("spawn unattached interface");
+        let online = spawned.interface.online.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !online.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an attached bridge reaches Ready on its first generation");
+        assert_eq!(spawned.driver.snapshot().reconnect_total, 0);
+        spawned.driver.request_shutdown();
+        server.await.expect("unattached bridge task");
     }
 
     #[tokio::test]
@@ -5983,6 +6369,7 @@ mod tests {
                     .accept()
                     .await
                     .expect("accept native reliability generation");
+                native_test_attach(&mut stream).await;
 
                 let probe = native_test_read_through_command(&mut stream, rnode::CMD_MCU).await;
                 assert!(
@@ -6112,6 +6499,7 @@ mod tests {
         )
         .await
         .expect("spawn native reliability interface");
+        spawned.interface.owner.mark_registered();
         let tx = spawned.interface.tx.clone();
         let online = spawned.interface.online.clone();
         let txb = spawned
@@ -6155,7 +6543,9 @@ mod tests {
             .await
             .expect("same-read post-Ready inbound timeout")
             .expect("same-read post-Ready transport message");
-        let TransportMessage::Inbound(inbound) = inbound else {
+        let TransportMessage::Inbound(inbound) =
+            crate::traits::test_event_for_handle(inbound, &spawned.interface)
+        else {
             panic!("expected inbound transport packet after Ready");
         };
         assert_eq!(inbound.raw, post_ready_inbound);
@@ -6189,7 +6579,9 @@ mod tests {
             .await
             .expect("pre-Ready physical DATA release timeout")
             .expect("pre-Ready physical DATA transport message");
-        let TransportMessage::Inbound(held_inbound) = held_inbound else {
+        let TransportMessage::Inbound(held_inbound) =
+            crate::traits::test_event_for_handle(held_inbound, &spawned.interface)
+        else {
             panic!("expected held inbound transport packet after reconnect Ready");
         };
         assert_eq!(held_inbound.raw, pre_ready_reconnect_inbound);
@@ -6218,6 +6610,99 @@ mod tests {
             .expect("native reliability shutdown timeout")
             .expect("native reliability task join");
         server.await.expect("native reliability bridge task");
+    }
+
+    /// A cold radio echoes the requested transmit power, then the amplifier
+    /// floor once it is on. The effective echo must decide, once, without a
+    /// reconnect loop or RADIO_OFF.
+    #[tokio::test]
+    async fn native_ble_rejects_effective_transmit_power_terminally() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind rejection bridge");
+        let port = listener
+            .local_addr()
+            .expect("rejection bridge address")
+            .port();
+        let mut config = BleRNodeConfig::new("native-rejection", "ble://RNode D7F1");
+        config.tx_power = 2;
+        let server_config = config.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener
+                .accept()
+                .await
+                .expect("accept rejection generation");
+            native_test_attach(&mut stream).await;
+            native_test_read_through_command(&mut stream, rnode::CMD_MCU).await;
+            let mut handshake = kiss::frame_with_command(rnode::CMD_DETECT, &[rnode::DETECT_RESP]);
+            handshake.extend(kiss::frame_with_command(
+                rnode::CMD_FW_VERSION,
+                &[rnode::REQUIRED_FW_VER_MAJ, rnode::REQUIRED_FW_VER_MIN],
+            ));
+            stream.write_all(&handshake).await.expect("write handshake");
+
+            let init = native_test_read_through_command(&mut stream, rnode::CMD_MCU).await;
+            assert!(init.iter().all(|(command, frame)| {
+                *command != rnode::CMD_RADIO_STATE || frame.as_slice() != [rnode::RADIO_STATE_OFF]
+            }));
+            stream
+                .write_all(&native_cold_radio_response(&server_config, 13))
+                .await
+                .expect("write cold-radio echoes");
+
+            let mut trailing = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut trailing))
+                .await;
+            let mut deframer = kiss::RawKissDeframer::new();
+            assert!(deframer.feed(&trailing).iter().all(|(command, frame)| {
+                *command != rnode::CMD_RADIO_STATE || frame.as_slice() != [rnode::RADIO_STATE_OFF]
+            }));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1_500), listener.accept())
+                    .await
+                    .is_err(),
+                "a definitive rejection must not reconnect"
+            );
+        });
+
+        let (transport_tx, _transport_rx) = mpsc::channel(8);
+        let spawned = spawn_ble_rnode_interface_native_with_driver_and_options(
+            config,
+            0xB1E0_D7F1,
+            transport_tx,
+            port,
+            RNodeStartupOptions::default(),
+        )
+        .await
+        .expect("spawn rejection interface");
+        let online = spawned.interface.online.clone();
+        let mut snapshots = spawned.driver.watch();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = snapshots
+                    .changed()
+                    .await
+                    .expect("rejection publisher closed");
+                if snapshot.phase == rnode::RNodeRuntimePhase::Stopped {
+                    break snapshot;
+                }
+            }
+        })
+        .await
+        .expect("definitive rejection must stop well before the readiness deadline");
+        assert_eq!(
+            stopped.reason,
+            Some(RNodeRuntimeReason::ConfigurationRejected)
+        );
+        assert_eq!(
+            stopped.configuration_rejection,
+            Some(RNodeReadinessEvidence::TransmitPower)
+        );
+        assert!(!online.load(Ordering::SeqCst));
+        server.await.expect("rejection bridge task");
     }
 
     #[tokio::test]
@@ -6832,6 +7317,7 @@ mod tests {
             .port();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accept rejecting bridge");
+            native_test_attach(&mut stream).await;
             let mut deframer = kiss::RawKissDeframer::new();
             let mut buffer = [0u8; 1024];
             loop {
@@ -6870,6 +7356,7 @@ mod tests {
         )
         .await
         .expect("spawn strict native observer");
+        spawned.interface.owner.mark_registered();
         let mut subscription = spawned.driver.watch();
         let terminal = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -7268,6 +7755,7 @@ mod tests {
         let handle = spawn_ble_rnode_interface(config, 99, transport_tx)
             .await
             .expect("Failed to spawn BLE RNode interface");
+        handle.owner.mark_registered();
 
         assert!(handle.online.load(Ordering::SeqCst));
         assert_eq!(handle.mtu, 508);

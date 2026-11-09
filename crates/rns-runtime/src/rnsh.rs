@@ -1,4 +1,7 @@
-//! Runtime support for `rnsh`, the Reticulum remote shell utility.
+//! Remote command sessions over encrypted Reticulum Links and Channels.
+//! Listeners execute processes with the host process's account and filesystem
+//! access; they do not create a sandbox. Interactive PTYs require Unix; fully
+//! piped stdin/stdout/stderr do not require a PTY.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
@@ -50,6 +53,8 @@ const SIGKILL_NUM: i32 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RnshError {
+    #[error("link request admission failed: {0}")]
+    RequestDispatch(#[from] rns_transport::link_messages::LinkRequestDispatchError),
     #[error("transport channel unavailable")]
     TransportUnavailable,
     #[error("timed out waiting for {0}")]
@@ -84,6 +89,16 @@ impl From<ChannelError> for RnshError {
     }
 }
 
+/// Client command, input/output channels and terminal options. `command` is
+/// an argument vector interpreted under the listener's command policy. `no_id`
+/// suppresses LinkIdentify, but this implementation still requires a signing
+/// identity locally.
+///
+/// When `stdin_rx` is supplied, it replaces `stdin_data`; an empty chunk or
+/// channel close means EOF. Without it, `stdin_data` is sent only with
+/// `pipe_stdin`. Drain supplied output channels: they apply backpressure, and
+/// all received stdout/stderr bytes are also retained in the returned outcome.
+/// `timeout` is a protocol deadline, not a bound on every channel/transport wait.
 pub struct RnshClientConfig {
     pub identity: Identity,
     pub destination_hash: [u8; 16],
@@ -120,6 +135,20 @@ pub struct RnshClientOutcome {
     pub return_code: i64,
 }
 
+/// Command and admission policy for a remote shell listener. With `allow_all`
+/// false, a session must identify with a hash in `allowed` or in an identity
+/// file before commands are accepted. Identity files are reread on identification;
+/// each valid line is a 32-character hex hash. Unreadable files and invalid lines
+/// are ignored. `allow_all` also admits unidentified sessions.
+///
+/// `command` contains the executable and arguments; no implicit shell is used.
+/// `allow_remote_command` permits a client-supplied argument vector to replace
+/// it. With `remote_command_as_args`, that vector is appended to the configured
+/// command instead, and still requires `allow_remote_command`.
+///
+/// `announce_period` is in seconds. `None` disables initial/periodic announces;
+/// `Some(0)` sends only the initial one, and positive values enable an interval.
+/// Path-request announce responses are independent of that setting.
 pub struct RnshListenerConfig {
     pub identity: Identity,
     pub command: Vec<String>,
@@ -131,6 +160,9 @@ pub struct RnshListenerConfig {
     pub announce_period: Option<u64>,
 }
 
+/// Run a remote command listener until its event streams close or an error
+/// occurs. Use `run_rnsh_listener_with_shutdown` for an explicit stop signal.
+/// Authorized commands run with this process's privileges.
 pub async fn run_rnsh_listener(
     transport_tx: mpsc::Sender<TransportMessage>,
     cfg: RnshListenerConfig,
@@ -138,6 +170,10 @@ pub async fn run_rnsh_listener(
     run_rnsh_listener_inner(transport_tx, cfg, None).await
 }
 
+/// Run a listener that also observes `shutdown` in its event loop. On that
+/// path it requests manager shutdown and joins the manager, then drops sessions
+/// to signal child cleanup. It does not wait for every child cleanup task or
+/// guarantee a shutdown deadline; an awaited handler can delay signal handling.
 pub async fn run_rnsh_listener_with_shutdown(
     transport_tx: mpsc::Sender<TransportMessage>,
     cfg: RnshListenerConfig,
@@ -298,6 +334,15 @@ async fn run_rnsh_listener_inner(
     Ok(())
 }
 
+/// Open a Link, negotiate rnsh and execute one remote command session. Return
+/// captured stdout/stderr and the remote exit code; a nonzero exit code is still
+/// an `Ok` outcome. Optional output channels receive the same bytes while the
+/// received output is retained in memory.
+///
+/// The configured timeout applies to protocol waits, but some transport and
+/// output-channel operations are awaited without it. Use an outer deadline
+/// when the entire call needs a time bound. An error or cancellation is not an
+/// acknowledgment that the remote process has stopped.
 pub async fn rnsh_client_execute(
     transport_tx: mpsc::Sender<TransportMessage>,
     mut cfg: RnshClientConfig,
@@ -331,13 +376,18 @@ pub async fn rnsh_client_execute(
     );
 
     let link_req_pkt = build_link_request_packet(destination_hash, &request_data);
-    transport_tx
-        .send(TransportMessage::Outbound(OutboundRequest {
-            raw: link_req_pkt,
-            destination_hash,
-        }))
-        .await
-        .map_err(|_| RnshError::TransportUnavailable)?;
+    tokio::time::timeout(
+        remaining(deadline),
+        rns_transport::link_messages::dispatch_link_request(
+            &transport_tx,
+            OutboundRequest {
+                raw: link_req_pkt,
+                destination_hash,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| RnshError::Timeout("link request admission"))??;
 
     let identity_ed25519_pub: [u8; 32] = pubkey[32..64]
         .try_into()
@@ -353,11 +403,13 @@ pub async fn rnsh_client_execute(
     )
     .await?;
     let attached_interface = proof.interface_id;
+    let interface_owner = proof.interface_owner;
     let rtt_data = proof.rtt_data;
     let mut endpoint_lifecycle_rx = crate::link_endpoint::bind(
         &transport_tx,
         link_id,
         attached_interface,
+        interface_owner,
         LinkEndpointRole::Initiator,
     )
     .await
@@ -365,6 +417,7 @@ pub async fn rnsh_client_execute(
     registration.endpoint_bound();
     let mut endpoint = ClientLinkEndpoint {
         attached_interface,
+        interface_owner,
         lifecycle_rx: &mut endpoint_lifecycle_rx,
         packet_rx: &mut lpkt_rx,
     };
@@ -513,6 +566,7 @@ pub async fn rnsh_client_execute(
 
 struct ClientLinkEndpoint<'a> {
     attached_interface: InterfaceId,
+    interface_owner: Option<rns_transport::messages::InterfaceOwnerId>,
     lifecycle_rx: &'a mut mpsc::UnboundedReceiver<LinkEndpointLifecycleEvent>,
     packet_rx: &'a mut mpsc::Receiver<DestinationEvent>,
 }
@@ -627,6 +681,7 @@ async fn run_client_io_loop(
                     pending_messages,
                     event,
                     endpoint.attached_interface,
+                    endpoint.interface_owner,
                 ).await?;
             }
             terminal = endpoint.lifecycle_rx.recv() => {
@@ -1687,6 +1742,7 @@ async fn receive_client_messages(
         pending_messages,
         event,
         endpoint.attached_interface,
+        endpoint.interface_owner,
     )
     .await
 }
@@ -1698,14 +1754,18 @@ async fn process_client_destination_event(
     pending_messages: &mut VecDeque<RnshMessage>,
     event: DestinationEvent,
     attached_interface: InterfaceId,
+    interface_owner: Option<rns_transport::messages::InterfaceOwnerId>,
 ) -> Result<bool, RnshError> {
     let DestinationEvent::InboundPacket {
-        raw, interface_id, ..
+        raw,
+        interface_id,
+        interface_owner: event_owner,
+        ..
     } = event
     else {
         return Ok(false);
     };
-    if interface_id != attached_interface {
+    if interface_id != attached_interface || event_owner != interface_owner {
         return Ok(false);
     }
     let (header, data_offset) = match rns_wire::header::PacketHeader::unpack(&raw) {

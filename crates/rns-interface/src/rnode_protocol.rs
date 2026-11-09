@@ -1,16 +1,14 @@
 //! Deterministic state reduction for the generic, single-radio RNode protocol.
 //!
-//! This module deliberately does not drive an interface. It gives serial, TCP,
-//! USB, and BLE implementations one strict grammar and one order-independent
-//! readiness decision to adopt in a later integration step. Callers pass
-//! already-deframed extended-KISS command payloads to
-//! [`RNodeProtocolState::apply_frame`].
+//! Serial, TCP, USB, and BLE drivers pass already-deframed extended-KISS
+//! payloads to [`RNodeProtocolState::apply_frame`]. The reducer performs no
+//! I/O. Readiness uses the latest accepted evidence in a stable blocker order;
+//! effective-setting mode also requires a transmit-power echo after radio-on.
 //!
-//! The reducer is intentionally limited to generic single-radio readiness and
-//! flow-control evidence. It must not be used for `RNodeMultiInterface`: multi
-//! virtual-port command bytes overlap generic commands (notably `0x90`). It
-//! also does not retain opaque errors, EEPROM contents, hashes, Wi-Fi
-//! credentials, signatures, or other administration data.
+//! This grammar is not suitable for `RNodeMultiInterface`: its virtual-port
+//! command bytes overlap generic commands, notably `0x90`. The reducer retains
+//! no opaque errors, EEPROM contents, hashes, Wi-Fi credentials, signatures,
+//! or other administration data.
 
 use crate::rnode;
 
@@ -41,7 +39,8 @@ impl RNodeFirmwareVersion {
     }
 }
 
-/// Radio settings whose exact echoes establish that configuration completed.
+/// Radio settings used to check configuration echoes. Frequency allows
+/// [`FREQUENCY_TOLERANCE_HZ`]; the other settings require exact matches.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RNodeProtocolTarget {
     pub frequency: u32,
@@ -260,6 +259,21 @@ pub enum RNodeReadinessBlocker {
     Mismatch(RNodeReadinessEvidence),
 }
 
+impl RNodeReadinessBlocker {
+    /// The evidence the device definitively rejected, if this blocker is one
+    /// that retrying the same settings cannot clear. Mirrors upstream Android
+    /// `RNodeInterface`, which records invalid configuration and firmware as
+    /// hardware errors and stops reconnecting, but retries a radio
+    /// initialisation failure.
+    pub const fn rejected_evidence(self) -> Option<RNodeReadinessEvidence> {
+        match self {
+            Self::Mismatch(evidence) => Some(evidence),
+            Self::UnsupportedFirmware { .. } => Some(RNodeReadinessEvidence::Firmware),
+            Self::RadioInitialisationFault | Self::Missing(_) => None,
+        }
+    }
+}
+
 /// Derived readiness of the generic RNode session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RNodeReadiness {
@@ -296,13 +310,26 @@ pub enum RNodeProtocolEffect {
     Rejected(RNodeFrameRejection),
 }
 
-/// Pure, order-independent reducer for generic single-radio readiness.
+/// Pure reducer for generic single-radio readiness.
+///
+/// Different evidence categories can arrive in any order; a later value
+/// replaces earlier evidence for the same category, and reset clears evidence.
+/// [`RNodeProtocolState::with_effective_settings`] additionally requires a
+/// transmit-power echo after radio-on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RNodeProtocolState {
     target: RNodeProtocolTarget,
     evidence: RNodeProtocolEvidence,
     detection_observed: bool,
     flow_permission_observed: bool,
+    effective: Option<EffectiveSettings>,
+}
+
+/// Progress toward a transmit-power echo that follows `RADIO_STATE_ON`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct EffectiveSettings {
+    radio_on: bool,
+    confirmed: bool,
 }
 
 impl RNodeProtocolState {
@@ -323,7 +350,24 @@ impl RNodeProtocolState {
             },
             detection_observed: false,
             flow_permission_observed: false,
+            effective: None,
         }
+    }
+
+    /// Like [`Self::new`], but readiness also waits for a transmit-power echo
+    /// that follows `RADIO_STATE_ON`.
+    ///
+    /// `crate::rnode::build_init_sequence` reasserts frequency, bandwidth and
+    /// transmit power after `RADIO_STATE_ON`. In this mode, readiness requires
+    /// the later transmit-power echo, and [`Self::definitive_rejection`] returns
+    /// `None` until it arrives. The reducer checks device-reported values.
+    pub const fn with_effective_settings(target: RNodeProtocolTarget) -> Self {
+        let mut state = Self::new(target);
+        state.effective = Some(EffectiveSettings {
+            radio_on: false,
+            confirmed: false,
+        });
+        state
     }
 
     pub const fn target(&self) -> RNodeProtocolTarget {
@@ -350,8 +394,54 @@ impl RNodeProtocolState {
     /// Rejected frames leave state unchanged.
     pub fn apply_frame(&mut self, command: u8, payload: &[u8]) -> RNodeProtocolEffect {
         match RNodeProtocolFrame::decode(command, payload) {
-            Ok(frame) => self.apply_decoded_frame(frame),
+            Ok(frame) => {
+                let before = self.effective;
+                let effect = self.apply_decoded_frame(frame);
+                self.observe_effective_settings(frame);
+                match (effect, frame) {
+                    (RNodeProtocolEffect::NoChange, RNodeProtocolFrame::RadioState(_))
+                        if self.effective != before =>
+                    {
+                        RNodeProtocolEffect::EvidenceChanged(RNodeReadinessEvidence::RadioState)
+                    }
+                    (RNodeProtocolEffect::NoChange, RNodeProtocolFrame::TransmitPower(_))
+                        if self.effective != before =>
+                    {
+                        RNodeProtocolEffect::EvidenceChanged(RNodeReadinessEvidence::TransmitPower)
+                    }
+                    _ => effect,
+                }
+            }
             Err(error) => RNodeProtocolEffect::Rejected(error),
+        }
+    }
+
+    /// The setting the device definitively rejected: a blocker that retrying
+    /// the same settings cannot clear. With effective settings this waits for
+    /// the post-`RADIO_STATE_ON` transmit-power echo.
+    pub fn definitive_rejection(&self) -> Option<RNodeReadinessEvidence> {
+        if self.effective.is_some_and(|effective| !effective.confirmed) {
+            return None;
+        }
+        match self.readiness() {
+            RNodeReadiness::Blocked(blocker) => blocker.rejected_evidence(),
+            RNodeReadiness::Ready => None,
+        }
+    }
+
+    fn observe_effective_settings(&mut self, frame: RNodeProtocolFrame) {
+        let Some(effective) = self.effective.as_mut() else {
+            return;
+        };
+        match frame {
+            RNodeProtocolFrame::RadioState(RNodeRadioState::On) => effective.radio_on = true,
+            RNodeProtocolFrame::RadioState(RNodeRadioState::Off) | RNodeProtocolFrame::Reset => {
+                *effective = EffectiveSettings::default();
+            }
+            RNodeProtocolFrame::TransmitPower(_) if effective.radio_on => {
+                effective.confirmed = true;
+            }
+            _ => {}
         }
     }
 
@@ -410,6 +500,9 @@ impl RNodeProtocolState {
                 return RNodeReadiness::Blocked(Mismatch(CodingRate));
             }
             Some(_) => {}
+        }
+        if self.effective.is_some_and(|effective| !effective.confirmed) {
+            return RNodeReadiness::Blocked(Missing(TransmitPower));
         }
         match self.evidence.tx_power {
             None => return RNodeReadiness::Blocked(Missing(TransmitPower)),
@@ -1000,5 +1093,98 @@ mod tests {
             state.readiness(),
             RNodeReadiness::Blocked(RNodeReadinessBlocker::RadioInitialisationFault)
         );
+    }
+
+    #[test]
+    fn only_configuration_and_firmware_rejections_are_definitive() {
+        use RNodeReadinessBlocker::{Mismatch, Missing, RadioInitialisationFault};
+        use RNodeReadinessEvidence::{Firmware, TransmitPower};
+
+        assert_eq!(
+            Mismatch(TransmitPower).rejected_evidence(),
+            Some(TransmitPower)
+        );
+        let unsupported = RNodeReadinessBlocker::UnsupportedFirmware {
+            observed: RNodeFirmwareVersion::new(1, 51),
+            minimum: RNodeFirmwareVersion::MINIMUM_SUPPORTED,
+        };
+        assert_eq!(unsupported.rejected_evidence(), Some(Firmware));
+        assert_eq!(Missing(TransmitPower).rejected_evidence(), None);
+        assert_eq!(RadioInitialisationFault.rejected_evidence(), None);
+
+        let mut state = ready_state();
+        state.apply_frame(rnode::CMD_TXPOWER, &[TARGET.tx_power - 4]);
+        let RNodeReadiness::Blocked(blocker) = state.readiness() else {
+            panic!("a different transmit power echo must block readiness");
+        };
+        assert_eq!(blocker.rejected_evidence(), Some(TransmitPower));
+    }
+
+    fn apply_all(state: &mut RNodeProtocolState, frames: &[(u8, Vec<u8>)]) {
+        for (command, payload) in frames {
+            state.apply_frame(*command, payload);
+        }
+    }
+
+    #[test]
+    fn effective_settings_wait_for_a_transmit_power_echo_after_radio_on() {
+        let mut state = RNodeProtocolState::with_effective_settings(TARGET);
+        apply_all(&mut state, &required_frames());
+        // Pre-RADIO_ON echoes alone satisfy the order-independent reducer only.
+        assert_eq!(
+            state.readiness(),
+            RNodeReadiness::Blocked(RNodeReadinessBlocker::Missing(
+                RNodeReadinessEvidence::TransmitPower
+            ))
+        );
+        assert_eq!(state.definitive_rejection(), None);
+
+        // An unchanged value still confirms, and reports the change.
+        assert_eq!(
+            state.apply_frame(rnode::CMD_TXPOWER, &[TARGET.tx_power]),
+            RNodeProtocolEffect::EvidenceChanged(RNodeReadinessEvidence::TransmitPower)
+        );
+        assert_eq!(state.readiness(), RNodeReadiness::Ready);
+
+        // A radio that turns off needs a fresh confirmation.
+        state.apply_frame(rnode::CMD_RADIO_STATE, &[rnode::RADIO_STATE_OFF]);
+        state.apply_frame(rnode::CMD_RADIO_STATE, &[rnode::RADIO_STATE_ON]);
+        assert_ne!(state.readiness(), RNodeReadiness::Ready);
+        state.apply_frame(rnode::CMD_TXPOWER, &[TARGET.tx_power]);
+        assert_eq!(state.readiness(), RNodeReadiness::Ready);
+    }
+
+    #[test]
+    fn effective_settings_judge_the_amplifier_mapped_echo() {
+        // A cold amplifier board echoes the request, then its floor once on.
+        let target = RNodeProtocolTarget::new(915_000_000, 125_000, 7, 5, 2);
+        let mut state = RNodeProtocolState::with_effective_settings(target);
+        let mut frames = required_frames().to_vec();
+        frames[6] = (rnode::CMD_TXPOWER, vec![2]);
+        apply_all(&mut state, &frames);
+        assert_eq!(state.definitive_rejection(), None);
+
+        state.apply_frame(rnode::CMD_TXPOWER, &[13]);
+        assert_eq!(
+            state.definitive_rejection(),
+            Some(RNodeReadinessEvidence::TransmitPower)
+        );
+
+        // The legacy reducer accepts the same cold echoes.
+        let mut legacy = RNodeProtocolState::new(target);
+        apply_all(&mut legacy, &frames);
+        assert_eq!(legacy.readiness(), RNodeReadiness::Ready);
+    }
+
+    #[test]
+    fn effective_settings_reset_with_the_device() {
+        let mut state = RNodeProtocolState::with_effective_settings(TARGET);
+        apply_all(&mut state, &required_frames());
+        state.apply_frame(rnode::CMD_TXPOWER, &[TARGET.tx_power]);
+        assert_eq!(state.readiness(), RNodeReadiness::Ready);
+
+        state.apply_frame(rnode::CMD_RESET, &[0xF8]);
+        apply_all(&mut state, &required_frames());
+        assert_ne!(state.readiness(), RNodeReadiness::Ready);
     }
 }

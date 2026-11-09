@@ -1,15 +1,16 @@
-//! Interface Access Control (IFAC) signing and verification.
+//! Interface Access Control (IFAC) packet encoding and verification.
 //!
-//! IFAC authenticates every packet on a closed-membership interface. A shared
-//! interface key drives both an Ed25519 signing key (the tag is the last
-//! `ifac_size` bytes of the signature) and an HKDF-XOR mask over the header
-//! and payload — the tag itself is left in the clear because receivers need it
-//! to regenerate the mask. Packets without a valid tag are dropped before any
-//! routing decision, so unauthorised peers can neither send nor decode traffic.
+//! The shared interface key seeds an Ed25519 signer. The final `ifac_size`
+//! signature bytes form a tag, which also drives an HKDF-XOR mask over the
+//! packet. Before masking, the layout is `[flags|0x80, hops, tag, rest]`.
+//! The tag stays clear and the IFAC presence bit remains set; the remaining
+//! header bits and payload are masked.
 //!
-//! Wire layout matches the Python reference (`Transport.transmit` /
-//! `Transport.inbound`): `[flags|0x80, hops, tag(ifac_size), payload]` with
-//! everything except the tag masked.
+//! IFAC gates access to one configured interface. Members share its key, so
+//! a valid tag does not identify an individual member or replace destination
+//! or Link encryption. These helpers do not reject replays or validate the
+//! complete inner packet. The transport actor drops failed IFAC verification
+//! on wire ingress before parsing the inner packet.
 
 use rns_crypto::ed25519::Ed25519PrivateKey;
 use rns_crypto::hkdf::hkdf_sha256;
@@ -18,28 +19,67 @@ use subtle::ConstantTimeEq;
 /// Bit 7 of byte 0 signals IFAC presence, regardless of `ifac_size`.
 const IFAC_FLAG: u8 = 0x80;
 
+/// RFC5869 SHA256 expansion bound, including the IFAC tag itself.
+pub const MAX_IFAC_WIRE_BYTES: usize = 255 * 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IfacSignError {
+    #[error("IFAC tag size must be 1..=64")]
+    InvalidTagSize,
+    #[error("packet is shorter than the two-byte header")]
+    ShortPacket,
+    #[error("complete IFAC packet exceeds the 8160-byte mask expansion limit")]
+    PacketTooLarge,
+}
+
 /// Stamp a packet with its IFAC tag and XOR mask.
 ///
 /// `ifac_key` is the 64-byte derived interface key: bytes [32..64) seed the
-/// Ed25519 signer, and the full key acts as HKDF salt (Python uses
-/// `interface.ifac_key` in both roles, so the split must not change).
+/// Ed25519 signer, and the full key acts as HKDF salt. Supply an inner packet
+/// with bit 7 of byte 0 clear. This wrapper performs the same checks as
+/// [`try_ifac_sign`] and panics on its errors.
+///
+/// # Panics
+///
+/// Panics for a tag outside 1..=64, a packet shorter than two bytes, or a
+/// complete IFAC packet above 8160 bytes. Use [`try_ifac_sign`] when metadata
+/// or packet size is caller-provided. Transport egress uses the checked form.
 pub fn ifac_sign(packet: &[u8], ifac_key: &[u8; 64], ifac_size: usize) -> Vec<u8> {
-    assert!(ifac_size > 0 && ifac_size <= 64, "ifac_size must be 1..=64");
-    assert!(
-        packet.len() >= 2,
-        "packet must have at least 2 bytes (header)"
-    );
+    try_ifac_sign(packet, ifac_key, ifac_size).expect("invalid IFAC signing arguments")
+}
 
-    let signing_key_bytes: [u8; 32] = ifac_key[32..64]
+/// Sign and mask with checked tag size and byte length. Accepts tag sizes
+/// of 1..=64 bytes and inner packets of at least two bytes, provided packet
+/// plus tag is at most [`MAX_IFAC_WIRE_BYTES`]. This is not full packet validation: the
+/// caller must supply an inner packet with the IFAC flag clear. A two-byte
+/// inner packet can be signed here but is rejected by [`ifac_verify`], which
+/// requires at least one additional byte after the two-byte header.
+pub fn try_ifac_sign(
+    packet: &[u8],
+    ifac_key: &[u8; 64],
+    ifac_size: usize,
+) -> Result<Vec<u8>, IfacSignError> {
+    if !(1..=64).contains(&ifac_size) {
+        return Err(IfacSignError::InvalidTagSize);
+    }
+    if packet.len() < 2 {
+        return Err(IfacSignError::ShortPacket);
+    }
+    let mask_len = packet
+        .len()
+        .checked_add(ifac_size)
+        .filter(|len| *len <= MAX_IFAC_WIRE_BYTES)
+        .ok_or(IfacSignError::PacketTooLarge)?;
+
+    let signing_seed: &[u8; 32] = ifac_key[32..64]
         .try_into()
         .expect("ifac_key is [u8; 64]; slice [32..64] is always 32 bytes");
-    let ed_key = Ed25519PrivateKey::from_bytes(&signing_key_bytes);
+    let ed_key = Ed25519PrivateKey::from_bytes(signing_seed);
     let signature = ed_key.sign(packet);
     let tag = &signature[64 - ifac_size..];
 
-    let mask_len = packet.len() + ifac_size;
-    let mask =
-        hkdf_sha256(mask_len, tag, Some(ifac_key), None).expect("HKDF mask generation failed");
+    let mask = hkdf_sha256(mask_len, tag, Some(ifac_key), None)
+        .map_err(|_| IfacSignError::PacketTooLarge)?;
 
     let mut new_raw = Vec::with_capacity(2 + ifac_size + packet.len() - 2);
     new_raw.push(packet[0] | IFAC_FLAG);
@@ -61,12 +101,15 @@ pub fn ifac_sign(packet: &[u8], ifac_key: &[u8; 64], ifac_size: usize) -> Vec<u8
         }
     }
 
-    masked_raw
+    Ok(masked_raw)
 }
 
-/// Strip and authenticate an IFAC-stamped packet, returning the plain inner
-/// form when the tag matches. `None` on any failure — callers should drop the
-/// packet silently to avoid leaking membership probes.
+/// Unmask an IFAC packet and compare its tag against the supplied shared key.
+/// Return the inner packet bytes on a match; application payloads can still
+/// be encrypted. Reject missing flags, invalid tag sizes, packets with no
+/// byte after the two-byte header and tag, oversized masks, and mismatched
+/// tags. The comparison is constant-time; no inner packet parsing or replay
+/// check is performed. Callers must discard `None` results.
 pub fn ifac_verify(raw: &[u8], ifac_key: &[u8; 64], ifac_size: usize) -> Option<Vec<u8>> {
     if ifac_size == 0 || ifac_size > 64 {
         return None;
@@ -98,10 +141,10 @@ pub fn ifac_verify(raw: &[u8], ifac_key: &[u8; 64], ifac_size: usize) -> Option<
     new_raw.extend_from_slice(&new_header);
     new_raw.extend_from_slice(&unmasked_raw[2 + ifac_size..]);
 
-    let signing_key_bytes: [u8; 32] = ifac_key[32..64]
+    let signing_seed: &[u8; 32] = ifac_key[32..64]
         .try_into()
         .expect("ifac_key is [u8; 64]; slice [32..64] is always 32 bytes");
-    let ed_key = Ed25519PrivateKey::from_bytes(&signing_key_bytes);
+    let ed_key = Ed25519PrivateKey::from_bytes(signing_seed);
     let expected_sig = ed_key.sign(&new_raw);
     let expected_ifac = &expected_sig[64 - ifac_size..];
 
@@ -113,8 +156,8 @@ pub fn ifac_verify(raw: &[u8], ifac_key: &[u8; 64], ifac_size: usize) -> Option<
     }
 }
 
-/// Whether a raw packet carries the IFAC flag. Cheap pre-check to avoid
-/// running the full verify path on clear-interface traffic.
+/// Whether a nonempty byte slice has the IFAC presence bit set. This does
+/// not establish a valid tag, packet length or interface membership.
 pub fn has_ifac_flag(raw: &[u8]) -> bool {
     !raw.is_empty() && raw[0] & IFAC_FLAG != 0
 }

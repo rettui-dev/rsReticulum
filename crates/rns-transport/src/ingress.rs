@@ -1,13 +1,14 @@
 //! Per-interface ingress/egress control for announce and path-request floods.
 //!
-//! Each interface owns one `IngressController`. The inbound path consults it
-//! on every announce — when the incoming rate crosses the burst threshold the
-//! controller activates a hold state, shunts subsequent announces into a
-//! per-destination hold buffer, and the maintenance tick releases them later
-//! in hop-priority order. The split thresholds for freshly-seen vs. mature
-//! interfaces (`IC_BURST_FREQ_NEW` vs. `IC_BURST_FREQ`) give newly-online
-//! links time to catch up from the network backlog without triggering the
-//! limiter on the first burst of announces.
+//! A controller tracks explicitly recorded samples and provides limiter
+//! decisions and a destination-keyed announce hold buffer. The actor applies
+//! announce holding to unknown destinations, excluding local-client traffic
+//! and replies to pending path requests. Held entries are released one at a
+//! time by the caller, subject to a time gate, frequency and hop priority.
+//!
+//! New interfaces use lower default burst thresholds than established ones.
+//! Ingress and optional outgoing path-request control have separate switches;
+//! neither setting is a general packet bandwidth limit.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -21,8 +22,10 @@ use crate::constants::{
     MAX_HELD_ANNOUNCES, OA_FREQ_SAMPLES, OP_FREQ_SAMPLES, PATHFINDER_M, PR_FREQ_DECAY,
 };
 
-/// Per-interface ingress overrides parsed from `[interface.<name>] ic_*` keys.
-/// Any field left `None` falls back to the corresponding crate-level constant.
+/// Per-interface limiter settings. `None` keeps the controller default.
+/// Frequencies are events per second, durations are seconds, and `max_held`
+/// limits destination count rather than bytes. Validation accepts zero;
+/// disable ingress with `enabled = Some(false)`, not zero thresholds.
 #[derive(Debug, Clone, Default)]
 pub struct IngressOverrides {
     pub enabled: Option<bool>,
@@ -39,7 +42,49 @@ pub struct IngressOverrides {
     pub egress_control: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid ingress override {field}: must be finite, nonnegative and representable")]
+pub struct IngressOverrideError {
+    pub field: &'static str,
+}
+fn valid_frequency(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+fn valid_time(value: f64) -> bool {
+    Duration::try_from_secs_f64(value)
+        .ok()
+        .is_some_and(|duration| Instant::now().checked_add(duration).is_some())
+}
+
 impl IngressOverrides {
+    /// Reject nonfinite or negative frequencies and durations that cannot be
+    /// added to the current monotonic clock. This does not cap `max_held` or
+    /// establish a maximum memory budget.
+    pub fn validate(&self) -> Result<(), IngressOverrideError> {
+        for (field, value) in [
+            ("ic_burst_freq_new", self.burst_freq_new),
+            ("ic_burst_freq", self.burst_freq),
+            ("ic_pr_burst_freq_new", self.pr_burst_freq_new),
+            ("ic_pr_burst_freq", self.pr_burst_freq),
+            ("ec_pr_freq", self.ec_pr_freq),
+        ] {
+            if value.is_some_and(|value| !valid_frequency(value)) {
+                return Err(IngressOverrideError { field });
+            }
+        }
+        for (field, value) in [
+            ("ic_new_time", self.new_time),
+            ("ic_burst_hold", self.burst_hold),
+            ("ic_burst_penalty", self.burst_penalty),
+            ("ic_held_release_interval", self.held_release_interval),
+        ] {
+            if value.is_some_and(|value| !valid_time(value)) {
+                return Err(IngressOverrideError { field });
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.enabled.is_none()
             && self.burst_freq_new.is_none()
@@ -66,6 +111,10 @@ pub struct HeldAnnounce {
     pub receiving_interface_id: u64,
 }
 
+/// Monotonic-clock samples and limiter state for one interface. Record events
+/// through the `received_*`/`sent_*` methods before consulting limiters. Status
+/// frequency getters ignore stale samples without mutation; limiter checks
+/// trim at most one stale sample and can therefore calculate a different rate.
 #[derive(Debug)]
 pub struct IngressController {
     created: Instant,
@@ -85,6 +134,11 @@ pub struct IngressController {
     /// Earliest instant at which the next held announce may be released.
     held_release: Instant,
     held_announces: HashMap<[u8; 16], HeldAnnounce>,
+    /// Python `arxc`/`atxc`/`prxc`/`ptxc`: every sample, unbounded.
+    announces_received: u64,
+    announces_sent: u64,
+    path_requests_received: u64,
+    path_requests_sent: u64,
 
     burst_freq_new: f64,
     burst_freq: f64,
@@ -115,6 +169,10 @@ impl IngressController {
             pr_burst_activated: now,
             held_release: now,
             held_announces: HashMap::new(),
+            announces_received: 0,
+            announces_sent: 0,
+            path_requests_received: 0,
+            path_requests_sent: 0,
             burst_freq_new: IC_BURST_FREQ_NEW,
             burst_freq: IC_BURST_FREQ,
             pr_burst_freq_new: IC_PR_BURST_FREQ_NEW,
@@ -129,19 +187,45 @@ impl IngressController {
         }
     }
 
-    /// Always-permissive controller — use when ingress control is switched off
-    /// at the transport or interface level. The state machine still compiles
-    /// samples so operators can read frequency stats, but `should_ingress_limit`
-    /// is hard-wired to `false`.
+    /// Create default settings with ingress limiting disabled. Explicit sample
+    /// recording still works; both inbound limiter checks return false. The
+    /// default outgoing path-request limiter is also disabled.
     pub fn disabled() -> Self {
         let mut ctrl = Self::new();
         ctrl.enabled = false;
         ctrl
     }
 
-    /// Controller with per-interface overrides applied; unset fields keep
-    /// their compile-time defaults.
+    /// Validate and apply settings to a new controller. Unset fields keep
+    /// defaults; ingress is enabled and outgoing path-request control is off.
+    pub fn try_with_overrides(overrides: &IngressOverrides) -> Result<Self, IngressOverrideError> {
+        overrides.validate()?;
+        Ok(Self::apply_overrides(overrides))
+    }
+
+    /// Compatibility constructor that discards invalid frequency/duration
+    /// overrides and keeps their defaults. Prefer [`Self::try_with_overrides`]
+    /// when invalid configuration must be reported.
+    #[deprecated(note = "use try_with_overrides for configuration validation")]
     pub fn with_overrides(overrides: &IngressOverrides) -> Self {
+        let mut safe = overrides.clone();
+        safe.burst_freq_new = safe.burst_freq_new.filter(|value| valid_frequency(*value));
+        safe.burst_freq = safe.burst_freq.filter(|value| valid_frequency(*value));
+        safe.pr_burst_freq_new = safe
+            .pr_burst_freq_new
+            .filter(|value| valid_frequency(*value));
+        safe.pr_burst_freq = safe.pr_burst_freq.filter(|value| valid_frequency(*value));
+        safe.ec_pr_freq = safe.ec_pr_freq.filter(|value| valid_frequency(*value));
+        safe.new_time = safe.new_time.filter(|value| valid_time(*value));
+        safe.burst_hold = safe.burst_hold.filter(|value| valid_time(*value));
+        safe.burst_penalty = safe.burst_penalty.filter(|value| valid_time(*value));
+        safe.held_release_interval = safe
+            .held_release_interval
+            .filter(|value| valid_time(*value));
+        Self::apply_overrides(&safe)
+    }
+
+    fn apply_overrides(overrides: &IngressOverrides) -> Self {
         let mut ctrl = Self::new();
         if let Some(v) = overrides.enabled {
             ctrl.enabled = v;
@@ -210,9 +294,9 @@ impl IngressController {
         self.held_release_interval
     }
 
-    /// Earliest instant at which the next held announce may be released. The
-    /// cooldown starts when burst mode activates (not deactivates) so a
-    /// prolonged burst cannot starve existing holds.
+    /// Time gate for the next held release, set on burst activation and after
+    /// each release. Reaching this instant is insufficient by itself: release
+    /// also requires the measured frequency to be below its threshold.
     pub fn held_release_at(&self) -> Instant {
         self.held_release
     }
@@ -226,19 +310,39 @@ impl IngressController {
     }
 
     pub fn received_announce(&mut self) {
+        self.announces_received = self.announces_received.saturating_add(1);
         push_sample(&mut self.ia_freq_deque, IA_FREQ_SAMPLES, Instant::now());
     }
 
     pub fn sent_announce(&mut self) {
+        self.announces_sent = self.announces_sent.saturating_add(1);
         push_sample(&mut self.oa_freq_deque, OA_FREQ_SAMPLES, Instant::now());
     }
 
     pub fn received_path_request(&mut self) {
+        self.path_requests_received = self.path_requests_received.saturating_add(1);
         push_sample(&mut self.ip_freq_deque, IP_FREQ_SAMPLES, Instant::now());
     }
 
     pub fn sent_path_request(&mut self) {
+        self.path_requests_sent = self.path_requests_sent.saturating_add(1);
         push_sample(&mut self.op_freq_deque, OP_FREQ_SAMPLES, Instant::now());
+    }
+
+    pub fn announces_received(&self) -> u64 {
+        self.announces_received
+    }
+
+    pub fn announces_sent(&self) -> u64 {
+        self.announces_sent
+    }
+
+    pub fn path_requests_received(&self) -> u64 {
+        self.path_requests_received
+    }
+
+    pub fn path_requests_sent(&self) -> u64 {
+        self.path_requests_sent
     }
 
     pub fn incoming_announce_frequency(&self) -> f64 {
@@ -273,10 +377,11 @@ impl IngressController {
         )
     }
 
-    /// Whether inbound announces should currently be held. Also updates the
-    /// internal burst state — an exit from burst only happens once the
-    /// frequency has dropped *and* `burst_hold` seconds have passed since
-    /// activation, preventing flapping on a noisy interface.
+    /// Update announce burst state and return whether selected inbound announces
+    /// should be held. Clearing a burst requires frequency below threshold,
+    /// elapsed time greater than `burst_hold`, and at least six samples in the
+    /// trimmed deque. The call that clears the state still returns true; a later
+    /// call can return false. Disabled ingress always returns false.
     pub fn should_ingress_limit(&mut self) -> bool {
         if !self.enabled {
             return false;
@@ -307,15 +412,19 @@ impl IngressController {
         } else if ia_freq > freq_threshold {
             self.burst_active = true;
             self.burst_activated = now;
-            self.held_release = now + Duration::from_secs_f64(self.burst_penalty);
+            self.held_release = now
+                .checked_add(Duration::from_secs_f64(self.burst_penalty))
+                .unwrap_or(now);
             true
         } else {
             false
         }
     }
 
-    /// Whether unknown recursive path-request discovery should be suppressed
-    /// on this ingress interface.
+    /// Update the separate path-request burst state for unknown recursive
+    /// discovery. Clearing requires frequency below threshold and elapsed
+    /// time greater than `burst_hold`; that clearing call still returns true.
+    /// Disabled ingress always returns false.
     pub fn should_ingress_limit_pr(&mut self) -> bool {
         if !self.enabled {
             return false;
@@ -351,8 +460,9 @@ impl IngressController {
         }
     }
 
-    /// Whether outgoing path-request transmission should be skipped on this
-    /// interface. This limiter is off by default in Reticulum 1.2.5.
+    /// Whether outgoing path requests exceed `ec_pr_freq` with at least six
+    /// samples remaining. Controlled by `egress_control`, independently of
+    /// inbound `enabled`, and disabled by default in this implementation.
     pub fn should_egress_limit_pr(&mut self) -> bool {
         if !self.egress_control {
             return false;
@@ -366,6 +476,10 @@ impl IngressController {
         op_freq > self.ec_pr_freq && self.op_freq_deque.len() >= IC_BURST_MIN_SAMPLES
     }
 
+    /// Store or replace an announce by destination hash, without validating
+    /// its packet. Discard hop counts of 127 or more and new destinations when
+    /// `max_held` is reached; existing destinations can still be replaced.
+    /// This does not consult the enabled flag or a limiter decision.
     pub fn hold_announce(&mut self, announce: HeldAnnounce) {
         // Python 1.3.8 Interface.py:221-222: announces already at the hop cap
         // would be dropped by every receiver on release — don't hold them.
@@ -381,10 +495,11 @@ impl IngressController {
     }
 
     /// Release at most one held announce per call — the one with the lowest
-    /// hop count, so short-path announces win priority. This intentionally
-    /// does not consult `should_ingress_limit()`: upstream releases held
-    /// announces based on release time and current announce frequency, even if
-    /// the displayed burst state has not cleared yet.
+    /// hop count; ties have no defined order. Both the release time and a
+    /// frequency strictly below the current threshold are required. It does
+    /// not consult `should_ingress_limit` or the enabled flag, and can release
+    /// while burst state remains set. The returned entry is removed; the caller
+    /// must process it, since this helper does not send packets.
     pub fn try_release_held(&mut self) -> Option<HeldAnnounce> {
         if self.held_announces.is_empty() {
             return None;
@@ -417,7 +532,9 @@ impl IngressController {
             .map(|(hash, _)| *hash)?;
 
         let announce = self.held_announces.remove(&best_hash)?;
-        self.held_release = now + Duration::from_secs_f64(self.held_release_interval);
+        self.held_release = now
+            .checked_add(Duration::from_secs_f64(self.held_release_interval))
+            .unwrap_or(now);
         Some(announce)
     }
 
@@ -509,6 +626,28 @@ fn sample_age(now: Instant, sample: Instant) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[allow(deprecated)]
+    fn hostile_ingress_overrides_are_rejected_or_individually_defaulted() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+            let overrides = super::IngressOverrides {
+                burst_penalty: Some(bad),
+                burst_freq: Some(4.0),
+                ..Default::default()
+            };
+            assert!(super::IngressController::try_with_overrides(&overrides).is_err());
+            let safe = super::IngressController::with_overrides(&overrides);
+            assert_eq!(safe.burst_freq, 4.0);
+            assert_eq!(safe.burst_penalty, super::IC_BURST_PENALTY);
+        }
+        let zero = super::IngressOverrides {
+            burst_penalty: Some(0.0),
+            burst_freq: Some(0.0),
+            ..Default::default()
+        };
+        assert!(super::IngressController::try_with_overrides(&zero).is_ok());
+    }
+
     use super::*;
 
     fn push_samples(
@@ -569,6 +708,38 @@ mod tests {
             ctrl.received_announce();
         }
         assert!(!ctrl.should_ingress_limit());
+    }
+
+    /// Python 1.5.5 counts every announce and path request it receives or
+    /// sends (`arxc`/`atxc`/`prxc`/`ptxc`, Interface.py:303-325), past the
+    /// bounded frequency windows and with ingress control off.
+    #[test]
+    fn announce_and_path_request_counts_outlast_the_sample_windows() {
+        for mut ctrl in [IngressController::new(), IngressController::disabled()] {
+            assert_eq!(
+                (
+                    ctrl.announces_received(),
+                    ctrl.announces_sent(),
+                    ctrl.path_requests_received(),
+                    ctrl.path_requests_sent()
+                ),
+                (0, 0, 0, 0)
+            );
+            for _ in 0..IA_FREQ_SAMPLES + 2 {
+                ctrl.received_announce();
+            }
+            for _ in 0..2 {
+                ctrl.sent_announce();
+            }
+            ctrl.received_path_request();
+            for _ in 0..OP_FREQ_SAMPLES + 3 {
+                ctrl.sent_path_request();
+            }
+            assert_eq!(ctrl.announces_received(), IA_FREQ_SAMPLES as u64 + 2);
+            assert_eq!(ctrl.announces_sent(), 2);
+            assert_eq!(ctrl.path_requests_received(), 1);
+            assert_eq!(ctrl.path_requests_sent(), OP_FREQ_SAMPLES as u64 + 3);
+        }
     }
 
     #[test]
@@ -719,11 +890,12 @@ mod tests {
         );
         assert!(!disabled.should_egress_limit_pr());
 
-        let mut ctrl = IngressController::with_overrides(&IngressOverrides {
+        let mut ctrl = IngressController::try_with_overrides(&IngressOverrides {
             egress_control: Some(true),
             ec_pr_freq: Some(EC_PR_FREQ),
             ..Default::default()
-        });
+        })
+        .unwrap();
         push_samples(
             &mut ctrl.op_freq_deque,
             OP_FREQ_SAMPLES,

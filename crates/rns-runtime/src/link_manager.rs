@@ -1,11 +1,27 @@
-//! Responder side of Reticulum links: accepts link requests, holds per-link
-//! state (session keys, channel, in/outbound transfers), drives keepalives
-//! and teardown. Lives here to break the rns-transport ↔ rns-link cycle.
+//! Responder-side Reticulum Links: handshakes, encrypted packets, Channels,
+//! requests and Resources. [`LinkManager`] owns the per-Link state and timers.
+//! Run it continuously, or combine `step`/`try_step` with periodic `tick` calls.
+//!
+//! Configure application admission and event receivers before running. Request
+//! allow-lists, ordinary-packet proof policy and ordinary-Resource acceptance
+//! are separate controls; verifying a LinkIdentify does not authorize every
+//! operation. Callbacks run on the manager task and must return promptly.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+pub use crate::deferred_request::{
+    DeferredRequestResponder, DeferredResponseError, DeferredResponseOutcome,
+};
+use crate::inbound_link_packet::{
+    APPLICATION_PACKET_LIFETIME, Decision, PacketDispatch, PacketEpoch, PendingInboundPacket,
+};
+pub use crate::inbound_link_packet::{
+    InboundLinkPacket, LinkPacketConfigurationError, LinkPacketReceipt, LinkPacketReceiptOutcome,
+    LinkPacketRejection,
+};
 use bytes::Bytes;
+use rns_identity::destination::ProofStrategy;
 use tokio::sync::{mpsc, oneshot};
 
 use rns_crypto::ed25519::Ed25519PrivateKey;
@@ -52,6 +68,8 @@ enum LegacyTerminalNotification {
 struct ActiveLink {
     link: Link,
     _interface_id: u64,
+    interface_owner: Option<rns_transport::messages::InterfaceOwnerId>,
+    endpoint_authority: Option<rns_transport::link_endpoint_dispatch::LinkEndpointDispatchToken>,
     /// Created lazily on first CHANNEL packet.
     channel: Option<LinkChannel>,
     inbound_resources: HashMap<[u8; 32], InboundTransfer>,
@@ -69,6 +87,7 @@ struct PendingResponderEndpointBind {
     result_rx: ResponderBindReceiver,
     register_link: TransportMessage,
     proof: TransportMessage,
+    proof_len: usize,
 }
 
 enum ResponderBindReceiver {
@@ -194,11 +213,13 @@ pub struct LinkResourceProof {
     pub resource_hash: [u8; 32],
 }
 
-/// Valid delivery proof for a non-Link packet registered by an application.
+/// Valid delivery proof for an application-registered non-Link packet.
 ///
-/// The transport actor authenticates the proof before emitting this event.
-/// The message identifier is the opaque value supplied with
-/// [`TransportMessage::RegisterReceipt`].
+/// The transport verifies the proof against the receipt's destination signing
+/// key before emitting this event. The message identifier is the opaque value
+/// supplied with [`TransportMessage::RegisterReceipt`] or
+/// [`TransportMessage::RegisterReceiptWithProof`]. This does not acknowledge
+/// remote application processing or persistence.
 #[derive(Debug, Clone)]
 pub struct DestinationDeliveryProof {
     pub msg_id: String,
@@ -315,10 +336,12 @@ pub enum LinkManagerCommand {
         reason: CloseReason,
         send_teardown: bool,
     },
-    /// Broadcast an announce using the manager's owned Destination.
+    /// Request an announce through the custom announce handler, if installed,
+    /// otherwise through the owned Destination.
     Announce,
-    /// Broadcast an announce with the same options exposed by Python's
-    /// `Destination.announce`.
+    /// Build an announce with explicit app data, path-response, tag,
+    /// interface and ratchet options. Success means local staging, possibly
+    /// in the manager retry queue; it does not confirm transmission.
     AnnounceWith {
         options: DestinationAnnounceOptions,
         result_tx: Option<oneshot::Sender<Result<(), DestinationControlError>>>,
@@ -334,7 +357,8 @@ pub enum LinkManagerCommand {
         app_data: Option<Vec<u8>>,
         result_tx: Option<oneshot::Sender<Result<(), DestinationControlError>>>,
     },
-    /// Register or replace a Python-compatible per-path request handler.
+    /// Register or replace a per-path handler with its own admission policy.
+    /// See [`LinkManager::register_request_handler`].
     RegisterRequestHandler {
         path: String,
         allow: AllowPolicy,
@@ -357,7 +381,8 @@ pub struct DestinationAnnounceOptions {
     pub path_response: bool,
     pub attached_interface: Option<rns_transport::messages::InterfaceId>,
     pub tag: Option<Vec<u8>>,
-    /// Public ratchet key to advertise, when the caller manages a ratchet ring.
+    /// Public ratchet key to advertise. With a manager-owned persistent ring,
+    /// an explicitly supplied key must match its current key.
     pub ratchet: Option<[u8; 32]>,
 }
 
@@ -377,32 +402,36 @@ pub enum DestinationControlError {
     TransportUnavailable,
 }
 
-/// Resource hash + sender metadata (e.g. rncp filename).
+/// Completed inbound payload with its logical Resource hash and optional
+/// sender metadata. Automatic completion stages a proof before application
+/// processing; the application still owns validation and persistence.
 #[derive(Debug, Clone)]
 pub struct ResourceCompletion {
     pub link_id: [u8; 16],
     pub resource_hash: [u8; 32],
     pub data: Vec<u8>,
-    /// msgpack-encoded metadata, if the sender attached any.
+    /// Opaque metadata bytes, if supplied by the sender. Applications such
+    /// as rncp use MessagePack; this type does not validate that encoding.
     pub metadata: Option<Vec<u8>>,
 }
 
-/// Ordered, capacity-lossless Link accounting notifications.
+/// Ordered Link accounting notifications on an opt-in unbounded channel.
 ///
-/// This opt-in stream contains validated ordinary Link-packet proofs, Resource
-/// starts and conclusions, ordinary inbound completion payloads, and Link
-/// closure in manager-observation order. It also observes exact bounded
-/// outbound wait windows. UI progress remains available only through the
-/// bounded best-effort Resource event channel. Delivery is
-/// guaranteed while the unbounded receiver remains alive. Request Resources
-/// retain their start and conclusion events but dispatch inline and never
-/// produce a [`LinkManagerAccountingEvent::ResourceCompletion`].
+/// The stream includes ordinary Link-packet proofs, Resource starts and
+/// conclusions, inbound completion payloads, Link closure and outbound wait
+/// windows in manager-observation order. Progress uses the separate bounded
+/// Resource-event channel. A live receiver prevents capacity drops, but does
+/// not guarantee consumption or persistence; drain it to avoid memory growth.
+/// Request Resources retain lifecycle events and dispatch to request handlers,
+/// without a [`LinkManagerAccountingEvent::ResourceCompletion`].
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum LinkManagerAccountingEvent {
-    /// Exact bounded wait for an ordinary outbound packet: local command
-    /// admission first, then the Link RTT proof window on endpoint acceptance.
-    /// Endpoint acceptance is not radio transmission or remote delivery.
+    /// A local-admission or peer-proof wait window for an ordinary packet.
+    /// Retain `started_at` when consuming a delayed event. Exact dispatch
+    /// starts the proof window at driver admission; the legacy queued path
+    /// uses an allowance and retains `awaiting_admission`. These observations
+    /// are not on-air or remote-delivery acknowledgments.
     OutboundPacketWait {
         receipt: LinkPacketSendReceipt,
         started_at: std::time::Instant,
@@ -410,9 +439,9 @@ pub enum LinkManagerAccountingEvent {
         awaiting_admission: bool,
         cancellation: Option<LinkEndpointDispatchCancellation>,
     },
-    /// Exact bounded wait currently owned by an outbound logical Resource.
-    /// Emitted only when its protocol deadline changes. Delayed consumers
-    /// must retain `started_at` rather than restarting the clock on receipt.
+    /// The current protocol wait window for an outbound logical Resource.
+    /// Emitted when its deadline changes. Delayed consumers must retain
+    /// `started_at` rather than restarting the clock on receipt.
     OutboundResourceWait {
         link_id: [u8; 16],
         resource_id: [u8; 32],
@@ -482,10 +511,12 @@ impl std::fmt::Debug for LinkManagerAccountingEvent {
     }
 }
 
-/// Result of an extended request handler. `Reply` is the ordinary response;
-/// `ReplyWithResource` sends an inline ack followed by a resource transfer
-/// (rncp --fetch). Python: `RNS.Resource(..., target_link=link)`.
-/// `ReplyFile` sends a **response** Resource with raw file bytes and optional
+/// Request-handler response. `Reply` uses a RESPONSE packet or, when the packed
+/// response exceeds the Link MDU, a response Resource. `ReplyWithResource`
+/// stages the acknowledgment and a separate ordinary Resource, as used by rncp
+/// fetch. Neither staging
+/// operation confirms delivery; arrival order is not guaranteed.
+/// `ReplyFile` sends a response Resource with raw file bytes and optional
 /// msgpack metadata (NomadNet `/file/...`: `{"name": <path bytes>}`).
 #[derive(Debug, Clone)]
 pub enum RequestOutcome {
@@ -493,7 +524,8 @@ pub enum RequestOutcome {
     ReplyWithResource {
         ack: Vec<u8>,
         data: Vec<u8>,
-        /// Optional msgpack-encoded metadata (e.g. `{"name": "file.bin"}`).
+        /// Optional opaque Resource metadata. rncp expects a MessagePack map
+        /// such as `{"name": "file.bin"}`; the manager does not validate it.
         metadata: Option<Vec<u8>>,
         auto_compress: bool,
     },
@@ -507,7 +539,8 @@ pub enum RequestOutcome {
         metadata: Option<Vec<u8>>,
         auto_compress: bool,
     },
-    /// Silently drop; caller sees a timeout. Useful for ACL denies.
+    /// Send no response. A waiting requester can time out; no explicit denial
+    /// is sent.
     Drop,
 }
 
@@ -523,7 +556,10 @@ pub fn pack_file_name_metadata(file_name: &str) -> Vec<u8> {
     buf
 }
 
-/// Python-compatible context supplied to a per-path Destination request handler.
+/// Context for a per-path Destination request handler. `remote_identity`
+/// comes from verified LinkIdentify, when present; the registered `AllowPolicy`
+/// is applied separately. `requested_at` is the sender's timestamp, not a
+/// trusted local arrival time.
 #[derive(Clone)]
 pub struct DestinationRequest {
     pub path: String,
@@ -545,12 +581,35 @@ type RequestHandlerEx =
 type LinkIdentityGate = Box<dyn Fn([u8; 16], [u8; 16]) -> bool + Send>;
 type ResourceAcceptHandler = Box<dyn Fn([u8; 16], &ResourceAdvertisement) -> bool + Send>;
 
+type DeferredRequestHandler =
+    Box<dyn Fn(DestinationRequest, DeferredRequestResponder) + Send + 'static>;
+enum RegisteredHandler {
+    Immediate(DestinationRequestHandler),
+    Deferred {
+        response_byte_limit: usize,
+        handler: DeferredRequestHandler,
+    },
+}
+struct PendingDeferredRequest {
+    link_id: [u8; 16],
+    request_id: [u8; 16],
+    path_hash: [u8; 16],
+    generation: u64,
+    owner: Option<rns_transport::messages::InterfaceOwnerId>,
+    auto_compress: bool,
+    response: crate::deferred_request::PendingResponse,
+}
+struct DeferredResourceLease {
+    link_id: [u8; 16],
+    resource_id: [u8; 32],
+    _lease: Arc<crate::deferred_request::RequestLease>,
+}
 struct RegisteredRequestHandler {
     path: String,
     allow: AllowPolicy,
     allowed_list: Vec<[u8; 16]>,
     auto_compress: bool,
-    handler: DestinationRequestHandler,
+    handler: RegisteredHandler,
 }
 
 struct ResourceTransferStart {
@@ -562,11 +621,22 @@ struct ResourceTransferStart {
     allow_handshake: bool,
 }
 
+/// Owns responder Links for one destination. Configure admission policies and
+/// receivers before `run` or `run_with_commands`; callbacks execute on this
+/// manager task. Ordinary Resources default to `AcceptAll`, independently of
+/// LinkIdentify and per-path request authorization.
 pub struct LinkManager {
     endpoint_dispatch: Option<rns_transport::link_endpoint_dispatch::LinkEndpointDispatchHandle>,
     endpoint_dispatch_tokens:
         HashMap<[u8; 16], rns_transport::link_endpoint_dispatch::LinkEndpointDispatchToken>,
     pending_packet_dispatches: Vec<PendingPacketDispatch>,
+    ordinary_packet_strategy: Option<ProofStrategy>,
+    inbound_link_packet_tx: Option<mpsc::Sender<InboundLinkPacket>>,
+    inbound_packet_epochs: HashMap<[u8; 16], Arc<PacketEpoch>>,
+    pending_inbound_packets: Vec<PendingInboundPacket>,
+    rejecting_packet_links: HashSet<[u8; 16]>,
+    inbound_packet_notify: Arc<tokio::sync::Notify>,
+    inbound_packet_overloads: u64,
     transport_tx: mpsc::Sender<TransportMessage>,
     event_rx: mpsc::Receiver<DestinationEvent>,
     /// Destination announces accepted while the bounded transport ingress is
@@ -596,6 +666,9 @@ pub struct LinkManager {
     destination_ratchets: Option<PersistentRatchetRing>,
     /// `(link_id, path_hash, data) -> Option<response>`.
     request_handler: Option<RequestHandler>,
+    deferred_request_notify: Arc<tokio::sync::Notify>,
+    pending_deferred_requests: Vec<PendingDeferredRequest>,
+    deferred_resource_leases: Vec<DeferredResourceLease>,
     /// Wins over `request_handler` when set; can schedule a resource transfer.
     request_handler_ex: Option<RequestHandlerEx>,
     /// Python-compatible Destination handlers keyed by truncated path hash.
@@ -619,7 +692,7 @@ pub struct LinkManager {
     resource_accept_handler: Option<ResourceAcceptHandler>,
     /// Fires when a link reaches the active state.
     link_established_tx: Option<mpsc::Sender<[u8; 16]>>,
-    /// Fires on LinkIdentify before a resource ADV can race it.
+    /// Best-effort notification on the first verified LinkIdentify.
     link_identified_tx: Option<mpsc::Sender<([u8; 16], [u8; 16])>>,
     /// Synchronous LinkIdentify gate. Returning false closes the link before
     /// later resource packets can be accepted.
@@ -675,6 +748,10 @@ impl LinkManager {
         self.endpoint_dispatch = Some(handle);
     }
 
+    /// Create a manager for an already-known destination hash, without owning
+    /// its [`Destination`] or registering it with the transport. Supply a signing
+    /// key to answer Link requests; use `with_destination` for destination
+    /// callbacks, announcements and a backend-aware identity.
     pub fn new(
         transport_tx: mpsc::Sender<TransportMessage>,
         event_rx: mpsc::Receiver<DestinationEvent>,
@@ -686,6 +763,13 @@ impl LinkManager {
             endpoint_dispatch: None,
             endpoint_dispatch_tokens: HashMap::new(),
             pending_packet_dispatches: Vec::new(),
+            ordinary_packet_strategy: None,
+            inbound_link_packet_tx: None,
+            inbound_packet_epochs: HashMap::new(),
+            pending_inbound_packets: Vec::new(),
+            rejecting_packet_links: HashSet::new(),
+            inbound_packet_notify: Arc::new(tokio::sync::Notify::new()),
+            inbound_packet_overloads: 0,
             transport_tx,
             event_rx,
             pending_destination_announces: VecDeque::new(),
@@ -706,6 +790,9 @@ impl LinkManager {
             identity: None,
             destination_ratchets: None,
             request_handler: None,
+            deferred_request_notify: Arc::new(tokio::sync::Notify::new()),
+            pending_deferred_requests: Vec::new(),
+            deferred_resource_leases: Vec::new(),
             request_handler_ex: None,
             destination_request_handlers: HashMap::new(),
             pending_inbound_request_resources: HashSet::new(),
@@ -737,7 +824,13 @@ impl LinkManager {
         }
     }
 
-    /// Wraps its own [`Destination`] so acceptance gating + dest callbacks are active.
+    /// Create a manager with an inbound SINGLE [`Destination`] and its
+    /// callbacks. This does not register the destination with the transport.
+    /// Check `destination()` before use: invalid destination construction is
+    /// logged and leaves `None` with an all-zero `destination_hash`.
+    ///
+    /// A software private identity or hardware backend is retained for signing.
+    /// A public-only identity alone cannot supply that signer.
     pub fn with_destination(
         transport_tx: mpsc::Sender<TransportMessage>,
         event_rx: mpsc::Receiver<DestinationEvent>,
@@ -764,6 +857,13 @@ impl LinkManager {
             endpoint_dispatch: None,
             endpoint_dispatch_tokens: HashMap::new(),
             pending_packet_dispatches: Vec::new(),
+            ordinary_packet_strategy: None,
+            inbound_link_packet_tx: None,
+            inbound_packet_epochs: HashMap::new(),
+            pending_inbound_packets: Vec::new(),
+            rejecting_packet_links: HashSet::new(),
+            inbound_packet_notify: Arc::new(tokio::sync::Notify::new()),
+            inbound_packet_overloads: 0,
             transport_tx,
             event_rx,
             pending_destination_announces: VecDeque::new(),
@@ -784,6 +884,9 @@ impl LinkManager {
             identity: manager_identity,
             destination_ratchets: None,
             request_handler: None,
+            deferred_request_notify: Arc::new(tokio::sync::Notify::new()),
+            pending_deferred_requests: Vec::new(),
+            deferred_resource_leases: Vec::new(),
             request_handler_ex: None,
             destination_request_handlers: HashMap::new(),
             pending_inbound_request_resources: HashSet::new(),
@@ -819,10 +922,14 @@ impl LinkManager {
         self.backchannel_links.get(identity_hash).copied()
     }
 
-    /// Enable a verified, persistent ratchet ring for the owned destination.
+    /// Enable a persistent ratchet ring for the owned destination. A current
+    /// ratchet is persisted before it is advertised or enforced.
     ///
-    /// A current ratchet is persisted before the destination starts
-    /// advertising or enforcing it.
+    /// This uses [`PersistentRatchetRing::open`], which also accepts the legacy
+    /// format whose signature covers only its current public key. If full-ring
+    /// authentication is required, first use
+    /// [`rns_identity::ratchet::RatchetRing::load_verified`] and inspect its format;
+    /// this wrapper does not expose that distinction.
     pub fn enable_persistent_ratchets(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -860,12 +967,17 @@ impl LinkManager {
         self.use_implicit_proof = use_implicit_proof;
     }
 
-    /// Shared auth map for sync request handlers (which can't borrow `self`).
-    /// Populated on `LinkIdentify`, pruned on link close.
+    /// Shared Link-id to peer-identity-hash map, populated on verified
+    /// LinkIdentify and pruned on close. This is identity bookkeeping, not an
+    /// authorization result: insertion precedes closing a rejected identity,
+    /// and callers can mutate the returned map.
     pub fn link_identities_handle(&self) -> Arc<Mutex<HashMap<[u8; 16], [u8; 16]>>> {
         Arc::clone(&self.link_identities)
     }
 
+    /// Poll local completions and handle at most one queued destination event.
+    /// False can mean either no progress or a disconnected receiver; it is not
+    /// a shutdown signal. Call `tick` periodically to advance protocol timers.
     pub fn try_step(&mut self) -> bool {
         let endpoint_progress = self.poll_link_endpoints();
         self.flush_pending_link_control();
@@ -882,12 +994,23 @@ impl LinkManager {
         }
     }
 
+    /// Wait for a destination event or local completion. False indicates a
+    /// closed receive branch. This does not schedule periodic protocol ticks;
+    /// call `tick` separately, or use `run`/`run_with_commands`.
     pub async fn step(&mut self) -> bool {
-        self.poll_link_endpoints();
+        let endpoint_progress = self.poll_link_endpoints();
         self.flush_pending_link_control();
         self.flush_pending_destination_announces();
         self.flush_pending_legacy_terminal_notifications();
+        if endpoint_progress {
+            return true;
+        }
+        let inbound_deadline = self.inbound_packet_deadline();
         tokio::select! {
+            _ = self.deferred_request_notify.notified() => { self.poll_deferred_requests(); true }
+            _ = self.inbound_packet_notify.notified() => { self.poll_inbound_packet_receipts(); true }
+            _ = crate::inbound_link_packet::wait_dispatch(&mut self.pending_inbound_packets) => { self.poll_inbound_packet_receipts(); true }
+            _ = tokio::time::sleep_until(inbound_deadline.into()) => { self.poll_inbound_packet_receipts(); true }
             event = self.event_rx.recv() => {
                 let Some(event) = event else { return false; };
                 self.handle_event(event);
@@ -902,6 +1025,9 @@ impl LinkManager {
         }
     }
 
+    /// Poll completions and advance Link, Channel and Resource timers.
+    /// Manual event loops should call this regularly (the built-in loops target
+    /// one second); a blocked callback delays timer work.
     pub fn tick(&mut self) {
         self.poll_link_endpoints();
         self.flush_pending_link_control();
@@ -935,6 +1061,9 @@ impl LinkManager {
         self.outbound_resource_waits = current;
     }
 
+    /// Run event handling with one-second protocol ticks until the destination
+    /// event channel closes, then close Links and drain endpoint ownership.
+    /// Shutdown waits for transport cleanup without its own deadline.
     pub async fn run(mut self) {
         let mut tick_interval = tokio::time::interval(std::time::Duration::from_secs(1));
 
@@ -943,7 +1072,12 @@ impl LinkManager {
             self.flush_pending_link_control();
             self.flush_pending_destination_announces();
             self.flush_pending_legacy_terminal_notifications();
+            let inbound_deadline = self.inbound_packet_deadline();
             tokio::select! {
+                _ = self.deferred_request_notify.notified() => { self.poll_deferred_requests(); }
+            _ = self.inbound_packet_notify.notified() => { self.poll_inbound_packet_receipts(); }
+                _ = crate::inbound_link_packet::wait_dispatch(&mut self.pending_inbound_packets) => { self.poll_inbound_packet_receipts(); }
+                _ = tokio::time::sleep_until(inbound_deadline.into()) => { self.poll_inbound_packet_receipts(); }
                 event = self.event_rx.recv() => {
                     match event {
                         Some(evt) => self.handle_event(evt),
@@ -963,6 +1097,10 @@ impl LinkManager {
         self.drain_shutdown_link_ownership().await;
     }
 
+    /// Run events, commands and protocol ticks until `Shutdown` or command
+    /// channel closure. Losing the destination event channel closes live Links
+    /// but leaves destination commands available. Final endpoint cleanup has
+    /// no deadline; keep the transport running until this future completes.
     pub async fn run_with_commands(mut self, mut command_rx: mpsc::Receiver<LinkManagerCommand>) {
         let mut last_tick = std::time::Instant::now();
         let mut events_closed = false;
@@ -994,9 +1132,374 @@ impl LinkManager {
                 break;
             }
 
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // Endpoint results without a waker are polled; an idle manager sleeps
+            // until an event, a command, an inbound deadline or the next tick.
+            let wake_at = if self.has_polled_endpoint_work() {
+                std::time::Instant::now() + std::time::Duration::from_millis(10)
+            } else {
+                (last_tick + std::time::Duration::from_secs(1)).min(self.inbound_packet_deadline())
+            };
+            tokio::select! {
+                _ = self.deferred_request_notify.notified() => { self.poll_deferred_requests(); }
+                _ = self.inbound_packet_notify.notified() => {},
+                _ = crate::inbound_link_packet::wait_dispatch(&mut self.pending_inbound_packets) => {},
+                command = command_rx.recv() => {
+                    if let Some(command) = command
+                        && !self.handle_command(command)
+                    {
+                        break 'run;
+                    }
+                }
+                event = self.event_rx.recv(), if !events_closed => {
+                    if let Some(event) = event {
+                        self.handle_event(event);
+                    }
+                }
+                lifecycle = self.endpoint_lifecycle_rx.recv() => {
+                    if let Some(event) = lifecycle {
+                        self.handle_endpoint_terminal(event);
+                    }
+                }
+                _ = tokio::time::sleep_until(wake_at.into()) => {},
+            }
         }
         self.drain_shutdown_link_ownership().await;
+    }
+
+    fn has_polled_endpoint_work(&self) -> bool {
+        !self.pending_packet_dispatches.is_empty()
+            || !self.pending_endpoint_binds.is_empty()
+            || !self.pending_endpoint_sends.is_empty()
+            || !self.pending_endpoint_cleanups.is_empty()
+            || !self.pending_inbound_packets.is_empty()
+            || !self.pending_deferred_requests.is_empty()
+            || self
+                .endpoint_tombstones
+                .values()
+                .any(|tombstone| tombstone.finalization_rx.is_some())
+    }
+
+    fn inbound_packet_deadline(&self) -> std::time::Instant {
+        self.pending_inbound_packets
+            .iter()
+            .map(|p| p.deadline)
+            .chain(
+                self.pending_deferred_requests
+                    .iter()
+                    .map(|p| p.response.deadline()),
+            )
+            .min()
+            .unwrap_or_else(|| std::time::Instant::now() + APPLICATION_PACKET_LIFETIME)
+    }
+
+    fn handle_ordinary_link_packet(
+        &mut self,
+        link_id: [u8; 16],
+        raw: &[u8],
+        header: &rns_wire::header::PacketHeader,
+        data: &[u8],
+    ) {
+        if self.rejecting_packet_links.contains(&link_id) {
+            return;
+        }
+        let strategy = self.ordinary_packet_proof_strategy();
+        let Some(active) = self.active_links.get_mut(&link_id) else {
+            return;
+        };
+        if active.link.state == LinkState::Closed {
+            return;
+        }
+        let Ok(plaintext) = active.link.decrypt(data) else {
+            return;
+        };
+        active.link.record_inbound();
+        active.link.record_rx(data.len());
+        let role = active.link.role();
+        let packet_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
+        if strategy == ProofStrategy::ProveApp {
+            if !self.endpoint_dispatch_tokens.contains_key(&link_id)
+                || self.inbound_link_packet_tx.is_none()
+            {
+                return;
+            }
+            let Some(generation) = self.active_endpoint_generations.get(&link_id).copied() else {
+                return;
+            };
+            let epoch = self
+                .inbound_packet_epochs
+                .entry(link_id)
+                .or_insert_with(|| PacketEpoch::new(generation))
+                .clone();
+            if epoch.generation != generation
+                || !epoch.alive.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            let Some(lease) = epoch.reserve(plaintext.len()) else {
+                self.inbound_packet_overloads = self.inbound_packet_overloads.saturating_add(1);
+                return;
+            };
+            let (receipt, resolution) =
+                LinkPacketReceipt::new(lease.clone(), self.inbound_packet_notify.clone());
+            let state = receipt.state.clone();
+            let event = InboundLinkPacket::new(
+                plaintext,
+                link_id,
+                self.destination_hash,
+                packet_hash,
+                role,
+                Some(receipt),
+            );
+            if self
+                .inbound_link_packet_tx
+                .as_ref()
+                .unwrap()
+                .try_send(event)
+                .is_err()
+            {
+                crate::inbound_link_packet::set_terminal(&state, LinkPacketReceiptOutcome::Dropped);
+                self.inbound_packet_overloads = self.inbound_packet_overloads.saturating_add(1);
+                return;
+            }
+            self.pending_inbound_packets.push(PendingInboundPacket {
+                link_id,
+                packet_hash,
+                epoch,
+                deadline: std::time::Instant::now() + APPLICATION_PACKET_LIFETIME,
+                state,
+                _lease: lease,
+                resolution,
+                dispatch: None,
+            });
+            return;
+        }
+        if strategy == ProofStrategy::ProveAll
+            && let Ok(proof) =
+                Self::prove_received_link_packet(active, &packet_hash, self.identity.as_ref())
+            && Self::send_link_packet_proof(
+                &self.transport_tx,
+                &mut self.pending_link_control,
+                &mut self.pending_endpoint_sends,
+                &link_id,
+                role,
+                &proof,
+                rns_wire::context::PacketContext::LinkProof,
+            )
+        {
+            active.link.record_tx(proof.len());
+        }
+        // Delivery is independent of signing/staging success.
+        if let Some(callback) = &active.link.packet_callback {
+            callback(&plaintext);
+        }
+        if let Some(tx) = &self.inbound_link_packet_tx {
+            let _ = tx.try_send(InboundLinkPacket::new(
+                plaintext,
+                link_id,
+                self.destination_hash,
+                packet_hash,
+                role,
+                None,
+            ));
+        } else if let Some(tx) = &self.link_packet_tx {
+            let _ = tx.send((plaintext, link_id));
+        }
+    }
+
+    fn inbound_packet_epoch_current(&self, pending: &PendingInboundPacket) -> bool {
+        pending
+            .epoch
+            .alive
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.active_endpoint_generations.get(&pending.link_id)
+                == Some(&pending.epoch.generation)
+            && self
+                .inbound_packet_epochs
+                .get(&pending.link_id)
+                .is_some_and(|epoch| Arc::ptr_eq(epoch, &pending.epoch))
+            && self.active_links.contains_key(&pending.link_id)
+    }
+
+    fn poll_inbound_packet_receipts(&mut self) -> bool {
+        use rns_transport::link_endpoint_dispatch::LinkEndpointDispatchOutcome;
+        let mut progressed = false;
+        let mut waiting = Vec::new();
+        let mut close = Vec::new();
+        for mut pending in std::mem::take(&mut self.pending_inbound_packets) {
+            if !self.inbound_packet_epoch_current(&pending) {
+                pending.finish(LinkPacketReceiptOutcome::Closed);
+                progressed = true;
+                continue;
+            }
+            if let Some(dispatch) = &mut pending.dispatch {
+                let result = match dispatch.ready.take() {
+                    Some(result) => Some(result.map_err(|_| ())),
+                    None => match dispatch.result.try_recv() {
+                        Ok(result) => Some(Ok(result)),
+                        Err(oneshot::error::TryRecvError::Closed) => Some(Err(())),
+                        Err(oneshot::error::TryRecvError::Empty) => None,
+                    },
+                };
+                let outcome = match result {
+                    Some(Ok(LinkEndpointDispatchOutcome::Sent { packet_hash, .. }))
+                        if packet_hash == dispatch.expected_hash =>
+                    {
+                        Some(LinkPacketReceiptOutcome::Sent)
+                    }
+                    Some(Ok(LinkEndpointDispatchOutcome::Expired)) => {
+                        Some(LinkPacketReceiptOutcome::Expired)
+                    }
+                    Some(Ok(LinkEndpointDispatchOutcome::Cancelled)) => {
+                        Some(LinkPacketReceiptOutcome::Dropped)
+                    }
+                    Some(_) => Some(LinkPacketReceiptOutcome::Unavailable),
+                    None if std::time::Instant::now() >= pending.deadline => {
+                        Some(LinkPacketReceiptOutcome::Expired)
+                    }
+                    None => None,
+                };
+                if let Some(outcome) = outcome {
+                    if outcome == LinkPacketReceiptOutcome::Sent
+                        && let Some(active) = self.active_links.get_mut(&pending.link_id)
+                    {
+                        active.link.record_tx(dispatch.payload_len);
+                    }
+                    if dispatch.rejecting {
+                        close.push((pending.link_id, outcome == LinkPacketReceiptOutcome::Sent));
+                    }
+                    pending.finish(outcome);
+                    progressed = true;
+                } else {
+                    waiting.push(pending);
+                }
+                continue;
+            }
+            if std::time::Instant::now() >= pending.deadline {
+                pending.finish(LinkPacketReceiptOutcome::Expired);
+                progressed = true;
+                continue;
+            }
+            let resolution = match pending.resolution.try_recv() {
+                Ok(resolution) => resolution,
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    waiting.push(pending);
+                    continue;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    pending.finish(LinkPacketReceiptOutcome::Dropped);
+                    progressed = true;
+                    continue;
+                }
+            };
+            progressed = true;
+            if matches!(resolution.decision, Decision::Drop) {
+                pending.finish(LinkPacketReceiptOutcome::Dropped);
+                if let Some(reply) = resolution.reply {
+                    let _ = reply.send(LinkPacketReceiptOutcome::Dropped);
+                }
+                continue;
+            }
+            if self.rejecting_packet_links.contains(&pending.link_id) {
+                pending.finish(LinkPacketReceiptOutcome::Closed);
+                if let Some(reply) = resolution.reply {
+                    let _ = reply.send(LinkPacketReceiptOutcome::Closed);
+                }
+                continue;
+            }
+            if matches!(resolution.decision, Decision::Close) {
+                self.rejecting_packet_links.insert(pending.link_id);
+                pending.finish(LinkPacketReceiptOutcome::Closed);
+                if let Some(reply) = resolution.reply {
+                    let _ = reply.send(LinkPacketReceiptOutcome::Closed);
+                }
+                close.push((pending.link_id, true));
+                continue;
+            }
+            let rejecting = matches!(resolution.decision, Decision::Reject(_));
+            if rejecting {
+                self.rejecting_packet_links.insert(pending.link_id);
+            }
+            let active = self.active_links.get(&pending.link_id).unwrap();
+            let body = if rejecting {
+                active.link.encrypt(&[0x91, 0xcc, 0xf5]).ok()
+            } else {
+                Self::prove_received_link_packet(
+                    active,
+                    &pending.packet_hash,
+                    self.identity.as_ref(),
+                )
+                .ok()
+            };
+            let payload_len = body.as_ref().map_or(0, Vec::len);
+            let raw = body.map(|body| {
+                let header = rns_wire::header::PacketHeader {
+                    flags: rns_wire::flags::PacketFlags {
+                        header_type: rns_wire::flags::HeaderType::Header1,
+                        context_flag: false,
+                        transport_type: rns_wire::flags::TransportType::Broadcast,
+                        destination_type: rns_wire::flags::DestinationType::Link,
+                        packet_type: if rejecting {
+                            rns_wire::flags::PacketType::Data
+                        } else {
+                            rns_wire::flags::PacketType::Proof
+                        },
+                    },
+                    hops: 0,
+                    transport_id: None,
+                    destination_hash: pending.link_id,
+                    context: if rejecting {
+                        rns_wire::context::PacketContext::None
+                    } else {
+                        rns_wire::context::PacketContext::LinkProof
+                    },
+                };
+                let mut raw = header.pack();
+                raw.extend_from_slice(&body);
+                raw
+            });
+            let dispatch = raw.and_then(|raw| {
+                let expected_hash =
+                    rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+                let deadline = std::time::Instant::now() + LINK_ENDPOINT_ADMISSION_TIMEOUT_MAX;
+                let token = self.endpoint_dispatch_tokens.get(&pending.link_id)?;
+                let (result, cancellation) = token
+                    .try_send_cancellable(
+                        OutboundRequest {
+                            raw: raw.into(),
+                            destination_hash: pending.link_id,
+                        },
+                        deadline,
+                    )
+                    .ok()?;
+                pending.deadline = deadline;
+                Some((result, cancellation, expected_hash))
+            });
+            if let Some((result, cancellation, expected_hash)) = dispatch {
+                pending.dispatch = Some(PacketDispatch {
+                    result,
+                    cancellation,
+                    expected_hash,
+                    payload_len,
+                    rejecting,
+                    reply: resolution.reply,
+                    ready: None,
+                });
+                waiting.push(pending);
+            } else {
+                pending.finish(LinkPacketReceiptOutcome::Unavailable);
+                if let Some(reply) = resolution.reply {
+                    let _ = reply.send(LinkPacketReceiptOutcome::Unavailable);
+                }
+                if rejecting {
+                    close.push((pending.link_id, false));
+                }
+            }
+        }
+        self.pending_inbound_packets = waiting;
+        for (link_id, teardown) in close {
+            self.close_active_link(link_id, CloseReason::DestinationClosed, teardown);
+        }
+        progressed
     }
 
     fn poll_packet_dispatches(&mut self) -> bool {
@@ -1057,7 +1560,9 @@ impl LinkManager {
     }
 
     fn poll_link_endpoints(&mut self) -> bool {
-        let mut progressed = self.poll_packet_dispatches();
+        let mut progressed = self.poll_deferred_requests()
+            | self.poll_inbound_packet_receipts()
+            | self.poll_packet_dispatches();
         let mut completed_binds = Vec::new();
         let link_ids: Vec<_> = self.pending_endpoint_binds.keys().copied().collect();
         for link_id in link_ids {
@@ -1084,6 +1589,9 @@ impl LinkManager {
                             == Some(&pending.ownership.generation) =>
                 {
                     if let Some(token) = token {
+                        if let Some(active) = self.active_links.get_mut(&link_id) {
+                            active.endpoint_authority = Some(token.clone());
+                        }
                         self.endpoint_dispatch_tokens.insert(link_id, token);
                     }
                     self.owned_endpoint_bindings
@@ -1101,6 +1609,10 @@ impl LinkManager {
                         &mut self.pending_link_control,
                         pending.proof,
                     );
+                    // LRPROOF is Link outbound traffic (Link.py prove(), Packet.py send()).
+                    if let Some(active) = self.active_links.get_mut(&link_id) {
+                        active.link.record_tx(pending.proof_len);
+                    }
                 }
                 Some((LinkEndpointBindResult::Bound, _)) => {
                     // The candidate was closed while Bind was in flight. We
@@ -1554,16 +2066,23 @@ impl LinkManager {
             DestinationEvent::LinkRequest {
                 raw,
                 interface_id,
+                interface_owner,
                 metrics,
             } => {
-                self.handle_link_request_with_metrics(&raw, interface_id, metrics);
+                self.handle_link_request_with_metrics(&raw, interface_id, interface_owner, metrics);
             }
             DestinationEvent::InboundPacket {
                 raw,
                 interface_id,
+                interface_owner,
                 metrics,
             } => {
-                self.handle_inbound_packet_with_metrics(&raw, interface_id, metrics);
+                self.handle_inbound_packet_with_metrics(
+                    &raw,
+                    interface_id,
+                    interface_owner,
+                    metrics,
+                );
             }
             DestinationEvent::LinkEstablished { link_id } => {
                 if let Some(ref tx) = self.link_established_tx {
@@ -1943,6 +2462,28 @@ impl LinkManager {
         message
     }
 
+    fn active_endpoint_send_message(
+        pending_endpoint_sends: &mut Vec<crate::link_endpoint::PendingLinkEndpointSend>,
+        active: &ActiveLink,
+        link_id: [u8; 16],
+        raw: Bytes,
+    ) -> TransportMessage {
+        let message =
+            Self::endpoint_send_message(pending_endpoint_sends, link_id, active.link.role(), raw);
+        if let Some(authority) = &active.endpoint_authority
+            && let TransportMessage::SendLinkEndpoint {
+                request, result_tx, ..
+            } = message
+        {
+            return TransportMessage::SendLinkEndpointExact {
+                authority: authority.clone(),
+                request,
+                result_tx,
+            };
+        }
+        message
+    }
+
     fn endpoint_send_and_unbind_message(
         pending_endpoint_sends: &mut Vec<crate::link_endpoint::PendingLinkEndpointSend>,
         link_id: [u8; 16],
@@ -2087,13 +2628,14 @@ impl LinkManager {
 
     #[cfg(test)]
     fn handle_link_request(&mut self, raw: &[u8], interface_id: u64) {
-        self.handle_link_request_with_metrics(raw, interface_id, Default::default());
+        self.handle_link_request_with_metrics(raw, interface_id, None, Default::default());
     }
 
     fn handle_link_request_with_metrics(
         &mut self,
         raw: &[u8],
         interface_id: u64,
+        interface_owner: Option<rns_transport::messages::InterfaceOwnerId>,
         metrics: rns_transport::link_messages::PacketMetrics,
     ) {
         let (header, data_offset) = match rns_wire::header::PacketHeader::unpack(raw) {
@@ -2224,6 +2766,8 @@ impl LinkManager {
             ActiveLink {
                 link,
                 _interface_id: interface_id,
+                interface_owner,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -2243,6 +2787,7 @@ impl LinkManager {
         let binding = LinkEndpointBinding {
             link_id,
             interface_id,
+            interface_owner,
             role: LinkEndpointRole::Responder,
         };
         let bind_result_rx = if let Some(handle) = &self.endpoint_dispatch {
@@ -2276,6 +2821,7 @@ impl LinkManager {
                     link_id,
                     destination_hash: self.destination_hash,
                     interface_id,
+                    interface_owner,
                     next_hop: None,
                     remaining_hops: 0,
                     initiator: false,
@@ -2287,6 +2833,7 @@ impl LinkManager {
                     },
                     interface_id,
                 },
+                proof_len: proof_data.len(),
             },
         );
 
@@ -2300,13 +2847,14 @@ impl LinkManager {
 
     #[cfg(test)]
     fn handle_inbound_packet(&mut self, raw: &[u8], interface_id: u64) {
-        self.handle_inbound_packet_with_metrics(raw, interface_id, Default::default());
+        self.handle_inbound_packet_with_metrics(raw, interface_id, None, Default::default());
     }
 
     fn handle_inbound_packet_with_metrics(
         &mut self,
         raw: &[u8],
         interface_id: u64,
+        interface_owner: Option<rns_transport::messages::InterfaceOwnerId>,
         metrics: rns_transport::link_messages::PacketMetrics,
     ) {
         let (header, data_offset) = match rns_wire::header::PacketHeader::unpack(raw) {
@@ -2341,14 +2889,14 @@ impl LinkManager {
             return;
         }
 
-        let Some(attached_interface) = self
+        let Some((attached_interface, expected_owner)) = self
             .active_links
             .get(&link_id)
-            .map(|active| active._interface_id)
+            .map(|active| (active._interface_id, active.interface_owner))
         else {
             return;
         };
-        if interface_id != attached_interface {
+        if interface_id != attached_interface || interface_owner != expected_owner {
             tracing::warn!(
                 link_id = %hex::encode(link_id),
                 interface_id,
@@ -2380,6 +2928,15 @@ impl LinkManager {
             )
         {
             self.handle_link_packet_proof(link_id, data);
+            return;
+        }
+
+        // Only the existing Resource proof owner accepts PROOF here. Unknown
+        // packet types cannot enter DATA control or application handlers.
+        if header.flags.packet_type != rns_wire::flags::PacketType::Data
+            && !(header.flags.packet_type == rns_wire::flags::PacketType::Proof
+                && header.context == rns_wire::context::PacketContext::ResourcePrf)
+        {
             return;
         }
 
@@ -3701,66 +4258,12 @@ impl LinkManager {
                     }
                 }
             }
-            _ => {
-                // Application data on a link (LXMF DIRECT).
-                let identity_backend = self.identity.clone();
-                if let Some(active) = self.active_links.get_mut(&link_id) {
-                    active.link.record_inbound();
-                    active.link.record_rx(data.len());
-                    if let Ok(plaintext) = active.link.decrypt(data) {
-                        // Link proofs are unencrypted (Packet.py:198-200).
-                        let pkt_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
-                        let proof = Self::prove_received_link_packet(
-                            active,
-                            &pkt_hash,
-                            identity_backend.as_ref(),
-                        );
-                        match proof {
-                            Ok(proof_data) => {
-                                if Self::send_link_packet_proof(
-                                    &self.transport_tx,
-                                    &mut self.pending_link_control,
-                                    &mut self.pending_endpoint_sends,
-                                    &link_id,
-                                    active.link.role(),
-                                    &proof_data,
-                                    rns_wire::context::PacketContext::LinkProof,
-                                ) {
-                                    // Proofs to a link count into txbytes (Link.py:388, Packet.py:291).
-                                    active.link.record_tx(proof_data.len());
-                                    tracing::info!(
-                                        link_id = hex::encode(link_id),
-                                        proof_len = proof_data.len(),
-                                        "delivery proof queued for link data packet (unencrypted)"
-                                    );
-                                    if let Some(ref cb) = active.link.packet_callback {
-                                        cb(&plaintext);
-                                    }
-                                    if let Some(ref tx) = self.link_packet_tx {
-                                        let _ = tx.send((plaintext, link_id));
-                                    }
-                                    tracing::debug!(
-                                        link_id = hex::encode(link_id),
-                                        "link data packet decrypted, proved, and forwarded"
-                                    );
-                                } else {
-                                    tracing::error!(
-                                        link_id = hex::encode(link_id),
-                                        proof_len = proof_data.len(),
-                                        "delivery proof could not be retained"
-                                    );
-                                }
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    link_id = hex::encode(link_id),
-                                    "could not sign delivery proof for link data packet"
-                                );
-                            }
-                        }
-                    }
-                }
+            rns_wire::context::PacketContext::None
+                if header.flags.packet_type == rns_wire::flags::PacketType::Data =>
+            {
+                self.handle_ordinary_link_packet(link_id, raw, &header, data);
             }
+            _ => {}
         }
 
         if let Some(payload) = completed_request_resource {
@@ -4081,6 +4584,29 @@ impl LinkManager {
         let Some(mut active) = self.active_links.remove(&link_id) else {
             return false;
         };
+        if let Some(epoch) = self.inbound_packet_epochs.remove(&link_id) {
+            epoch
+                .alive
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.rejecting_packet_links.remove(&link_id);
+        for pending in &mut self.pending_inbound_packets {
+            if pending.link_id == link_id {
+                pending.finish(LinkPacketReceiptOutcome::Closed);
+            }
+        }
+        self.pending_inbound_packets
+            .retain(|pending| pending.link_id != link_id);
+        self.pending_deferred_requests.retain_mut(|pending| {
+            if pending.link_id == link_id {
+                pending.response.close(DeferredResponseOutcome::Closed);
+                false
+            } else {
+                true
+            }
+        });
+        self.deferred_resource_leases
+            .retain(|pending| pending.link_id != link_id);
         self.active_endpoint_generations.remove(&link_id);
         self.endpoint_dispatch_tokens.remove(&link_id);
         self.pending_packet_dispatches
@@ -4361,6 +4887,16 @@ impl LinkManager {
                 return false;
             }
         };
+        if let Err(error) = rns_protocol::resource_control::check_control_frame(
+            context,
+            payload.len(),
+            encrypted,
+            rns_wire::constants::HEADER_MINSIZE,
+            active.link.mtu as usize,
+        ) {
+            tracing::warn!(?error, "Resource control emission refused");
+            return false;
+        }
         let body = if encrypted {
             let Ok(body) = active.link.encrypt(&payload) else {
                 return false;
@@ -4389,10 +4925,10 @@ impl LinkManager {
         let retained = Self::stage_link_control(
             transport_tx,
             pending_link_control,
-            Self::endpoint_send_message(
+            Self::active_endpoint_send_message(
                 pending_endpoint_sends,
+                active,
                 *link_id,
-                active.link.role(),
                 Bytes::from(raw),
             ),
         );
@@ -4918,14 +5454,56 @@ impl LinkManager {
 
             if allowed {
                 response_auto_compress = registered.auto_compress;
-                (registered.handler)(DestinationRequest {
+                let request = DestinationRequest {
                     path: registered.path.clone(),
-                    data: data.clone(),
+                    data,
                     request_id,
                     link_id,
                     remote_identity,
                     requested_at,
-                })
+                };
+                match &registered.handler {
+                    RegisteredHandler::Immediate(handler) => handler(request),
+                    RegisteredHandler::Deferred {
+                        response_byte_limit,
+                        handler,
+                    } => {
+                        let Some(generation) =
+                            self.active_endpoint_generations.get(&link_id).copied()
+                        else {
+                            return;
+                        };
+                        let Some(authority) = self.endpoint_dispatch_tokens.get(&link_id).cloned()
+                        else {
+                            return;
+                        };
+                        if let Some(active) = self.active_links.get_mut(&link_id) {
+                            active.endpoint_authority = Some(authority);
+                        }
+                        let owner = self
+                            .active_links
+                            .get(&link_id)
+                            .and_then(|a| a.interface_owner);
+                        let Some((responder, response)) = crate::deferred_request::reserve(
+                            request.data.capacity(),
+                            *response_byte_limit,
+                            self.deferred_request_notify.clone(),
+                        ) else {
+                            return;
+                        };
+                        self.pending_deferred_requests.push(PendingDeferredRequest {
+                            link_id,
+                            request_id,
+                            path_hash,
+                            generation,
+                            owner,
+                            auto_compress: response_auto_compress,
+                            response,
+                        });
+                        handler(request, responder);
+                        return;
+                    }
+                }
             } else {
                 tracing::debug!(
                     link_id = hex::encode(link_id),
@@ -4946,6 +5524,26 @@ impl LinkManager {
             RequestOutcome::Drop
         };
 
+        self.complete_request_response(
+            link_id,
+            request_id,
+            path_hash,
+            response_auto_compress,
+            outcome,
+            None,
+        );
+    }
+
+    fn complete_request_response(
+        &mut self,
+        link_id: [u8; 16],
+        request_id: [u8; 16],
+        path_hash: [u8; 16],
+        response_auto_compress: bool,
+        outcome: RequestOutcome,
+        lease: Option<Arc<crate::deferred_request::RequestLease>>,
+    ) -> bool {
+        let mut sent = false;
         let (response, fetch_spec, file_spec) = match outcome {
             RequestOutcome::Reply(response) => (Some(response), None, None),
             RequestOutcome::ReplyWithResource {
@@ -4990,12 +5588,16 @@ impl LinkManager {
                             let mut raw = response_header.pack();
                             raw.extend_from_slice(&encrypted);
                             active.link.record_tx(encrypted.len());
-                            let _ = self.transport_tx.try_send(Self::endpoint_send_message(
-                                &mut self.pending_endpoint_sends,
-                                link_id,
-                                active.link.role(),
-                                Bytes::from(raw),
-                            ));
+                            sent = Self::stage_link_control(
+                                &self.transport_tx,
+                                &mut self.pending_link_control,
+                                Self::active_endpoint_send_message(
+                                    &mut self.pending_endpoint_sends,
+                                    active,
+                                    link_id,
+                                    Bytes::from(raw),
+                                ),
+                            );
                             tracing::debug!(
                                 link_id = hex::encode(link_id),
                                 request_id = hex::encode(request_id),
@@ -5003,15 +5605,20 @@ impl LinkManager {
                                 "link request handled — response sent"
                             );
                         }
-                    } else if self
-                        .start_response_resource(
-                            &link_id,
-                            packed_response,
-                            request_id,
-                            response_auto_compress,
-                        )
-                        .is_some()
-                    {
+                    } else if let Some(resource_id) = self.start_response_resource(
+                        &link_id,
+                        packed_response,
+                        request_id,
+                        response_auto_compress,
+                    ) {
+                        sent = true;
+                        if let Some(lease) = &lease {
+                            self.deferred_resource_leases.push(DeferredResourceLease {
+                                link_id,
+                                resource_id,
+                                _lease: lease.clone(),
+                            });
+                        }
                         tracing::debug!(
                             link_id = hex::encode(link_id),
                             request_id = hex::encode(request_id),
@@ -5044,56 +5651,130 @@ impl LinkManager {
         }
 
         if let Some((data, metadata, auto_compress)) = file_spec {
-            if self
-                .start_resource_transfer_inner(
-                    &link_id,
-                    ResourceTransferStart {
-                        data,
-                        metadata,
-                        auto_compress,
-                        request_id: Some(request_id.to_vec()),
-                        is_response: true,
-                        allow_handshake: true,
-                    },
-                )
-                .is_none()
-            {
-                tracing::warn!(
-                    link_id = hex::encode(link_id),
-                    request_id = hex::encode(request_id),
-                    "link request file response Resource could not be started"
-                );
-            } else {
+            if let Some(resource_id) = self.start_resource_transfer_inner(
+                &link_id,
+                ResourceTransferStart {
+                    data,
+                    metadata,
+                    auto_compress,
+                    request_id: Some(request_id.to_vec()),
+                    is_response: true,
+                    allow_handshake: true,
+                },
+            ) {
+                sent = true;
+                if let Some(lease) = &lease {
+                    self.deferred_resource_leases.push(DeferredResourceLease {
+                        link_id,
+                        resource_id,
+                        _lease: lease.clone(),
+                    });
+                }
                 tracing::debug!(
                     link_id = hex::encode(link_id),
                     request_id = hex::encode(request_id),
                     "link request handled — file response Resource started"
                 );
+            } else {
+                tracing::warn!(
+                    link_id = hex::encode(link_id),
+                    request_id = hex::encode(request_id),
+                    "link request file response Resource could not be started"
+                );
             }
         }
 
-        if let Some((data, metadata, auto_compress)) = fetch_spec
-            && self
-                .start_resource_transfer_inner(
-                    &link_id,
-                    ResourceTransferStart {
-                        data,
-                        metadata,
-                        auto_compress,
-                        request_id: None,
-                        is_response: false,
-                        allow_handshake: true,
-                    },
-                )
-                .is_none()
-        {
-            tracing::warn!(
-                link_id = hex::encode(link_id),
-                "link request follow-up Resource could not be started"
-            );
+        if let Some((data, metadata, auto_compress)) = fetch_spec {
+            if let Some(resource_id) = self.start_resource_transfer_inner(
+                &link_id,
+                ResourceTransferStart {
+                    data,
+                    metadata,
+                    auto_compress,
+                    request_id: None,
+                    is_response: false,
+                    allow_handshake: true,
+                },
+            ) {
+                if let Some(lease) = lease {
+                    self.deferred_resource_leases.push(DeferredResourceLease {
+                        link_id,
+                        resource_id,
+                        _lease: lease,
+                    });
+                }
+            } else {
+                sent = false;
+            }
         }
+        sent
     }
 
+    fn poll_deferred_requests(&mut self) -> bool {
+        self.deferred_resource_leases.retain(|pending| {
+            self.active_links
+                .get(&pending.link_id)
+                .is_some_and(|active| {
+                    active
+                        .outbound_split_queues
+                        .contains_key(&pending.resource_id)
+                        || active.outbound_resources.values().any(|transfer| {
+                            Self::outbound_resource_identity(transfer).0 == pending.resource_id
+                        })
+                })
+        });
+        let mut progressed = false;
+        let mut waiting = Vec::new();
+        for mut pending in std::mem::take(&mut self.pending_deferred_requests) {
+            let current = self.active_endpoint_generations.get(&pending.link_id)
+                == Some(&pending.generation)
+                && self
+                    .active_links
+                    .get(&pending.link_id)
+                    .is_some_and(|active| active.interface_owner == pending.owner);
+            if !current {
+                pending.response.close(DeferredResponseOutcome::Closed);
+                progressed = true;
+                continue;
+            }
+            if std::time::Instant::now() >= pending.response.deadline() {
+                pending.response.close(DeferredResponseOutcome::Expired);
+                progressed = true;
+                continue;
+            }
+            match pending.response.try_recv() {
+                Ok(resolution) => {
+                    let dropped = matches!(resolution.outcome, RequestOutcome::Drop);
+                    let sent = self.complete_request_response(
+                        pending.link_id,
+                        pending.request_id,
+                        pending.path_hash,
+                        pending.auto_compress,
+                        resolution.outcome,
+                        Some(pending.response.lease()),
+                    );
+                    let _ = resolution.reply.send(if dropped {
+                        DeferredResponseOutcome::Dropped
+                    } else if sent {
+                        DeferredResponseOutcome::Sent
+                    } else {
+                        DeferredResponseOutcome::Unavailable
+                    });
+                    progressed = true;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => waiting.push(pending),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    progressed = true;
+                }
+            }
+        }
+        self.pending_deferred_requests = waiting;
+        progressed
+    }
+
+    /// Install a synchronous fallback `(link_id, path_hash, data)` handler.
+    /// Per-path handlers and `set_request_handler_ex` take precedence. This
+    /// fallback must check authorization itself; `None` sends no response.
     pub fn set_request_handler<F>(&mut self, handler: F)
     where
         F: Fn([u8; 16], [u8; 16], Vec<u8>) -> Option<Vec<u8>> + Send + 'static,
@@ -5101,11 +5782,13 @@ impl LinkManager {
         self.request_handler = Some(Box::new(handler));
     }
 
-    /// Handler that may schedule a follow-up resource transfer (rncp --fetch).
-    /// Takes precedence over [`Self::set_request_handler`].
+    /// Synchronous fallback handler `(link_id, path_hash, data, remote_identity)` that can
+    /// schedule a follow-up Resource. A registered per-path handler takes
+    /// precedence; otherwise this overrides [`Self::set_request_handler`].
+    /// The fallback must perform its own authorization and return promptly.
     ///
-    /// The fourth argument is the authenticated remote identity when the peer
-    /// identified on the Link (needed for NomadNet `.allowed` ACLs).
+    /// `remote_identity` is the peer's verified identity when it identified on
+    /// the Link (NomadNet `.allowed` ACLs need it).
     pub fn set_request_handler_ex<F>(&mut self, handler: F)
     where
         F: Fn([u8; 16], [u8; 16], Vec<u8>, Option<Identity>) -> RequestOutcome + Send + 'static,
@@ -5113,11 +5796,14 @@ impl LinkManager {
         self.request_handler_ex = Some(Box::new(handler));
     }
 
-    /// Register or replace a request handler for `path`.
+    /// Register or replace a synchronous handler keyed by the truncated hash
+    /// of `path`. Returns false for an empty path. A matching per-path handler
+    /// takes precedence over both fallback handlers, even when it denies access.
     ///
-    /// The callback receives the same request context as Python Reticulum's
-    /// `Destination.register_request_handler`: path, data, request id, Link id,
-    /// authenticated remote identity (when identified), and request timestamp.
+    /// `AllowAll` permits unidentified peers; `AllowList` requires a verified
+    /// identity in `allowed_list` (missing means empty); `AllowNone` denies all.
+    /// `auto_compress` applies to response Resources. The callback runs on the
+    /// manager task and must return promptly.
     pub fn register_request_handler<F>(
         &mut self,
         path: &str,
@@ -5166,7 +5852,60 @@ impl LinkManager {
                 allow,
                 allowed_list,
                 auto_compress,
-                handler,
+                handler: RegisteredHandler::Immediate(handler),
+            },
+        );
+        true
+    }
+
+    /// Register a handler that can hand its responder to an application worker.
+    /// The manager checks the request policy and reserves capacity before calling
+    /// it, but does not spawn the worker. Return promptly and retain the responder
+    /// in the worker until completion; the token reports its effective byte limit.
+    ///
+    /// Registration fails without exact endpoint dispatch, for an empty path, or
+    /// for a zero or greater-than-64-MiB response limit. At most four process-wide jobs or
+    /// Resources share 256 MiB of conservative reservations. This is an admission
+    /// budget, not a limit on arbitrary worker allocations or side effects.
+    pub fn register_deferred_request_handler<F>(
+        &mut self,
+        path: &str,
+        allow: AllowPolicy,
+        allowed_list: Option<Vec<[u8; 16]>>,
+        auto_compress: bool,
+        response_byte_limit: usize,
+        handler: F,
+    ) -> bool
+    where
+        F: Fn(DestinationRequest, DeferredRequestResponder) + Send + 'static,
+    {
+        if self.endpoint_dispatch.is_none()
+            || path.is_empty()
+            || response_byte_limit == 0
+            || response_byte_limit > crate::deferred_request::MAX_RESPONSE
+        {
+            return false;
+        }
+        let allowed_list = allowed_list.unwrap_or_default();
+        if let Some(destination) = self.destination.as_mut() {
+            destination.register_request_handler(
+                path,
+                allow,
+                Some(allowed_list.clone()),
+                auto_compress,
+            );
+        }
+        self.destination_request_handlers.insert(
+            truncated_hash(path.as_bytes()),
+            RegisteredRequestHandler {
+                path: path.to_string(),
+                allow,
+                allowed_list,
+                auto_compress,
+                handler: RegisteredHandler::Deferred {
+                    response_byte_limit,
+                    handler: Box::new(handler),
+                },
             },
         );
         true
@@ -5182,6 +5921,8 @@ impl LinkManager {
             .is_some()
     }
 
+    /// Override ordinary announce requests with a synchronous callback.
+    /// Path responses and `AnnounceWith` still use the owned Destination.
     pub fn set_announce_handler<F>(&mut self, handler: F)
     where
         F: FnMut() + Send + 'static,
@@ -5189,6 +5930,9 @@ impl LinkManager {
         self.announce_handler = Some(Box::new(handler));
     }
 
+    /// Install a best-effort channel for packet-sized responses. A full or
+    /// closed receiver loses notifications; response Resources use Resource
+    /// completion handling instead.
     pub fn set_response_channel(&mut self, tx: mpsc::Sender<LinkResponse>) {
         self.response_tx = Some(tx);
     }
@@ -5203,11 +5947,10 @@ impl LinkManager {
         self.resource_completion_tx = Some(tx);
     }
 
-    /// Set the inbound Resource policy for current and future responder Links.
-    ///
-    /// Request and response Resources remain protocol-owned and bypass this
-    /// policy, matching Python Reticulum. The manager defaults to
-    /// [`ResourceStrategy::AcceptAll`] for LXMF compatibility.
+    /// Set the ordinary inbound Resource policy for current and future Links.
+    /// Request and response Resources bypass this policy. The default is
+    /// [`ResourceStrategy::AcceptAll`]; it does not require peer identification.
+    /// Use `AcceptApp` with a decision hook for application admission.
     pub fn set_resource_strategy(&mut self, strategy: ResourceStrategy) {
         self.resource_strategy = strategy;
         for active in self.active_links.values_mut() {
@@ -5215,8 +5958,10 @@ impl LinkManager {
         }
     }
 
-    /// Install the per-advertisement decision hook used by
-    /// [`ResourceStrategy::AcceptApp`].
+    /// Install the synchronous decision hook `(link_id, advertisement)` for
+    /// each ordinary Resource segment under [`ResourceStrategy::AcceptApp`].
+    /// Set that strategy separately. True accepts; a missing hook or caught
+    /// panic rejects. Request and response Resources bypass this hook.
     pub fn set_resource_accept_handler<F>(&mut self, handler: F)
     where
         F: Fn([u8; 16], &ResourceAdvertisement) -> bool + Send + 'static,
@@ -5228,16 +5973,24 @@ impl LinkManager {
         self.resource_accept_handler = None;
     }
 
-    /// Fires when a link reaches the active state.
+    /// Install a best-effort active-Link notification channel. A full or
+    /// closed receiver loses the event.
     pub fn set_link_established_channel(&mut self, tx: mpsc::Sender<[u8; 16]>) {
         self.link_established_tx = Some(tx);
     }
 
-    /// Fires on LinkIdentify before any resource ADV can race it.
+    /// Install a best-effort `(link_id, identity_hash)` notification channel
+    /// for the first verified LinkIdentify. Full or closed channels lose the
+    /// event. This notification neither requires prior identification for
+    /// Resources nor waits for the application's receiver to act.
     pub fn set_link_identified_channel(&mut self, tx: mpsc::Sender<([u8; 16], [u8; 16])>) {
         self.link_identified_tx = Some(tx);
     }
 
+    /// Install a synchronous `(link_id, identity_hash)` check after successful
+    /// LinkIdentify; false closes that Link. This does not require identification
+    /// before ordinary packets or Resources. Configure their admission policies
+    /// separately; an identity notification can precede closure of a rejected peer.
     pub fn set_link_identity_gate<F>(&mut self, gate: F)
     where
         F: Fn([u8; 16], [u8; 16]) -> bool + Send + 'static,
@@ -5245,24 +5998,91 @@ impl LinkManager {
         self.link_identity_gate = Some(Box::new(gate));
     }
 
-    /// Install the decrypted link-packet stream.
-    ///
-    /// Unbounded and lossless: inbound link data is proved to the peer on
-    /// receipt, so the receiver must be drained for the manager's lifetime.
-    pub fn set_link_packet_channel(&mut self, tx: mpsc::UnboundedSender<(Vec<u8>, [u8; 16])>) {
+    /// Legacy stream for ProveNone/ProveAll callers. Application-controlled
+    /// receipts require `set_inbound_link_packet_channel` instead.
+    pub fn set_link_packet_channel(
+        &mut self,
+        tx: mpsc::UnboundedSender<(Vec<u8>, [u8; 16])>,
+    ) -> Result<(), LinkPacketConfigurationError> {
+        if self.ordinary_packet_proof_strategy() == ProofStrategy::ProveApp {
+            return Err(LinkPacketConfigurationError::LegacyChannel);
+        }
         self.link_packet_tx = Some(tx);
+        Ok(())
     }
 
+    /// Install the bounded typed ordinary-packet receiver. In `ProveApp` mode,
+    /// each packet carries an application-controlled receipt; call `accept` only after
+    /// the application's acceptance boundary. Installation fails if a legacy
+    /// packet channel is already present.
+    /// Install exact dispatch and this channel before selecting `ProveApp`.
+    pub fn set_inbound_link_packet_channel(
+        &mut self,
+        tx: mpsc::Sender<InboundLinkPacket>,
+    ) -> Result<(), LinkPacketConfigurationError> {
+        if self.link_packet_tx.is_some() {
+            return Err(LinkPacketConfigurationError::LegacyChannel);
+        }
+        self.inbound_link_packet_tx = Some(tx);
+        Ok(())
+    }
+
+    /// Select the proof policy for ordinary Link packets, separately from
+    /// Resource or Channel policy. `ProveApp` requires exact endpoint dispatch,
+    /// a typed receiver and no legacy packet channel. Without an explicit
+    /// override, the owned Destination's policy applies, or `ProveNone`.
+    pub fn set_ordinary_packet_proof_strategy(
+        &mut self,
+        strategy: ProofStrategy,
+    ) -> Result<(), LinkPacketConfigurationError> {
+        if strategy == ProofStrategy::ProveApp {
+            if self.endpoint_dispatch.is_none() {
+                return Err(LinkPacketConfigurationError::ExactDispatchRequired);
+            }
+            if self.link_packet_tx.is_some() {
+                return Err(LinkPacketConfigurationError::LegacyChannel);
+            }
+            if self.inbound_link_packet_tx.is_none() {
+                return Err(LinkPacketConfigurationError::TypedChannelRequired);
+            }
+        }
+        self.ordinary_packet_strategy = Some(strategy);
+        Ok(())
+    }
+
+    pub fn ordinary_packet_proof_strategy(&self) -> ProofStrategy {
+        self.ordinary_packet_strategy.unwrap_or_else(|| {
+            self.destination
+                .as_ref()
+                .map(|d| d.proof_strategy)
+                .unwrap_or(ProofStrategy::ProveNone)
+        })
+    }
+
+    /// Aggregate count of newly dropped packets at application receipt limits.
+    pub fn ordinary_packet_overload_count(&self) -> u64 {
+        self.inbound_packet_overloads
+    }
+
+    /// Receive verified ordinary packet proofs, excluding proofs consumed by
+    /// the Channel. Full-channel events share the retained legacy terminal
+    /// queue with Resource proofs and Link closure; closed receivers discard
+    /// notifications. Proofs do not attest to remote application processing.
     pub fn set_link_packet_proof_channel(&mut self, tx: mpsc::Sender<LinkPacketProof>) {
         self.link_packet_proof_tx = Some(tx);
     }
 
+    /// Receive a proof notification after all segments of an outbound Resource
+    /// are proved. Full channels use the retained legacy terminal queue;
+    /// shutdown need not drain it. Proof does not establish remote persistence.
     pub fn set_outbound_resource_proof_channel(&mut self, tx: mpsc::Sender<LinkResourceProof>) {
         self.outbound_resource_proof_tx = Some(tx);
     }
 
-    /// Install the lossless application receiver for validated non-Link packet
-    /// delivery proofs.
+    /// Install an unbounded receiver for validated non-Link delivery proofs.
+    /// Drain it to avoid memory growth. Queue admission does not establish
+    /// application consumption; legacy transport broadcast can lose events
+    /// before they reach this manager.
     pub fn set_destination_delivery_proof_channel(
         &mut self,
         tx: mpsc::UnboundedSender<DestinationDeliveryProof>,
@@ -5275,13 +6095,11 @@ impl LinkManager {
         self.resource_event_tx = Some(tx);
     }
 
-    /// Install one ordered, capacity-lossless accounting stream.
-    ///
-    /// The receiver must be drained for the manager's lifetime. Existing
-    /// bounded completion, Resource-event, and Link-close channels remain
-    /// independent compatibility notifications.
-    /// Protocol deadline observations are coalesced to at most one changed
-    /// window per active Resource per tick; UI progress is not sent here.
+    /// Install the ordered unbounded accounting stream described by
+    /// [`LinkManagerAccountingEvent`]. Drain it for the manager's lifetime to
+    /// avoid memory growth. Compatibility notifications remain independent.
+    /// Resource wait observations emit at most one changed window per active
+    /// Resource per tick; progress is not sent here.
     pub fn set_accounting_event_channel(
         &mut self,
         tx: mpsc::UnboundedSender<LinkManagerAccountingEvent>,
@@ -5290,6 +6108,9 @@ impl LinkManager {
         self.outbound_resource_waits.clear();
     }
 
+    /// Receive decoded Channel messages through a best-effort bounded queue.
+    /// The manager can prove Channel packets before this application delivery;
+    /// a full receiver may lose a message despite the peer receiving a proof.
     pub fn set_channel_message_channel(&mut self, tx: mpsc::Sender<LinkChannelMessage>) {
         self.channel_message_tx = Some(tx);
     }
@@ -5315,12 +6136,19 @@ impl LinkManager {
         Ok(())
     }
 
-    /// Install the bounded best-effort Link-close channel.
+    /// Install the bounded Link-close channel. While the manager is running,
+    /// full-channel notifications are retained and retried in order alongside
+    /// legacy proof notifications; a stalled receiver can delay that queue.
+    /// Closed receivers discard their notifications. Shutdown does not promise
+    /// to drain this application queue.
     pub fn set_link_closed_channel(&mut self, tx: mpsc::Sender<[u8; 16]>) {
         self.link_closed_tx = Some(tx);
     }
 
-    /// Raw destination-encrypted packets for app-level decryption (opportunistic LXMF).
+    /// Install a best-effort raw non-Link packet channel. Parsed packets are
+    /// copied here after destination dispatch, even if decryption or application
+    /// handling failed. They are not necessarily encrypted or valid app data;
+    /// a full or closed channel loses the copy.
     pub fn set_inbound_raw_channel(&mut self, tx: mpsc::Sender<Vec<u8>>) {
         self.inbound_raw_tx = Some(tx);
     }
@@ -5346,10 +6174,10 @@ impl LinkManager {
             .map(|active| active._interface_id)
     }
 
-    /// Emit an initiator identity proof over this Link's typed endpoint.
-    ///
-    /// Responder Links reject identification, matching Reticulum's rule that
-    /// LINKIDENTIFY reveals only the initiator to the responder.
+    /// Stage an initiator identity proof through this Link's typed endpoint.
+    /// The returned receipt records local queue admission, not transmission or
+    /// remote authorization. Responder Links reject this operation because
+    /// LINKIDENTIFY reveals the initiator to the responder.
     pub fn send_link_identify(
         &mut self,
         link_id: &[u8; 16],
@@ -5386,10 +6214,10 @@ impl LinkManager {
             .get_mut(link_id)
             .ok_or(LinkSendError::LinkNotFound)?;
         active.link.record_tx(encrypted.len());
-        permit.send(Self::endpoint_send_message(
+        permit.send(Self::active_endpoint_send_message(
             &mut self.pending_endpoint_sends,
+            active,
             *link_id,
-            active.link.role(),
             Bytes::from(raw),
         ));
         Ok(LinkPacketSendReceipt {
@@ -5398,8 +6226,9 @@ impl LinkManager {
         })
     }
 
-    /// Close exactly the requested Link owner, optionally sending LINKCLOSE
-    /// before the endpoint is unbound.
+    /// Remove the requested Link locally and start endpoint cleanup, optionally
+    /// staging LINKCLOSE. True means local ownership was removed; it does not
+    /// wait for teardown delivery or completion of asynchronous cleanup.
     pub fn close_link(
         &mut self,
         link_id: [u8; 16],
@@ -5414,6 +6243,9 @@ impl LinkManager {
         Self::ensure_link_channel(active, *link_id, &self.channel_message_types)
     }
 
+    /// Prepare and enqueue a Channel message. Success records local transport
+    /// command admission, not driver dispatch or peer delivery. Continue driving
+    /// the manager so the Channel can process proofs and retransmissions.
     pub fn send_channel_message(
         &mut self,
         link_id: &[u8; 16],
@@ -5462,10 +6294,10 @@ impl LinkManager {
         }
         active.link.record_tx(prepared.data.len());
 
-        permit.send(Self::endpoint_send_message(
+        permit.send(Self::active_endpoint_send_message(
             &mut self.pending_endpoint_sends,
+            active,
             *link_id,
-            active.link.role(),
             Bytes::from(raw),
         ));
 
@@ -5476,6 +6308,10 @@ impl LinkManager {
         })
     }
 
+    /// Encrypt and enqueue an ordinary packet. The returned receipt records
+    /// local command admission, not peer delivery. Keep payloads within the Link
+    /// MDU (or use `send_link_payload`); endpoint rejection can occur later.
+    /// Ordinary packets are not automatically retransmitted.
     pub fn send_link_packet(
         &mut self,
         link_id: &[u8; 16],
@@ -5608,12 +6444,11 @@ impl LinkManager {
         }
     }
 
-    /// Send realtime Link data on the Link's exact bound interface without
-    /// entering the lossless per-Link control FIFO.
-    ///
-    /// Backpressure is reported as [`LinkEndpointSendResult::DroppedBackpressure`]
-    /// so media callers can account for an intentional drop without delaying
-    /// later frames. This API never falls back to destination routing.
+    /// Send realtime Link data on the bound interface, without entering the
+    /// per-Link control retry queue or falling back to destination routing.
+    /// Inspect the returned [`LinkEndpointSendResult`]: `Ok` can contain a drop,
+    /// invalid-packet or terminated-endpoint result. `Sent` is local driver
+    /// admission, not peer delivery. There is no whole-call timeout here.
     pub async fn send_link_packet_best_effort(
         &mut self,
         link_id: &[u8; 16],
@@ -5671,6 +6506,9 @@ impl LinkManager {
         ))
     }
 
+    /// Prepare and start a Resource, returning its logical hash after local
+    /// advertisement staging. Observe lifecycle/proof notifications for the
+    /// terminal result; successful return alone does not establish delivery.
     pub fn send_link_resource(
         &mut self,
         link_id: &[u8; 16],
@@ -5698,6 +6536,9 @@ impl LinkManager {
         })
     }
 
+    /// Send a packet when the payload fits the Link MDU, otherwise a Resource.
+    /// Both receipt variants identify locally admitted work; delivery is observed
+    /// separately through proof and Resource lifecycle notifications.
     pub fn send_link_payload(
         &mut self,
         link_id: &[u8; 16],
@@ -5721,8 +6562,9 @@ impl LinkManager {
         }
     }
 
-    /// Cancel an active Resource by the logical id returned in lifecycle
-    /// events or [`LinkResourceSendReceipt`].
+    /// Cancel using a logical Resource id or an active segment hash. True
+    /// means a local transfer was removed; it does not acknowledge peer
+    /// cancellation. Sending the cancel control packet can fail independently.
     pub fn cancel_link_resource(
         &mut self,
         link_id: &[u8; 16],
@@ -5919,7 +6761,10 @@ impl LinkManager {
         true
     }
 
-    /// Sends ADV + initial window, registers transfer so later HMU drives the rest.
+    /// Prepare all Resource segments in memory and stage the first
+    /// advertisement. Receiver requests drive part transmission. Returns the
+    /// logical Resource hash after local start, not a delivery proof. Preparation
+    /// is synchronous; use bounded payloads to avoid stalling the manager.
     pub fn start_resource_transfer(
         &mut self,
         link_id: &[u8; 16],
@@ -5929,8 +6774,9 @@ impl LinkManager {
         self.start_resource_transfer_with_metadata(link_id, data, None, auto_compress)
     }
 
-    /// As [`Self::start_resource_transfer`] but attaches msgpack metadata
-    /// (e.g. `{"name": "file.bin"}`). Used by rncp --fetch.
+    /// As [`Self::start_resource_transfer`], with opaque metadata bytes.
+    /// For rncp fetch, supply its expected MessagePack metadata map; this
+    /// method does not validate the application encoding.
     pub fn start_resource_transfer_with_metadata(
         &mut self,
         link_id: &[u8; 16],
@@ -6004,6 +6850,17 @@ impl LinkManager {
             rns_link::encryption::link_encrypt(&session_keys, plaintext)
                 .unwrap_or_else(|_| plaintext.to_vec())
         };
+        if let Err(error) = rns_protocol::resource_control::preflight_outbound(
+            data.len(),
+            metadata.as_ref().map(Vec::len),
+            request_id.as_deref(),
+            is_response,
+            true,
+            active.link.mtu as usize,
+        ) {
+            tracing::warn!(?error, "Resource control preflight refused transfer");
+            return None;
+        }
         let metadata_wire_size = metadata.as_ref().map(|m| 3 + m.len()).unwrap_or(0);
         let resources = if metadata_wire_size + data.len() <= MAX_EFFICIENT_SIZE {
             let mut resource = if metadata.is_some() {
@@ -6090,6 +6947,14 @@ impl LinkManager {
         };
 
         let resource_hash = transfer.resource.resource_hash;
+        rns_protocol::resource_control::check_control_frame(
+            rns_wire::context::PacketContext::ResourceAdv,
+            adv_data.len(),
+            true,
+            rns_wire::constants::HEADER_MINSIZE,
+            active.link.mtu as usize,
+        )
+        .ok()?;
         let encrypted = active.link.encrypt(&adv_data).ok()?;
         let adv_header = rns_wire::header::PacketHeader {
             flags: rns_wire::flags::PacketFlags {
@@ -6110,10 +6975,10 @@ impl LinkManager {
         if !Self::stage_link_control(
             transport_tx,
             pending_link_control,
-            Self::endpoint_send_message(
+            Self::active_endpoint_send_message(
                 pending_endpoint_sends,
+                active,
                 *link_id,
-                active.link.role(),
                 Bytes::from(raw),
             ),
         ) {
@@ -6130,11 +6995,12 @@ impl LinkManager {
         Some(resource_hash)
     }
 
-    /// Legacy pull-style completion for a single inbound Resource.
+    /// Legacy pull completion for an unsplit inbound Resource. Returns data
+    /// and proof bytes without transmitting the proof, and supplies no decryptor.
     ///
-    /// The actor normally completes Resources while handling their final part.
-    /// Split Resources require that actor path so proofs and coordinator state
-    /// remain ordered.
+    /// The actor normally completes Resources with the Link decryptor on their
+    /// final part. Use that path for encrypted or split transfers and consume
+    /// the completion/accounting channel; this helper cannot replace it.
     #[deprecated(note = "Resources complete automatically; consume the accounting stream instead")]
     pub fn complete_resource(
         &mut self,
@@ -6234,6 +7100,12 @@ fn unix_now() -> f64 {
         .as_secs_f64()
 }
 
+/// Try to register a destination and return its bounded 256-event receiver.
+/// This helper does not await transport acknowledgment. If command admission
+/// fails it logs the error and still returns a receiver, which then closes;
+/// use [`crate::reticulum::ReticulumHandle::register_destination`] for awaited
+/// command admission and an owned destination lifecycle. That API also does
+/// not wait for actor acknowledgment.
 pub fn register_destination(
     transport_tx: &mpsc::Sender<TransportMessage>,
     dest_hash: [u8; 16],
@@ -6253,6 +7125,17 @@ pub fn register_destination(
 
 #[cfg(test)]
 mod tests {
+    /// `Instant::now() - age`, or return from the test when the monotonic clock is
+    /// younger than `age`: Windows counts from boot, so fresh CI runners can't.
+    macro_rules! ago_or_skip {
+        ($age:expr) => {
+            match std::time::Instant::now().checked_sub($age) {
+                Some(instant) => instant,
+                None => return,
+            }
+        };
+    }
+
     use super::*;
     use rns_identity::identity::LocalKeyBackend;
     use std::sync::{
@@ -6283,6 +7166,9 @@ mod tests {
                     request, result_tx, ..
                 }
                 | TransportMessage::SendLinkEndpointAndUnbind {
+                    request, result_tx, ..
+                }
+                | TransportMessage::SendLinkEndpointExact {
                     request, result_tx, ..
                 } => {
                     let _ = result_tx.send(LinkEndpointSendResult::Sent);
@@ -6447,6 +7333,8 @@ mod tests {
             ActiveLink {
                 link: responder,
                 _interface_id: 7,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -6480,7 +7368,7 @@ mod tests {
 
         let active = manager.active_links.get_mut(&link_id).unwrap();
         active.link.keepalive.last_outbound =
-            std::time::Instant::now().checked_sub(active.link.keepalive.keepalive_interval);
+            Some(ago_or_skip!(active.link.keepalive.keepalive_interval));
         manager.handle_inbound_packet(&request, 7);
         assert!(matches!(
             next_transport_message(&mut transport_rx).unwrap(),
@@ -6521,6 +7409,8 @@ mod tests {
             ActiveLink {
                 link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -6606,6 +7496,8 @@ mod tests {
             ActiveLink {
                 link: responder,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -6659,6 +7551,8 @@ mod tests {
             ActiveLink {
                 link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -6810,6 +7704,7 @@ mod tests {
         manager.handle_link_request_with_metrics(
             &link_request_raw(destination_hash, &request_data),
             7,
+            None,
             rns_transport::link_messages::PacketMetrics {
                 rssi: Some(-91.0),
                 snr: Some(4.0),
@@ -6842,6 +7737,7 @@ mod tests {
         manager.handle_inbound_packet_with_metrics(
             &raw,
             7,
+            None,
             rns_transport::link_messages::PacketMetrics {
                 rssi: Some(-73.0),
                 snr: Some(9.0),
@@ -7279,6 +8175,8 @@ mod tests {
             ActiveLink {
                 link: responder,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -7335,6 +8233,8 @@ mod tests {
             ActiveLink {
                 link: responder,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -7399,6 +8299,8 @@ mod tests {
                 ActiveLink {
                     link: responder,
                     _interface_id: 1,
+                    interface_owner: None,
+                    endpoint_authority: None,
                     channel: None,
                     inbound_resources: HashMap::new(),
                     outbound_resources: HashMap::new(),
@@ -7442,6 +8344,49 @@ mod tests {
     }
 
     #[test]
+    fn late_resource_control_failure_concludes_once_without_closing_sibling_link_work() {
+        let (_peer, link) = handshaken_link_pair();
+        let id = link.link_id;
+        let (transport, mut outgoing) = mpsc::channel(64);
+        let (_events, receiver) = mpsc::channel(8);
+        let mut manager = LinkManager::new(transport, receiver, [9; 16], None);
+        manager
+            .active_links
+            .insert(id, active_link_entry_at(link, 1));
+        let (accounting, mut receipts) = mpsc::unbounded_channel();
+        manager.set_accounting_event_channel(accounting);
+        let failed = manager
+            .start_resource_transfer(&id, b"late-invalid-advertisement".to_vec(), false)
+            .unwrap();
+        let sibling = manager
+            .start_resource_transfer(&id, b"unaffected-sibling".to_vec(), false)
+            .unwrap();
+        while receipts.try_recv().is_ok() {}
+        while next_transport_message(&mut outgoing).is_ok() {}
+        let active = manager.active_links.get_mut(&id).unwrap();
+        let transfer = active.outbound_resources.get_mut(&failed).unwrap();
+        transfer.resource.request_id = Some(vec![0; 500]);
+        transfer.started_at = ago_or_skip!(std::time::Duration::from_secs(60));
+        active.outbound_split_queues.insert(failed, VecDeque::new());
+        manager.on_tick();
+        let active = &manager.active_links[&id];
+        assert_eq!(active.link.state, LinkState::Active);
+        assert!(!active.outbound_resources.contains_key(&failed));
+        assert!(!active.outbound_split_queues.contains_key(&failed));
+        assert!(active.outbound_resources.contains_key(&sibling));
+        assert!(
+            matches!(receipts.try_recv().unwrap(), LinkManagerAccountingEvent::ResourceEvent(LinkResourceEvent::Concluded {resource_id, conclusion:LinkResourceConclusion::Failed(_), ..}) if resource_id == failed)
+        );
+        assert!(receipts.try_recv().is_err());
+        manager.on_tick();
+        assert!(receipts.try_recv().is_err());
+        assert!(
+            next_transport_message(&mut outgoing).is_err(),
+            "oversized advertisement must never be emitted"
+        );
+    }
+
+    #[test]
     fn request_resource_transfer_can_start_before_responder_lrrtt_activation() {
         let dest_hash = [0x36; 16];
         let identity_key = Ed25519PrivateKey::generate();
@@ -7460,6 +8405,8 @@ mod tests {
             ActiveLink {
                 link: responder,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -7534,6 +8481,8 @@ mod tests {
             ActiveLink {
                 link: responder,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -7640,6 +8589,8 @@ mod tests {
             ActiveLink {
                 link: responder,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -7809,6 +8760,8 @@ mod tests {
         ActiveLink {
             link,
             _interface_id: interface_id,
+            interface_owner: None,
+            endpoint_authority: None,
             channel: None,
             inbound_resources: HashMap::new(),
             outbound_resources: HashMap::new(),
@@ -7830,6 +8783,7 @@ mod tests {
             ResponderEndpointOwnership {
                 binding: LinkEndpointBinding {
                     link_id,
+                    interface_owner: active.interface_owner,
                     interface_id: active._interface_id,
                     role: LinkManager::endpoint_role(active.link.role()),
                 },
@@ -7890,6 +8844,84 @@ mod tests {
             })
         ));
         assert_eq!(manager.link_interface(&initiator.link_id), Some(73));
+    }
+
+    #[test]
+    fn responder_counts_lrproof_as_link_outbound() {
+        // Link.py prove() sends LRPROOF as Link traffic, so a keepalive before
+        // LRRTT finds recent outbound and the 360 s default interval: no echo.
+        let identity = Identity::new();
+        let destination_hash =
+            Destination::hash_from_name_and_identity("endpoint.binding", Some(&identity.hash));
+        let (transport_tx, mut transport_rx) = mpsc::channel(16);
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let mut manager = LinkManager::with_destination(
+            transport_tx,
+            event_rx,
+            &identity,
+            "endpoint.binding",
+            identity.get_signing_key(),
+        );
+        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let link_id = initiator.link_id;
+        manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 73);
+        let Ok(TransportMessage::BindLinkEndpoint {
+            lifecycle_tx,
+            result_tx,
+            ..
+        }) = transport_rx.try_recv()
+        else {
+            panic!("responder must bind its endpoint first");
+        };
+        let _ = result_tx.send(LinkEndpointBindResult::Bound);
+        std::mem::forget(lifecycle_tx);
+        assert!(manager.poll_link_endpoints());
+        assert!(matches!(
+            transport_rx.try_recv(),
+            Ok(TransportMessage::RegisterLink { .. })
+        ));
+        let Ok(TransportMessage::OutboundAttached { request, .. }) = transport_rx.try_recv() else {
+            panic!("LRPROOF must follow registration");
+        };
+        let (_, offset) = rns_wire::header::PacketHeader::unpack(&request.raw).unwrap();
+        let proof_len = (request.raw.len() - offset) as u64;
+
+        let link = &manager.active_links.get(&link_id).unwrap().link;
+        assert_eq!(link.state, LinkState::Handshake);
+        let (tx_bytes, _, tx_count, _) = link.traffic_stats();
+        assert_eq!((tx_bytes, tx_count), (proof_len, 1));
+
+        let header = rns_wire::header::PacketHeader {
+            flags: rns_wire::flags::PacketFlags {
+                header_type: rns_wire::flags::HeaderType::Header1,
+                context_flag: false,
+                transport_type: rns_wire::flags::TransportType::Broadcast,
+                destination_type: rns_wire::flags::DestinationType::Link,
+                packet_type: rns_wire::flags::PacketType::Data,
+            },
+            hops: 0,
+            transport_id: None,
+            destination_hash: link_id,
+            context: rns_wire::context::PacketContext::Keepalive,
+        };
+        let mut keepalive = header.pack();
+        keepalive.push(rns_link::constants::KEEPALIVE_REQUEST);
+        manager.handle_inbound_packet(&keepalive, 73);
+        assert!(
+            next_transport_message(&mut transport_rx).is_err(),
+            "a handshake responder must not echo within the default keepalive interval"
+        );
+
+        let active = manager.active_links.get_mut(&link_id).unwrap();
+        active.link.keepalive.last_outbound =
+            Some(ago_or_skip!(active.link.keepalive.keepalive_interval));
+        manager.handle_inbound_packet(&keepalive, 73);
+        assert!(matches!(
+            next_transport_message(&mut transport_rx).unwrap(),
+            TransportMessage::Outbound(OutboundRequest { raw, destination_hash })
+                if destination_hash == link_id
+                    && raw.last() == Some(&rns_link::constants::KEEPALIVE_RESPONSE)
+        ));
     }
 
     #[test]
@@ -8090,18 +9122,17 @@ mod tests {
         let (actor, transport_tx) = rns_transport::actor::TransportActor::new();
         let actor_task = tokio::spawn(actor.run());
         let (interface_tx, mut interface_rx) = mpsc::channel(8);
+        let entry = rns_transport::messages::InterfaceEntry::new(
+            "existing-link-owner".into(),
+            rns_transport::constants::InterfaceMode::Gateway,
+            rns_transport::constants::InterfaceDirection::bidirectional(),
+            115_200,
+            500,
+            interface_tx,
+        );
+        let interface_owner = entry.owner.id();
         transport_tx
-            .send(TransportMessage::RegisterInterface {
-                id: 17,
-                entry: rns_transport::messages::InterfaceEntry::new(
-                    "existing-link-owner".into(),
-                    rns_transport::constants::InterfaceMode::Gateway,
-                    rns_transport::constants::InterfaceDirection::bidirectional(),
-                    115_200,
-                    500,
-                    interface_tx,
-                ),
-            })
+            .send(TransportMessage::RegisterInterface { id: 17, entry })
             .await
             .unwrap();
 
@@ -8118,6 +9149,7 @@ mod tests {
             .send(TransportMessage::BindLinkEndpoint {
                 binding: LinkEndpointBinding {
                     link_id,
+                    interface_owner: Some(interface_owner),
                     interface_id: 17,
                     role: LinkEndpointRole::Responder,
                 },
@@ -8136,7 +9168,12 @@ mod tests {
             "endpoint.actor-conflict",
             identity.get_signing_key(),
         );
-        manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 17);
+        manager.handle_link_request_with_metrics(
+            &link_request_raw(destination_hash, &request_data),
+            17,
+            Some(interface_owner),
+            Default::default(),
+        );
         for _ in 0..100 {
             manager.poll_link_endpoints();
             if manager.pending_endpoint_binds.is_empty() {
@@ -8250,6 +9287,7 @@ mod tests {
             .send(LinkEndpointLifecycleEvent {
                 binding: LinkEndpointBinding {
                     link_id,
+                    interface_owner: None,
                     interface_id: 23,
                     role,
                 },
@@ -8283,7 +9321,7 @@ mod tests {
         let (_event_tx, event_rx) = mpsc::channel(8);
         let mut manager = LinkManager::new(transport_tx, event_rx, [0x77; 16], None);
         let (packet_tx, mut packet_rx) = mpsc::unbounded_channel();
-        manager.set_link_packet_channel(packet_tx);
+        manager.set_link_packet_channel(packet_tx).unwrap();
         manager
             .active_links
             .insert(link_id, active_link_entry_at(responder, 7));
@@ -8317,6 +9355,7 @@ mod tests {
         manager.handle_endpoint_terminal(LinkEndpointLifecycleEvent {
             binding: LinkEndpointBinding {
                 link_id,
+                interface_owner: None,
                 interface_id: 9,
                 role: LinkEndpointRole::Responder,
             },
@@ -8836,6 +9875,216 @@ mod tests {
         raw
     }
 
+    #[tokio::test]
+    async fn deferred_requests_keep_owner_and_resource_reservations() {
+        let (mut sender, receiver) = handshaken_link_pair();
+        let link_id = receiver.link_id;
+        let (mut actor, actor_tx) = rns_transport::actor::TransportActor::new();
+        let (driver_tx, _driver_rx) = mpsc::channel(16);
+        actor.interfaces.insert(
+            1,
+            rns_transport::messages::InterfaceEntry::new(
+                "deferred test".into(),
+                rns_transport::constants::InterfaceMode::Full,
+                rns_transport::constants::InterfaceDirection::bidirectional(),
+                1_000_000,
+                500,
+                driver_tx,
+            ),
+        );
+        let interface_owner = Some(actor.interfaces[&1].owner.id());
+        let dispatch = actor.link_endpoint_dispatch_handle();
+        let actor_task = tokio::spawn(actor.run());
+        let (transport_tx, mut transport_rx) = mpsc::channel(32);
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let mut manager = LinkManager::new(transport_tx, event_rx, [0x91; 16], None);
+        manager.active_links.insert(
+            link_id,
+            ActiveLink {
+                link: receiver,
+                _interface_id: 1,
+                interface_owner,
+                endpoint_authority: None,
+                channel: None,
+                inbound_resources: HashMap::new(),
+                outbound_resources: HashMap::new(),
+                outbound_split_queues: HashMap::new(),
+                inbound_split_resources: HashMap::new(),
+                segment_routing: HashMap::new(),
+            },
+        );
+        manager.set_link_endpoint_dispatch_handle(dispatch.clone());
+        own_test_endpoint(&mut manager, link_id);
+        let authority = dispatch
+            .try_bind(
+                manager.owned_endpoint_bindings[&link_id].binding,
+                manager.endpoint_lifecycle_tx.clone(),
+            )
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        manager.endpoint_dispatch_tokens.insert(link_id, authority);
+        manager.active_endpoint_generations.insert(link_id, 7);
+        let jobs = Arc::new(Mutex::new(Vec::new()));
+        let captured = jobs.clone();
+        assert!(manager.register_deferred_request_handler(
+            "/get",
+            AllowPolicy::AllowAll,
+            None,
+            false,
+            4096,
+            move |request, responder| {
+                assert_eq!(request.data, b"request");
+                captured.lock().unwrap().push(responder);
+            }
+        ));
+        let path = truncated_hash(b"/get");
+        manager.handle_parsed_request(link_id, [1; 16], path, 0.0, b"request".to_vec());
+        assert_eq!(manager.pending_deferred_requests.len(), 1);
+        assert!(transport_rx.try_recv().is_err());
+        // The worker may remain blocked while an unrelated synchronous handler
+        // still progresses through the same manager.
+        manager.set_request_handler(|_, _, _| Some(b"live".to_vec()));
+        manager.handle_parsed_request(link_id, [2; 16], [9; 16], 0.0, Vec::new());
+        assert!(next_transport_message(&mut transport_rx).is_ok());
+        let worker = jobs.lock().unwrap().pop().unwrap();
+        let mut ack = worker
+            .respond(RequestOutcome::Reply(b"done".to_vec()))
+            .unwrap();
+        assert!(manager.try_step());
+        assert_eq!(ack.try_recv().unwrap(), DeferredResponseOutcome::Sent);
+        let TransportMessage::Outbound(packet) = next_transport_message(&mut transport_rx).unwrap()
+        else {
+            panic!("response packet")
+        };
+        let (_, offset) = rns_wire::header::PacketHeader::unpack(&packet.raw).unwrap();
+        let (request, response) = sender.handle_response(&packet.raw[offset..]).unwrap();
+        assert_eq!(request, [1; 16]);
+        assert_eq!(response, b"done");
+
+        // A reused Link ID with a new generation cannot consume an old result.
+        manager.handle_parsed_request(link_id, [3; 16], path, 0.0, b"request".to_vec());
+        let worker = jobs.lock().unwrap().pop().unwrap();
+        let mut ack = worker
+            .respond(RequestOutcome::Reply(b"stale".to_vec()))
+            .unwrap();
+        manager.active_endpoint_generations.insert(link_id, 8);
+        manager.poll_deferred_requests();
+        assert_eq!(ack.try_recv().unwrap(), DeferredResponseOutcome::Closed);
+        assert!(transport_rx.try_recv().is_err());
+
+        // A response beyond packet MDU owns its credit until the Resource is
+        // terminal, even though the worker and completion receiver are gone.
+        manager.handle_parsed_request(link_id, [4; 16], path, 0.0, b"request".to_vec());
+        let worker = jobs.lock().unwrap().pop().unwrap();
+        let mut ack = worker
+            .respond(RequestOutcome::Reply(vec![0x37; 3000]))
+            .unwrap();
+        manager.poll_deferred_requests();
+        assert_eq!(ack.try_recv().unwrap(), DeferredResponseOutcome::Sent);
+        assert_eq!(manager.deferred_resource_leases.len(), 1);
+        assert_eq!(manager.active_links[&link_id].outbound_resources.len(), 1);
+        manager.poll_deferred_requests();
+        assert_eq!(manager.deferred_resource_leases.len(), 1);
+        manager
+            .active_links
+            .get_mut(&link_id)
+            .unwrap()
+            .outbound_resources
+            .clear();
+        manager.poll_deferred_requests();
+        assert!(manager.deferred_resource_leases.is_empty());
+
+        manager.handle_parsed_request(link_id, [5; 16], path, 0.0, b"request".to_vec());
+        let worker = jobs.lock().unwrap().pop().unwrap();
+        drop(manager);
+        assert!(worker.is_cancelled());
+        assert_eq!(
+            worker.respond(RequestOutcome::Drop).unwrap_err(),
+            DeferredResponseError::Closed
+        );
+        actor_tx.send(TransportMessage::Shutdown).await.unwrap();
+        actor_task.await.unwrap();
+    }
+
+    #[test]
+    fn identify_before_rtt_is_tracked_for_link_requests() {
+        // A Python initiator can send LINKIDENTIFY ahead of its RTT packet; the
+        // identity must still reach the request handlers that follow it.
+        let dest_hash = [0x78u8; 16];
+        let identity_key = Ed25519PrivateKey::generate();
+        let identity_pub = identity_key.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(dest_hash, 1);
+        let (responder, proof_data) =
+            rns_link::link::Link::new_responder(&request_data, &identity_key, dest_hash, 1)
+                .expect("responder");
+        let rtt_data = initiator
+            .validate_proof(&proof_data, &identity_pub, &identity_pub.to_bytes())
+            .expect("validate proof");
+        let link_id = responder.link_id;
+        let client = Identity::new();
+        let identify = initiator
+            .identify(&client.get_public_key(), &client.get_signing_key().unwrap())
+            .unwrap();
+
+        let (transport_tx, _transport_rx) = mpsc::channel(16);
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let mut manager = LinkManager::new(transport_tx, event_rx, dest_hash, None);
+        manager.active_links.insert(
+            link_id,
+            ActiveLink {
+                link: responder,
+                _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
+                channel: None,
+                inbound_resources: HashMap::new(),
+                outbound_resources: HashMap::new(),
+                outbound_split_queues: HashMap::new(),
+                inbound_split_resources: HashMap::new(),
+                segment_routing: HashMap::new(),
+            },
+        );
+        own_test_endpoint(&mut manager, link_id);
+        let link_packet = |context, body: &[u8]| {
+            let mut raw = rns_wire::header::PacketHeader {
+                flags: rns_wire::flags::PacketFlags {
+                    header_type: rns_wire::flags::HeaderType::Header1,
+                    context_flag: false,
+                    transport_type: rns_wire::flags::TransportType::Broadcast,
+                    destination_type: rns_wire::flags::DestinationType::Link,
+                    packet_type: rns_wire::flags::PacketType::Data,
+                },
+                hops: 0,
+                transport_id: None,
+                destination_hash: link_id,
+                context,
+            }
+            .pack();
+            raw.extend_from_slice(body);
+            raw
+        };
+
+        manager.handle_inbound_packet(
+            &link_packet(rns_wire::context::PacketContext::LinkIdentify, &identify),
+            1,
+        );
+        assert_eq!(
+            manager.link_identities.lock().unwrap().get(&link_id),
+            Some(&client.hash)
+        );
+        manager.handle_inbound_packet(
+            &link_packet(rns_wire::context::PacketContext::Lrrtt, &rtt_data),
+            1,
+        );
+        assert_eq!(manager.active_links[&link_id].link.state, LinkState::Active);
+        assert_eq!(
+            manager.link_identities.lock().unwrap().get(&link_id),
+            Some(&client.hash)
+        );
+    }
+
     #[test]
     fn destination_request_handler_receives_context_and_enforces_allowlist() {
         let (mut sender_link, mut receiver_link) = handshaken_link_pair();
@@ -8857,6 +10106,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -8978,6 +10229,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9166,6 +10419,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: Some(receiver_channel),
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9263,6 +10518,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: Some(receiver_channel),
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9354,6 +10611,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: Some(receiver_channel),
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9388,6 +10647,8 @@ mod tests {
             ActiveLink {
                 link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9499,6 +10760,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9508,6 +10771,8 @@ mod tests {
             },
         );
 
+        lm.set_ordinary_packet_proof_strategy(ProofStrategy::ProveAll)
+            .unwrap();
         lm.handle_inbound_packet(&raw, 1);
 
         let outbound = next_transport_message(&mut transport_rx)
@@ -9567,12 +10832,14 @@ mod tests {
         let (_event_tx, event_rx) = mpsc::channel(4);
         let mut manager = LinkManager::new(transport_tx, event_rx, dest_hash, Some(identity_key));
         let (packet_tx, mut packet_rx) = mpsc::unbounded_channel();
-        manager.set_link_packet_channel(packet_tx);
+        manager.set_link_packet_channel(packet_tx).unwrap();
         manager.active_links.insert(
             link_id,
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9582,6 +10849,9 @@ mod tests {
             },
         );
 
+        manager
+            .set_ordinary_packet_proof_strategy(ProofStrategy::ProveAll)
+            .unwrap();
         manager.handle_inbound_packet(&raw, 1);
 
         let TransportMessage::Outbound(proof_request) =
@@ -9634,12 +10904,14 @@ mod tests {
         let (_event_tx, event_rx) = mpsc::channel(1);
         let mut lm = LinkManager::new(transport_tx, event_rx, [0xBB; 16], Some(identity_key));
         let (packet_tx, mut packet_rx) = mpsc::unbounded_channel();
-        lm.set_link_packet_channel(packet_tx);
+        lm.set_link_packet_channel(packet_tx).unwrap();
         lm.active_links.insert(
             link_id,
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9649,6 +10921,8 @@ mod tests {
             },
         );
 
+        lm.set_ordinary_packet_proof_strategy(ProofStrategy::ProveAll)
+            .unwrap();
         lm.handle_inbound_packet(&raw, 1);
 
         let (plaintext, delivered_link) = packet_rx.try_recv().expect("link data delivered");
@@ -9697,6 +10971,8 @@ mod tests {
         let mut active = ActiveLink {
             link: responder,
             _interface_id: 1,
+            interface_owner: None,
+            endpoint_authority: None,
             channel: None,
             inbound_resources: HashMap::new(),
             outbound_resources: HashMap::new(),
@@ -9822,6 +11098,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -9888,6 +11166,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: Some(rns_protocol::channel::LinkChannel::new_encrypted(
                     link_id,
                     0.0,
@@ -9929,6 +11209,8 @@ mod tests {
             ActiveLink {
                 link: sender_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10000,6 +11282,8 @@ mod tests {
             ActiveLink {
                 link: responder_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10113,14 +11397,15 @@ mod tests {
                 driver_tx,
             ),
         );
+        let interface_owner = actor.interfaces.get(&7).unwrap().owner.id();
         let dispatch = actor.link_endpoint_dispatch_handle();
         let actor_task = tokio::spawn(actor.run());
         let (_, event_rx) = mpsc::channel(16);
         let mut manager = LinkManager::new(transport_tx.clone(), event_rx, [0xCA; 16], None);
         manager.set_link_endpoint_dispatch_handle(dispatch.clone());
-        manager
-            .active_links
-            .insert(link_id, active_link_entry_at(responder, 7));
+        let mut active = active_link_entry_at(responder, 7);
+        active.interface_owner = Some(interface_owner);
+        manager.active_links.insert(link_id, active);
         own_test_endpoint(&mut manager, link_id);
         let token = dispatch
             .try_bind(
@@ -10264,6 +11549,8 @@ mod tests {
             ActiveLink {
                 link: local_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10382,7 +11669,366 @@ mod tests {
     }
 
     #[test]
-    fn inbound_link_data_is_published_only_while_its_proof_is_retained() {
+    fn ordinary_none_and_unknown_contexts_preserve_delivery_policy() {
+        let (sender, receiver, key) = handshaken_link_pair_with_identity();
+        let id = receiver.link_id;
+        let (tx, mut transport) = mpsc::channel(16);
+        let (_, events) = mpsc::channel(16);
+        let mut manager = LinkManager::new(tx, events, [4; 16], Some(key));
+        manager
+            .active_links
+            .insert(id, active_link_entry_at(receiver, 1));
+        let (tx, mut packets) = mpsc::unbounded_channel();
+        manager.set_link_packet_channel(tx).unwrap();
+        let encrypted = sender.encrypt(b"ordinary").unwrap();
+        for context in [
+            rns_wire::context::PacketContext::Unknown(0x42),
+            rns_wire::context::PacketContext::Command,
+            rns_wire::context::PacketContext::CacheRequest,
+        ] {
+            manager.handle_inbound_packet(
+                &LinkManager::build_link_data_packet(id, context, &encrypted),
+                1,
+            );
+            assert!(packets.try_recv().is_err());
+            assert!(transport.try_recv().is_err());
+        }
+        manager.handle_inbound_packet(
+            &LinkManager::build_link_data_packet(
+                id,
+                rns_wire::context::PacketContext::None,
+                &encrypted,
+            ),
+            1,
+        );
+        assert_eq!(packets.try_recv().unwrap().0, b"ordinary");
+        assert!(transport.try_recv().is_err());
+        assert!(
+            manager
+                .set_ordinary_packet_proof_strategy(ProofStrategy::ProveApp)
+                .is_err()
+        );
+        assert_eq!(
+            manager.ordinary_packet_proof_strategy(),
+            ProofStrategy::ProveNone
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_responder_request_cannot_bind_reused_interface_id() {
+        use rns_transport::actor::TransportActor;
+        use rns_transport::constants::{InterfaceDirection, InterfaceMode};
+        use rns_transport::messages::{InterfaceEntry, InterfaceOwner};
+        let old_owner = InterfaceOwner::new();
+        let destination = [0x72; 16];
+        let key = Ed25519PrivateKey::generate();
+        let (initiator, request) = Link::new_initiator(destination, 1);
+        let id = initiator.link_id;
+        let (mut actor, tx) = TransportActor::new();
+        let (driver_tx, mut driver_rx) = mpsc::channel(8);
+        let replacement = InterfaceEntry::new(
+            "replacement".into(),
+            InterfaceMode::Full,
+            InterfaceDirection::bidirectional(),
+            1_000_000,
+            500,
+            driver_tx,
+        );
+        assert_ne!(old_owner.id(), replacement.owner.id());
+        actor.interfaces.insert(7, replacement);
+        let dispatch = actor.link_endpoint_dispatch_handle();
+        let actor_task = tokio::spawn(actor.run());
+        let (_events, events_rx) = mpsc::channel(8);
+        let mut manager = LinkManager::new(tx.clone(), events_rx, destination, Some(key));
+        manager.set_link_endpoint_dispatch_handle(dispatch);
+        manager.handle_event(DestinationEvent::LinkRequest {
+            raw: link_request_raw(destination, &request).into(),
+            interface_id: 7,
+            interface_owner: Some(old_owner.id()),
+            metrics: Default::default(),
+        });
+        assert_eq!(
+            manager.pending_endpoint_binds[&id]
+                .ownership
+                .binding
+                .interface_owner,
+            Some(old_owner.id())
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while manager.active_links.contains_key(&id) {
+                manager.try_step();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stale request must fail binding");
+        assert!(
+            driver_rx.try_recv().is_err(),
+            "old request must not publish proof through replacement"
+        );
+        tx.send(TransportMessage::Shutdown).await.unwrap();
+        actor_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_application_receipt_waits_for_exact_driver_admission() {
+        ordinary_receipt_fixture(0).await;
+    }
+    #[tokio::test]
+    async fn ordinary_invalid_stamp_sends_msgpack_before_teardown() {
+        ordinary_receipt_fixture(1).await;
+    }
+    #[tokio::test]
+    async fn ordinary_closed_generation_cannot_admit_late_proof() {
+        ordinary_receipt_fixture(2).await;
+    }
+    #[tokio::test]
+    async fn ordinary_overflow_drops_new_packet_without_closing_admitted_work() {
+        ordinary_receipt_fixture(3).await;
+    }
+    #[tokio::test]
+    async fn ordinary_application_expiry_withholds_proof() {
+        ordinary_receipt_fixture(4).await;
+    }
+    #[tokio::test]
+    async fn ordinary_recreated_owner_cannot_reuse_receipt_generation() {
+        ordinary_receipt_fixture(5).await;
+    }
+    #[tokio::test]
+    async fn ordinary_manager_drop_resolves_worker_receipt_closed() {
+        ordinary_receipt_fixture(6).await;
+    }
+    #[tokio::test]
+    async fn ordinary_storage_failure_closes_without_proof_or_stamp_error() {
+        ordinary_receipt_fixture(7).await;
+    }
+    #[tokio::test]
+    async fn ordinary_stale_storage_failure_cannot_close_replacement() {
+        ordinary_receipt_fixture(8).await;
+    }
+
+    async fn ordinary_receipt_fixture(mode: u8) {
+        use rns_transport::actor::TransportActor;
+        use rns_transport::constants::{InterfaceDirection, InterfaceMode};
+        use rns_transport::messages::{InterfaceEntry, TimerTick};
+        use std::time::Duration;
+        let (sender, receiver, key) = handshaken_link_pair_with_identity();
+        let id = receiver.link_id;
+        let (mut actor, tx) = TransportActor::new();
+        let (driver_tx, mut driver_rx) = mpsc::channel(1);
+        driver_tx.try_send(Bytes::from_static(b"occupied")).unwrap();
+        actor.interfaces.insert(
+            7,
+            InterfaceEntry::new(
+                "receipt test".into(),
+                InterfaceMode::Full,
+                InterfaceDirection::bidirectional(),
+                1000000,
+                500,
+                driver_tx,
+            ),
+        );
+        let interface_owner = Some(actor.interfaces[&7].owner.id());
+        let dispatch = actor.link_endpoint_dispatch_handle();
+        let task = tokio::spawn(actor.run());
+        let (_events_tx, events_rx) = mpsc::channel(16);
+        let mut manager = LinkManager::new(tx.clone(), events_rx, [6; 16], Some(key));
+        manager.set_link_endpoint_dispatch_handle(dispatch.clone());
+        manager
+            .active_links
+            .insert(id, active_link_entry_at(receiver, 7));
+        manager.active_links.get_mut(&id).unwrap().interface_owner = interface_owner;
+        own_test_endpoint(&mut manager, id);
+        let token = dispatch
+            .try_bind(
+                manager.owned_endpoint_bindings[&id].binding,
+                manager.endpoint_lifecycle_tx.clone(),
+            )
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        manager.endpoint_dispatch_tokens.insert(id, token);
+        let (packet_tx, mut packet_rx) = mpsc::channel(256);
+        manager.set_inbound_link_packet_channel(packet_tx).unwrap();
+        manager
+            .set_ordinary_packet_proof_strategy(ProofStrategy::ProveApp)
+            .unwrap();
+        let raw = LinkManager::build_link_data_packet(
+            id,
+            rns_wire::context::PacketContext::None,
+            &sender.encrypt(b"deposit").unwrap(),
+        );
+        let expected = rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+        if mode == 3 {
+            for _ in 0..65 {
+                manager.handle_inbound_packet_with_metrics(
+                    &raw,
+                    7,
+                    interface_owner,
+                    Default::default(),
+                );
+            }
+            assert_eq!(packet_rx.len(), 64);
+            assert_eq!(manager.ordinary_packet_overload_count(), 1);
+            assert!(manager.active_links.contains_key(&id));
+            assert_eq!(manager.pending_inbound_packets.len(), 64);
+            while let Ok(event) = packet_rx.try_recv() {
+                drop(event);
+            }
+            manager.poll_inbound_packet_receipts();
+            assert!(manager.pending_inbound_packets.is_empty());
+        } else {
+            manager.handle_inbound_packet_with_metrics(
+                &raw,
+                7,
+                interface_owner,
+                Default::default(),
+            );
+            let event = packet_rx.try_recv().unwrap();
+            assert_eq!(event.packet_hash(), expected);
+            let (bytes, receipt) = event.into_parts();
+            assert_eq!(bytes, b"deposit"[..]);
+            if mode >= 7 {
+                if mode == 8 {
+                    let generation = manager.pending_inbound_packets[0].epoch.generation;
+                    manager
+                        .inbound_packet_epochs
+                        .insert(id, PacketEpoch::new(generation));
+                }
+                let outcome = receipt.unwrap().close_without_proof();
+                manager.poll_inbound_packet_receipts();
+                assert_eq!(outcome.await.unwrap(), LinkPacketReceiptOutcome::Closed);
+                assert_eq!(manager.active_links.contains_key(&id), mode == 8);
+                assert_eq!(driver_rx.recv().await.unwrap(), b"occupied"[..]);
+                tx.send(TransportMessage::Tick(TimerTick {
+                    timestamp: unix_now(),
+                }))
+                .await
+                .unwrap();
+                if mode == 7 {
+                    let wire = tokio::time::timeout(Duration::from_secs(2), driver_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let (header, _) = rns_wire::header::PacketHeader::unpack(&wire).unwrap();
+                    assert_eq!(header.flags.packet_type, rns_wire::flags::PacketType::Data);
+                    assert_eq!(header.context, rns_wire::context::PacketContext::LinkClose);
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), driver_rx.recv())
+                        .await
+                        .is_err()
+                );
+                drop(bytes);
+                tx.send(TransportMessage::Shutdown).await.unwrap();
+                task.await.unwrap();
+                return;
+            }
+            if mode >= 4 {
+                if mode == 4 {
+                    manager.pending_inbound_packets[0].deadline =
+                        std::time::Instant::now() - Duration::from_secs(1);
+                } else if mode == 5 {
+                    let generation = manager.pending_inbound_packets[0].epoch.generation;
+                    manager
+                        .inbound_packet_epochs
+                        .insert(id, PacketEpoch::new(generation));
+                }
+                let outcome = receipt.unwrap().accept();
+                if mode == 6 {
+                    drop(manager);
+                } else {
+                    manager.poll_inbound_packet_receipts();
+                }
+                assert_eq!(
+                    outcome.await.unwrap(),
+                    if mode == 4 {
+                        LinkPacketReceiptOutcome::Expired
+                    } else {
+                        LinkPacketReceiptOutcome::Closed
+                    }
+                );
+                assert_eq!(driver_rx.recv().await.unwrap(), b"occupied"[..]);
+                assert!(driver_rx.try_recv().is_err());
+                drop(bytes);
+                tx.send(TransportMessage::Shutdown).await.unwrap();
+                task.await.unwrap();
+                return;
+            }
+            let mut outcome = if mode == 1 {
+                receipt
+                    .unwrap()
+                    .reject_and_close(LinkPacketRejection::InvalidPropagationStamp)
+            } else {
+                receipt.unwrap().accept()
+            };
+            // step must wake on the one-shot decision even when ingress is idle.
+            tokio::time::timeout(Duration::from_secs(1), manager.step())
+                .await
+                .unwrap();
+            assert!(outcome.try_recv().is_err());
+            if mode == 2 {
+                manager.close_active_link(id, CloseReason::DestinationClosed, false);
+                assert_eq!(
+                    (&mut outcome).await.unwrap(),
+                    LinkPacketReceiptOutcome::Closed
+                );
+            }
+            assert_eq!(driver_rx.recv().await.unwrap(), b"occupied"[..]);
+            tx.send(TransportMessage::Tick(TimerTick {
+                timestamp: unix_now(),
+            }))
+            .await
+            .unwrap();
+            if mode == 2 {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), driver_rx.recv())
+                        .await
+                        .is_err()
+                );
+            } else {
+                let wire = tokio::time::timeout(Duration::from_secs(2), driver_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (header, offset) = rns_wire::header::PacketHeader::unpack(&wire).unwrap();
+                if mode == 1 {
+                    assert_eq!(header.flags.packet_type, rns_wire::flags::PacketType::Data);
+                    assert_eq!(sender.decrypt(&wire[offset..]).unwrap(), [0x91, 0xcc, 0xf5]);
+                    assert!(manager.active_links.contains_key(&id));
+                } else {
+                    assert!(sender.validate_packet_proof(&expected, &wire[offset..]));
+                }
+                tokio::time::timeout(Duration::from_secs(1), manager.step())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (&mut outcome).await.unwrap(),
+                    LinkPacketReceiptOutcome::Sent
+                );
+                if mode == 1 {
+                    assert!(!manager.active_links.contains_key(&id));
+                    let wire = tokio::time::timeout(Duration::from_secs(2), driver_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        rns_wire::header::PacketHeader::unpack(&wire)
+                            .unwrap()
+                            .0
+                            .context,
+                        rns_wire::context::PacketContext::LinkClose
+                    );
+                }
+            }
+        }
+        tx.send(TransportMessage::Shutdown).await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn inbound_link_data_delivery_is_independent_of_proof_capacity() {
         let (initiator_link, responder_link, identity_key) = handshaken_link_pair_with_identity();
         let link_id = responder_link.link_id;
 
@@ -10390,12 +12036,14 @@ mod tests {
         let (_event_tx, event_rx) = mpsc::channel(16);
         let mut lm = LinkManager::new(transport_tx, event_rx, [0xC4; 16], Some(identity_key));
         let (packet_tx, mut packet_rx) = mpsc::unbounded_channel();
-        lm.set_link_packet_channel(packet_tx);
+        lm.set_link_packet_channel(packet_tx).unwrap();
         lm.active_links.insert(
             link_id,
             ActiveLink {
                 link: responder_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10420,16 +12068,16 @@ mod tests {
         };
 
         // Burst beyond transport ingress plus retained Link-control capacity.
-        // Once a proof can no longer be retained, its plaintext must not be
-        // published locally as though sender confirmation were still possible.
+        // Application ownership remains independent of proof queue availability.
+        lm.set_ordinary_packet_proof_strategy(ProofStrategy::ProveAll)
+            .unwrap();
         for i in 0..300u16 {
             let mut raw = header.pack();
             raw.extend_from_slice(&initiator_link.encrypt(&i.to_be_bytes()).unwrap());
             lm.handle_inbound_packet(&raw, 1);
         }
 
-        let retained = 8 + MAX_PENDING_LINK_CONTROL;
-        for i in 0..retained as u16 {
+        for i in 0..300u16 {
             let (payload, from) = packet_rx.try_recv().expect("lossless link data delivery");
             assert_eq!(from, link_id);
             assert_eq!(payload, i.to_be_bytes());
@@ -10452,6 +12100,8 @@ mod tests {
             ActiveLink {
                 link: responder_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10496,6 +12146,8 @@ mod tests {
             ActiveLink {
                 link: responder_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10584,6 +12236,8 @@ mod tests {
             ActiveLink {
                 link: local_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10653,7 +12307,7 @@ mod tests {
             transfer.tick(),
             TransferAction::SendAdvertisement(_)
         ));
-        transfer.started_at = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        transfer.started_at = ago_or_skip!(std::time::Duration::from_secs(60));
         let resource_hash = transfer.resource.resource_hash;
 
         let mut outbound_resources = HashMap::new();
@@ -10663,6 +12317,8 @@ mod tests {
             ActiveLink {
                 link: local_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources,
@@ -10719,7 +12375,7 @@ mod tests {
             transfer.request_next(),
             TransferAction::SendRequest(_)
         ));
-        transfer.last_activity = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        transfer.last_activity = ago_or_skip!(std::time::Duration::from_secs(60));
         let initial_retries = transfer.retries_left;
 
         let mut inbound_resources = HashMap::new();
@@ -10731,6 +12387,8 @@ mod tests {
             ActiveLink {
                 link: local_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources,
                 outbound_resources: HashMap::new(),
@@ -10777,6 +12435,8 @@ mod tests {
             ActiveLink {
                 link: sender_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -10854,6 +12514,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11053,6 +12715,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11134,6 +12798,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11225,6 +12891,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11286,6 +12954,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11487,6 +13157,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11557,6 +13229,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11661,6 +13335,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11815,6 +13491,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -11893,6 +13571,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),
@@ -12099,6 +13779,8 @@ mod tests {
             ActiveLink {
                 link: local_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::from([(resource_id, transfer)]),
                 outbound_resources: HashMap::new(),
@@ -12237,6 +13919,8 @@ mod tests {
             ActiveLink {
                 link: receiver_link,
                 _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
                 channel: None,
                 inbound_resources: HashMap::new(),
                 outbound_resources: HashMap::new(),

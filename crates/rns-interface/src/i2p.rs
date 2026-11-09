@@ -2,17 +2,20 @@
 //! Handshake: HELLO → SESSION CREATE → STREAM CONNECT/ACCEPT;
 //! stream then carries HDLC-framed packets.
 
+use rns_transport::messages::{InterfacePacketCapacity, InterfaceTransportSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use rns_crypto::zeroize::Zeroizing;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::hdlc;
 use crate::traits::{
-    InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, handoff_accepted_interface,
+    InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, TunnelIdentity,
+    handoff_accepted_interface, open_client_connection,
 };
 use rns_transport::messages::{InboundPacket, TransportMessage};
 
@@ -35,6 +38,12 @@ pub const RECONNECT_WAIT: u64 = 15;
 pub const RECONNECT_WAIT_MAX: u64 = 300;
 
 pub const SAM_VERSION: &str = "3.1";
+
+/// The longest SAM reply line read: the line limit of Python's asyncio SAM
+/// client, far past a SESSION STATUS that carries a private key.
+const SAM_REPLY_MAX_BYTES: usize = 64 * 1024;
+/// An I2P key file holds one base64 SAM private key of a few kilobytes.
+const I2P_KEY_FILE_MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SamError {
@@ -78,23 +87,81 @@ pub fn sam_reply_has_token(pairs: &[(String, String)], token: &str) -> bool {
     pairs.iter().any(|(k, v)| k == token && v.is_empty())
 }
 
-async fn read_sam_reply(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> Result<String, SamError> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
-        return Err(SamError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "SAM connection closed during handshake",
-        )));
-    }
-    Ok(line.trim_end().to_string())
+/// The value of `key` in a reply, borrowed from it.
+fn reply_value<'a>(reply: &'a str, key: &str) -> Option<&'a str> {
+    reply
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(key)?.strip_prefix('='))
 }
 
-async fn sam_hello(
+/// Whether a reply holds `token` with no value.
+fn reply_has_token(reply: &str, token: &str) -> bool {
+    reply
+        .split_whitespace()
+        .any(|word| word == token || word.strip_suffix('=') == Some(token))
+}
+
+/// A reply for an error message, with any private key left out.
+fn without_destination(reply: &str) -> String {
+    reply
+        .split_whitespace()
+        .map(|token| {
+            if token.starts_with("DESTINATION=") {
+                "DESTINATION=<redacted>"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Read one reply line into a buffer reserved once and wiped on drop, since a
+/// SESSION STATUS reply carries the session's private key. Bytes are read one
+/// at a time, so nothing past the line is consumed.
+async fn read_sam_reply<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Zeroizing<String>, SamError> {
+    let mut line = Zeroizing::new(Vec::with_capacity(SAM_REPLY_MAX_BYTES));
+    loop {
+        match reader.read_u8().await {
+            Ok(b'\n') => break,
+            Ok(_) if line.len() == SAM_REPLY_MAX_BYTES => {
+                return Err(SamError::UnexpectedReply(format!(
+                    "reply longer than {SAM_REPLY_MAX_BYTES} bytes"
+                )));
+            }
+            Ok(byte) => line.push(byte),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !line.is_empty() => break,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(SamError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "SAM connection closed during handshake",
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let end = line
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(0, |last| last + 1);
+    line.truncate(end);
+    match String::from_utf8(std::mem::take(&mut *line)) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(error) => {
+            drop(Zeroizing::new(error.into_bytes()));
+            Err(SamError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SAM reply is not UTF-8",
+            )))
+        }
+    }
+}
+
+async fn sam_hello<R: AsyncRead + Unpin>(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: &mut R,
 ) -> Result<(), SamError> {
     let hello_msg = format!("HELLO VERSION MIN={} MAX={}\n", SAM_VERSION, SAM_VERSION);
     writer.write_all(hello_msg.as_bytes()).await?;
@@ -106,7 +173,7 @@ async fn sam_hello(
     if !sam_reply_has_token(&pairs, "HELLO") || !sam_reply_has_token(&pairs, "REPLY") {
         return Err(SamError::HandshakeFailed(format!(
             "expected HELLO REPLY, got: {}",
-            reply
+            reply.as_str()
         )));
     }
 
@@ -118,43 +185,58 @@ async fn sam_hello(
         ))),
         None => Err(SamError::HandshakeFailed(format!(
             "no RESULT in HELLO reply: {}",
-            reply
+            reply.as_str()
         ))),
     }
 }
 
-/// Returns the destination (base64). `private_key=None` = transient.
-async fn sam_session_create(
+/// Returns the session's private key (base64), wiped on drop.
+/// `private_key=None` = transient.
+async fn sam_session_create<R: AsyncRead + Unpin>(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: &mut R,
     session_id: &str,
     private_key: Option<&str>,
-) -> Result<String, SamError> {
-    let dest_param = match private_key {
-        Some(key) => key.to_string(),
-        None => "TRANSIENT".to_string(),
+    transient_signature_type: Option<u8>,
+) -> Result<Zeroizing<String>, SamError> {
+    let transient;
+    let destination = match (private_key, transient_signature_type) {
+        (Some(key), _) => key,
+        (None, Some(signature_type)) => {
+            transient = format!("TRANSIENT SIGNATURE_TYPE={signature_type}");
+            &transient
+        }
+        (None, None) => "TRANSIENT",
     };
-    let create_msg = format!(
-        "SESSION CREATE STYLE=STREAM ID={} DESTINATION={}\n",
-        session_id, dest_param
-    );
+    // Sized up front: the command carries the private key.
+    let mut create_msg = Zeroizing::new(String::with_capacity(
+        64 + session_id.len() + destination.len(),
+    ));
+    for part in [
+        "SESSION CREATE STYLE=STREAM ID=",
+        session_id,
+        " DESTINATION=",
+        destination,
+        "\n",
+    ] {
+        create_msg.push_str(part);
+    }
     writer.write_all(create_msg.as_bytes()).await?;
     writer.flush().await?;
 
     let reply = read_sam_reply(reader).await?;
-    let pairs = parse_sam_reply(&reply);
 
-    if !sam_reply_has_token(&pairs, "SESSION") || !sam_reply_has_token(&pairs, "STATUS") {
+    if !reply_has_token(&reply, "SESSION") || !reply_has_token(&reply, "STATUS") {
         return Err(SamError::SessionFailed(format!(
             "expected SESSION STATUS, got: {}",
-            reply
+            without_destination(&reply)
         )));
     }
 
-    match sam_reply_get(&pairs, "RESULT") {
+    match reply_value(&reply, "RESULT") {
         Some("OK") => {}
         Some(other) => {
-            let msg_detail = sam_reply_get(&pairs, "MESSAGE").unwrap_or("no details");
+            let msg_detail = reply_value(&reply, "MESSAGE").unwrap_or("no details");
             return Err(SamError::SessionFailed(format!(
                 "SESSION RESULT={}: {}",
                 other, msg_detail
@@ -163,13 +245,13 @@ async fn sam_session_create(
         None => {
             return Err(SamError::SessionFailed(format!(
                 "no RESULT in SESSION STATUS: {}",
-                reply
+                without_destination(&reply)
             )));
         }
     }
 
-    match sam_reply_get(&pairs, "DESTINATION") {
-        Some(dest) => Ok(dest.to_string()),
+    match reply_value(&reply, "DESTINATION") {
+        Some(dest) => Ok(Zeroizing::new(dest.to_string())),
         None => Err(SamError::SessionFailed(
             "SESSION STATUS OK but no DESTINATION returned".to_string(),
         )),
@@ -197,7 +279,7 @@ async fn sam_stream_connect(
     if !sam_reply_has_token(&pairs, "STREAM") || !sam_reply_has_token(&pairs, "STATUS") {
         return Err(SamError::StreamFailed(format!(
             "expected STREAM STATUS, got: {}",
-            reply
+            reply.as_str()
         )));
     }
 
@@ -212,7 +294,7 @@ async fn sam_stream_connect(
         }
         None => Err(SamError::StreamFailed(format!(
             "no RESULT in STREAM STATUS: {}",
-            reply
+            reply.as_str()
         ))),
     }
 }
@@ -234,7 +316,7 @@ async fn sam_stream_accept(
     if !sam_reply_has_token(&pairs, "STREAM") || !sam_reply_has_token(&pairs, "STATUS") {
         return Err(SamError::AcceptFailed(format!(
             "expected STREAM STATUS, got: {}",
-            reply
+            reply.as_str()
         )));
     }
 
@@ -250,7 +332,7 @@ async fn sam_stream_accept(
         None => {
             return Err(SamError::AcceptFailed(format!(
                 "no RESULT in STREAM STATUS: {}",
-                reply
+                reply.as_str()
             )));
         }
     }
@@ -282,15 +364,40 @@ fn generate_session_id() -> String {
     format!("reticulum_{:016x}", id)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct I2PServerConfig {
     pub name: String,
     pub sam_host: String,
     pub sam_port: u16,
-    /// Base64 private key for a persistent destination; `None` = transient.
+    /// Base64 private key for the server's destination, used before `key_path`.
     pub keyfile: Option<String>,
+    /// Optional path for the server destination's private key, used when
+    /// `keyfile` is absent. A missing or empty file is populated after session
+    /// creation. Read failures leave the file untouched and use a transient
+    /// destination; write failures can likewise change the next session's address.
+    pub key_path: Option<std::path::PathBuf>,
     pub reconnect_delay: u64,
     pub mode: InterfaceMode,
+    /// Receives the server's b32 address (Python `I2PInterface.b32`) whenever
+    /// SAM creates its session.
+    pub b32: Option<tokio::sync::watch::Sender<Option<String>>>,
+}
+
+// The key is the destination's secret; debug output names only its presence.
+impl std::fmt::Debug for I2PServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("I2PServerConfig")
+            .field("name", &self.name)
+            .field("sam_host", &self.sam_host)
+            .field("sam_port", &self.sam_port)
+            .field("keyfile", &self.keyfile.as_ref().map(|_| "<redacted>"))
+            .field("key_path", &self.key_path)
+            .field("reconnect_delay", &self.reconnect_delay)
+            .field("mode", &self.mode)
+            .field("b32", &self.b32)
+            .finish()
+    }
 }
 
 impl I2PServerConfig {
@@ -300,10 +407,97 @@ impl I2PServerConfig {
             sam_host: DEFAULT_SAM_ADDRESS.to_string(),
             sam_port: DEFAULT_SAM_PORT,
             keyfile: None,
+            key_path: None,
             reconnect_delay: RECONNECT_WAIT,
             mode: InterfaceMode::Full,
+            b32: None,
         }
     }
+}
+
+/// i2plib's signature type for new destinations, EdDSA-SHA512-Ed25519
+/// (RNS/vendor/i2plib/sam.py:91-93).
+const NEW_DESTINATION_SIGNATURE_TYPE: u8 = 7;
+
+/// The stored key, `None` when there is none yet, read into buffers that are
+/// wiped on drop. A file that cannot be read is an error, so it is never
+/// replaced.
+fn read_private_key(path: &std::path::Path) -> std::io::Result<Option<Zeroizing<String>>> {
+    let data = match rns_identity::persistence::read_secret_file(path, I2P_KEY_FILE_MAX_BYTES) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let key = std::str::from_utf8(&data)
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "I2P key file is not UTF-8")
+        })?
+        .trim();
+    Ok((!key.is_empty()).then(|| Zeroizing::new(key.to_string())))
+}
+
+/// Keep a session's private key readable by its owner only, replaced
+/// atomically, as the other private keys are.
+fn store_private_key(path: &std::path::Path, key: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    rns_identity::persistence::atomic_write(path, key.as_bytes())
+}
+
+/// The b32 address of the destination in a SAM private key: the hash of its
+/// first 387 bytes plus its certificate (i2plib `Destination.base32`,
+/// RNS/vendor/i2plib/sam.py:113-129).
+pub fn destination_b32(private_key: &str) -> Option<String> {
+    let key = i2p_base64_decode(private_key)?;
+    let certificate = usize::from(u16::from_be_bytes(key.get(385..387)?.try_into().ok()?));
+    let hash = rns_crypto::sha::sha256(key.get(..387 + certificate)?);
+    Some(base32_lowercase(&hash))
+}
+
+/// Base64 with I2P's `-~` alphabet (i2plib `i2p_b64decode`), into a buffer
+/// sized up front and wiped on drop: the input is usually a private key.
+fn i2p_base64_decode(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(text.len() * 3 / 4));
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for c in text.trim_end_matches('=').bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'~' => 63,
+            _ => return None,
+        };
+        buffer = buffer << 6 | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(bytes)
+}
+
+/// RFC 4648 base32, lowercase and unpadded.
+fn base32_lowercase(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut text = String::with_capacity(bytes.len().div_ceil(5) * 8);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for byte in bytes {
+        buffer = buffer << 8 | u32::from(*byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            text.push(char::from(ALPHABET[(buffer >> bits) as usize & 31]));
+        }
+        buffer &= (1 << bits) - 1;
+    }
+    if bits > 0 {
+        text.push(char::from(ALPHABET[(buffer << (5 - bits)) as usize & 31]));
+    }
+    text
 }
 
 #[derive(Debug, Clone)]
@@ -311,12 +505,17 @@ pub struct I2PClientConfig {
     pub name: String,
     pub sam_host: String,
     pub sam_port: u16,
-    /// Peer I2P destination (base64).
+    /// Peer destination passed verbatim as SAM STREAM CONNECT's `DESTINATION`
+    /// value. This library does not perform a separate name lookup.
     pub peer_destination: String,
-    /// Reconnect attempt cap; `None` = unlimited.
+    /// Consecutive failure cap, including the initial connection attempt. A
+    /// successful connection resets the count. `None` means unlimited retries.
     pub max_reconnect_tries: Option<usize>,
     pub reconnect_delay: u64,
     pub mode: InterfaceMode,
+    /// Identity used to request a signed tunnel synthesis for each connection.
+    /// `None`, or an identity without signing material, sends no synthesis.
+    pub tunnel_identity: Option<TunnelIdentity>,
 }
 
 impl I2PClientConfig {
@@ -329,7 +528,13 @@ impl I2PClientConfig {
             max_reconnect_tries: None,
             reconnect_delay: RECONNECT_WAIT,
             mode: InterfaceMode::Full,
+            tunnel_identity: None,
         }
+    }
+
+    /// Python `str(I2PInterfacePeer)` (I2PInterface.py:714-715).
+    pub fn python_name(&self) -> String {
+        format!("I2PInterfacePeer[{}]", self.name)
     }
 }
 
@@ -339,6 +544,8 @@ pub async fn spawn_i2p_client(
     id: InterfaceId,
     transport_tx: mpsc::Sender<TransportMessage>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     let online = Arc::new(AtomicBool::new(false));
     let shared_rxb = Arc::new(AtomicU64::new(0));
     let shared_txb = Arc::new(AtomicU64::new(0));
@@ -353,10 +560,14 @@ pub async fn spawn_i2p_client(
     let task_rxb = shared_rxb.clone();
     let task_txb = shared_txb.clone();
 
+    let python_name = config.python_name();
     let read_task = tokio::spawn(async move {
         let mut pacer = ReconnectPacer::new(config.reconnect_delay, config.max_reconnect_tries);
+        // Every attempt after the first follows a failure or an outage.
+        let mut attempted = false;
 
         loop {
+            let after_outage = std::mem::replace(&mut attempted, true);
             let session_id = generate_session_id();
 
             let session_stream = match connect_to_sam(&config.sam_host, config.sam_port).await {
@@ -379,10 +590,10 @@ pub async fn spawn_i2p_client(
                 }
             };
 
-            let (session_reader, mut session_writer) = session_stream.into_split();
-            let mut session_buf_reader = BufReader::new(session_reader);
+            // Read unbuffered: a read buffer would keep SAM's reply, private key included.
+            let (mut session_reader, mut session_writer) = session_stream.into_split();
 
-            if let Err(e) = sam_hello(&mut session_writer, &mut session_buf_reader).await {
+            if let Err(e) = sam_hello(&mut session_writer, &mut session_reader).await {
                 tracing::warn!(
                     name = %config.name,
                     error = %e,
@@ -401,8 +612,9 @@ pub async fn spawn_i2p_client(
 
             let _our_dest = match sam_session_create(
                 &mut session_writer,
-                &mut session_buf_reader,
+                &mut session_reader,
                 &session_id,
+                None,
                 None,
             )
             .await
@@ -505,8 +717,14 @@ pub async fn spawn_i2p_client(
                 "I2P client: stream connected"
             );
 
-            online_task.store(true, Ordering::SeqCst);
             pacer.reset();
+            // Python synthesizes on every connection (I2PInterface.py:503,
+            // :533).
+            let synthesis = config
+                .tunnel_identity
+                .as_ref()
+                .and_then(|identity| identity.synthesis(&python_name));
+            open_client_connection(&rx, after_outage, &transport_tx, synthesis, &online_task).await;
 
             // BufReader may have prefetched past the handshake; flush its tail first.
             let buffered = stream_buf_reader.buffer().to_vec();
@@ -569,6 +787,8 @@ pub async fn spawn_i2p_client(
 
     Ok(InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(500, 1064, false),
         parent_id: None,
         name,
         mode,
@@ -589,14 +809,18 @@ pub async fn spawn_i2p_client(
     })
 }
 
-/// Accept SAM streams; each becomes a sub-interface via `handle_tx`. Session
-/// is recreated if the control socket drops.
+/// Accept SAM streams; each becomes a sub-interface via `handle_tx`.
+/// The session is recreated after an accept-connection or SAM handshake
+/// failure. The session control socket is not monitored independently.
 pub async fn spawn_i2p_server(
     config: I2PServerConfig,
+    id: InterfaceId,
     id_gen: Arc<AtomicU64>,
     transport_tx: mpsc::Sender<TransportMessage>,
     handle_tx: mpsc::Sender<InterfaceHandle>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     let online = Arc::new(AtomicBool::new(false));
     let name = config.name.clone();
     let mode = config.mode;
@@ -624,21 +848,40 @@ pub async fn spawn_i2p_server(
                 }
             };
 
-            let (session_reader, mut session_writer) = session_stream.into_split();
-            let mut session_buf_reader = BufReader::new(session_reader);
+            // Read unbuffered: a read buffer would keep SAM's reply, private key included.
+            let (mut session_reader, mut session_writer) = session_stream.into_split();
 
-            if let Err(e) = sam_hello(&mut session_writer, &mut session_buf_reader).await {
+            if let Err(e) = sam_hello(&mut session_writer, &mut session_reader).await {
                 tracing::warn!(name = %config.name, error = %e, "I2P server: SAM HELLO failed");
                 tokio::time::sleep(std::time::Duration::from_secs(config.reconnect_delay)).await;
                 continue;
             }
 
-            let private_key = config.keyfile.as_deref();
+            let (private_key, store_key) = match (&config.keyfile, config.key_path.as_deref()) {
+                (Some(key), _) => (Some(Zeroizing::new(key.clone())), false),
+                (None, None) => (None, false),
+                (None, Some(path)) => match read_private_key(path) {
+                    Ok(key) => {
+                        let missing = key.is_none();
+                        (key, missing)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            name = %config.name,
+                            path = %path.display(),
+                            %error,
+                            "I2P server: cannot read its private key; this session's address is transient"
+                        );
+                        (None, false)
+                    }
+                },
+            };
             let our_dest = match sam_session_create(
                 &mut session_writer,
-                &mut session_buf_reader,
+                &mut session_reader,
                 &session_id,
-                private_key,
+                private_key.as_deref().map(String::as_str),
+                Some(NEW_DESTINATION_SIGNATURE_TYPE),
             )
             .await
             {
@@ -661,6 +904,20 @@ pub async fn spawn_i2p_server(
                 dest_len = our_dest.len(),
                 "I2P server: session created, accepting streams"
             );
+            if store_key
+                && let Some(path) = config.key_path.as_deref()
+                && let Err(error) = store_private_key(path, &our_dest)
+            {
+                tracing::warn!(
+                    name = %config.name,
+                    path = %path.display(),
+                    %error,
+                    "I2P server: failed to store its private key; its address changes with the next session"
+                );
+            }
+            if let Some(b32) = &config.b32 {
+                b32.send_replace(destination_b32(&our_dest));
+            }
             online_task.store(true, Ordering::SeqCst);
 
             // Each STREAM ACCEPT needs its own SAM TCP connection.
@@ -747,7 +1004,9 @@ pub async fn spawn_i2p_server(
 
                 let c_online_r = c_online.clone();
                 let c_rxb_r = c_rxb.clone();
-                let transport_tx2 = transport_tx.clone();
+                let transport_tx2 =
+                    InterfaceTransportSender::new(client_id, transport_tx.actor_sender());
+                let child_owner = transport_tx2.owner();
                 let peer_name = client_name.clone();
                 let c_read_task = tokio::spawn(async move {
                     i2p_read_loop(
@@ -764,7 +1023,9 @@ pub async fn spawn_i2p_server(
 
                 let handle = InterfaceHandle {
                     id: client_id,
-                    parent_id: Some(0),
+                    owner: child_owner,
+                    packet_capacity: InterfacePacketCapacity::new(500, 1064, false),
+                    parent_id: Some(id),
                     name: client_name,
                     mode: config.mode,
                     direction: InterfaceDirection {
@@ -804,7 +1065,9 @@ pub async fn spawn_i2p_server(
     });
 
     Ok(InterfaceHandle {
-        id: 0,
+        id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(500, 1064, false),
         parent_id: None,
         name,
         mode,
@@ -833,7 +1096,7 @@ async fn i2p_read_loop(
     mut reader: tokio::net::tcp::OwnedReadHalf,
     initial_data: &[u8],
     interface_id: InterfaceId,
-    transport_tx: &mpsc::Sender<TransportMessage>,
+    transport_tx: &InterfaceTransportSender,
     online: &AtomicBool,
     rxb: &AtomicU64,
 ) {
@@ -949,6 +1212,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_python_name_matches_python() {
+        // Python 1.5.5 `str()` output for this interface.
+        let peer = "abcdefghijklmnop.b32.i2p";
+        assert_eq!(
+            I2PClientConfig::new(&format!("Golden I2P to {peer}"), peer).python_name(),
+            "I2PInterfacePeer[Golden I2P to abcdefghijklmnop.b32.i2p]"
+        );
+    }
+
+    #[test]
     fn test_i2p_client_config() {
         let cfg = I2PClientConfig::new("i2p0", "ABCDEF1234.b32.i2p");
         assert_eq!(cfg.sam_host, DEFAULT_SAM_ADDRESS);
@@ -1054,6 +1327,49 @@ mod tests {
         assert!(sam_reply_has_token(&pairs, "REPLY"));
         assert!(!sam_reply_has_token(&pairs, "RESULT"));
         assert!(!sam_reply_has_token(&pairs, "NONEXISTENT"));
+    }
+
+    fn i2p_base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~";
+        let mut text = String::new();
+        for chunk in bytes.chunks(3) {
+            let bits = chunk.iter().enumerate().fold(0u32, |bits, (n, byte)| {
+                bits | u32::from(*byte) << (16 - 8 * n)
+            });
+            for n in 0..=chunk.len() {
+                text.push(char::from(ALPHABET[(bits >> (18 - 6 * n)) as usize & 63]));
+            }
+            text.extend(std::iter::repeat_n('=', 3 - chunk.len()));
+        }
+        text
+    }
+
+    fn private_key(certificate: &[u8], secret: u8) -> Vec<u8> {
+        let mut key: Vec<u8> = (0..384).map(|n| n as u8).collect();
+        key.extend_from_slice(certificate);
+        key.extend(std::iter::repeat_n(secret, 288));
+        key
+    }
+
+    /// Only the destination, keys plus certificate, names the address
+    /// (i2plib sam.py:113-129); the golden is checked against i2plib in tests.
+    #[test]
+    fn the_b32_address_hashes_only_the_destination() {
+        let ed25519 = [5, 0, 4, 0, 7, 0, 0];
+        let b32 = destination_b32(&i2p_base64(&private_key(&ed25519, 0x42))).unwrap();
+        assert_eq!(b32.len(), 52);
+        assert!(b32.bytes().all(|c| matches!(c, b'a'..=b'z' | b'2'..=b'7')));
+        assert_eq!(
+            destination_b32(&i2p_base64(&private_key(&ed25519, 0x24))).as_ref(),
+            Some(&b32)
+        );
+        assert_ne!(
+            destination_b32(&i2p_base64(&private_key(&[0, 0, 0], 0x42))).as_ref(),
+            Some(&b32)
+        );
+        assert_eq!(destination_b32("not+base64"), None);
+        assert_eq!(destination_b32(&i2p_base64(&[0; 300])), None);
     }
 
     #[test]

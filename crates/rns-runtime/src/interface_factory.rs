@@ -1,5 +1,7 @@
-//! Mirrors `Reticulum._synthesize_interface` in the Python reference but
-//! rejects external-program interfaces.
+//! Parse built-in interface configurations and shared post-construction
+//! settings. Driver availability depends on enabled Cargo features and the
+//! target platform. `PipeInterface` is supported and runs a configured
+//! subprocess when started; this factory itself only constructs configuration.
 
 use std::time::Duration;
 
@@ -68,14 +70,17 @@ pub struct KissSerialConfig {
     pub parity: String,
     pub stop_bits: u8,
     pub mode: InterfaceMode,
-    /// TNC timing, config units are milliseconds (Python defaults 350/20/64/20;
-    /// persistence is a raw 0-255 CSMA p-value, not ms).
+    /// TNC preamble in milliseconds. Parser defaults for preamble, TX tail,
+    /// persistence and slot time are 350 ms, 20 ms, 64 and 20 ms respectively;
+    /// persistence is a raw 0..=255 CSMA value, not a duration.
     pub preamble_ms: u32,
     pub txtail_ms: u32,
     pub persistence: u8,
     pub slottime_ms: u32,
     pub flow_control: bool,
-    /// Station-ID beacon: seconds between IDs, sent only after data TX.
+    /// Station-ID interval in seconds after data TX. Current KISS beacons
+    /// with callsigns shorter than 15 bytes can repeat on each one-second
+    /// idle poll. Omit either this option or `id_callsign` to disable beacons.
     pub id_interval: Option<u64>,
     pub id_callsign: Option<String>,
 }
@@ -99,8 +104,9 @@ pub struct AutoInterfaceConfig {
 pub struct RNodeInterfaceConfig {
     pub name: String,
     pub port: String,
-    /// Android USB stable identity. These are ignored for non-AndroidUSB
-    /// ports, and serial remains optional because Android hides it pre-grant.
+    /// Optional Android USB matching metadata. Vendor/product IDs must be
+    /// supplied together; the serial may be absent. Other backends do not
+    /// use these values for device selection.
     pub usb_vendor_id: Option<u16>,
     pub usb_product_id: Option<u16>,
     pub usb_serial_number: Option<String>,
@@ -111,11 +117,13 @@ pub struct RNodeInterfaceConfig {
     pub coding_rate: u8,
     pub tx_power: i8,
     pub mode: InterfaceMode,
-    /// Gate each TX on the radio's CMD_READY. Python default: off.
+    /// Gate TX on radio CMD_READY flow control. Parser default: false.
     pub flow_control: bool,
-    /// Short-term airtime cap, percent (0.0..=100.0). `None` = unlimited.
+    /// Short-term airtime cap, percent (0.0..=100.0). `None` sends no
+    /// command for this setting; it does not explicitly clear a prior limit.
     pub st_alock: Option<f32>,
-    /// Long-term airtime cap, percent (0.0..=100.0). `None` = unlimited.
+    /// Long-term airtime cap, percent (0.0..=100.0). `None` sends no
+    /// command for this setting; it does not explicitly clear a prior limit.
     pub lt_alock: Option<f32>,
     /// Station-ID beacon: seconds between IDs, sent only after data TX.
     pub id_interval: Option<u64>,
@@ -165,7 +173,10 @@ impl RNodeInterfaceConfig {
 #[derive(Debug, Clone)]
 pub struct BleRNodeInterfaceConfig {
     pub name: String,
-    /// `ble://` URI: MAC, adapter-local name, or empty for any RNode.
+    /// `ble://` followed by a platform peripheral identifier or advertised
+    /// name. An empty suffix selects a discovered NUS advertiser, or an
+    /// RNode-named peripheral whose service list is empty. Identifier forms
+    /// depend on the platform; this is discovery, not identity authentication.
     pub port: String,
     pub frequency: u32,
     pub bandwidth: u32,
@@ -173,11 +184,13 @@ pub struct BleRNodeInterfaceConfig {
     pub coding_rate: u8,
     pub tx_power: i8,
     pub mode: InterfaceMode,
-    /// Gate each TX on the radio's CMD_READY. Python default: off.
+    /// Gate TX on radio CMD_READY flow control. Parser default: false.
     pub flow_control: bool,
-    /// Short-term airtime cap, percent (0.0..=100.0). `None` = unlimited.
+    /// Short-term airtime cap, percent (0.0..=100.0). `None` sends no
+    /// command for this setting; it does not explicitly clear a prior limit.
     pub st_alock: Option<f32>,
-    /// Long-term airtime cap, percent (0.0..=100.0). `None` = unlimited.
+    /// Long-term airtime cap, percent (0.0..=100.0). `None` sends no
+    /// command for this setting; it does not explicitly clear a prior limit.
     pub lt_alock: Option<f32>,
     /// Station-ID beacon: seconds between IDs, sent only after data TX.
     pub id_interval: Option<u64>,
@@ -191,7 +204,8 @@ pub struct LocalInterfaceConfig {
     pub mode: InterfaceMode,
 }
 
-/// Requires a local I2P router reachable via the SAM API.
+/// Requires an I2P router reachable through its SAM API. The parser defaults
+/// to `127.0.0.1:7656`; the host and port can be configured.
 #[derive(Debug, Clone)]
 pub struct I2PInterfaceConfig {
     pub name: String,
@@ -202,12 +216,15 @@ pub struct I2PInterfaceConfig {
     pub mode: InterfaceMode,
 }
 
-/// Subprocess; frames carried over its stdio.
+/// Subprocess interface carrying HDLC-framed packets over stdin/stdout.
+/// The driver splits `command` on whitespace into executable and arguments;
+/// it does not interpret shell quoting, expansion or redirection.
 #[derive(Debug, Clone)]
 pub struct PipeInterfaceConfig {
     pub name: String,
     pub command: String,
-    /// Respawn delay after EOF, seconds.
+    /// Delay in seconds before retrying after spawn failure, stdout EOF or
+    /// read failure. Parser default: 5.
     pub respawn_delay: u64,
     pub mode: InterfaceMode,
 }
@@ -222,7 +239,8 @@ pub struct RNodeMultiInterfaceConfig {
     pub flow_control: bool,
     pub subinterfaces: Vec<RNodeSubInterfaceConfig>,
     pub mode: InterfaceMode,
-    /// Parent-level station-ID beacon (sent on all subinterfaces when due).
+    /// Parent-level station-ID interval in seconds. Due beacons target all
+    /// configured subinterfaces, including those with `outgoing = false`.
     pub id_interval: Option<u64>,
     pub id_callsign: Option<String>,
 }
@@ -245,8 +263,8 @@ pub struct RNodeSubInterfaceConfig {
     pub mode: InterfaceMode,
 }
 
-/// KISS serial wrapped in AX.25 frames for amateur-radio compliance; prefer
-/// plain `KISSInterface` when AX.25 isn't required.
+/// AX.25-framed packets carried over a KISS serial TNC, with a configured
+/// callsign and SSID.
 #[cfg(feature = "serial")]
 #[derive(Debug, Clone)]
 pub struct AX25KISSInterfaceConfig {
@@ -266,8 +284,8 @@ pub struct AX25KISSInterfaceConfig {
     pub mode: InterfaceMode,
 }
 
-/// Wire-compatible with Python `BackboneInterface`. Per-peer TCP keepalive +
-/// `TCP_USER_TIMEOUT` tuning matches Python `set_timeouts_linux()`.
+/// TCP Backbone configuration. `target_host` selects client mode; otherwise
+/// the interface listens. Socket timeout support is platform-dependent.
 #[derive(Debug, Clone)]
 pub struct BackboneInterfaceConfig {
     pub name: String,
@@ -277,19 +295,21 @@ pub struct BackboneInterfaceConfig {
     pub device: Option<String>,
     pub prefer_ipv6: bool,
     pub mode: InterfaceMode,
-    /// Initial connect timeout (seconds). Python default: 5.
+    /// Initial connect timeout in seconds. Parser default: 5.
     pub connect_timeout: u64,
-    /// Client reconnection budget. `None` = retry forever (Python default).
+    /// Client reconnection budget. `None` means retry without a count limit
+    /// while the interface remains active; this is the parser default.
     pub max_reconnect_tries: Option<usize>,
     /// Parsed for Python config compatibility; advisory only.
     pub i2p_tunneled: bool,
-    /// Listener-only fast-flap blocking switch. Python default: enabled.
+    /// Listener-only fast-flap blocking switch. Parser default: enabled.
     pub block_fast_flapping: bool,
-    /// Listener-only short-connection threshold. Python default: 20 seconds.
+    /// Listener-only short-connection threshold. Parser default: 20 seconds.
     pub fast_flapping_threshold: Duration,
-    /// Listener-only tolerated short-connection count. Python default: 5.
+    /// Listener-only tolerated short-connection count. Parser default: 5.
     pub fast_flapping_grace: u64,
-    /// Listener-only block time. Configured in minutes; Python default: 720.
+    /// Listener-only block duration. The configuration file uses minutes;
+    /// the runtime field is a `Duration`. Parser default: 720 minutes.
     pub fast_flapping_block_time: Duration,
 }
 
@@ -414,29 +434,43 @@ fn parse_duration_strict(
     })
 }
 
+/// Parse an enabled interface section into a built-in driver configuration.
+/// No device, socket or subprocess is opened here. Performs IFAC-size and
+/// ingress-override validation; callers starting a driver must also apply
+/// `InterfacePostInit` and the driver's own validation.
 pub fn synthesize_interface(
     name: &str,
     section: &ConfigSection,
 ) -> Result<InterfaceConfig, InterfaceFactoryError> {
-    let enabled = section
-        .get_bool("enabled")
-        .or_else(|| section.get_bool("interface_enabled"))
-        .unwrap_or(true);
-
-    if !enabled {
-        debug!(interface = %name, "interface disabled in config, skipping");
+    if let Some(key) = section.invalid_enable_key() {
+        return Err(InterfaceFactoryError::InvalidValue {
+            field: format!("{name}.{key}"),
+            message: "expected yes or no".to_string(),
+        });
+    }
+    if !section.interface_enabled() {
+        if section.has_enable_key() {
+            debug!(interface = %name, "interface disabled in config, skipping");
+        } else {
+            warn!(
+                interface = %name,
+                "interface has no `enabled` key and is skipped, as in Python Reticulum; add `enabled = yes` to start it"
+            );
+        }
         return Err(InterfaceFactoryError::Disabled(name.to_string()));
     }
 
-    // IFAC sizes outside 1..=64 would panic deep in the transport actor on
-    // first egress (`ifac_sign` asserts); reject at config parse instead.
-    if let Some(size) = section.get_uint("ifac_size")
-        && !(1..=64).contains(&size)
-    {
-        return Err(InterfaceFactoryError::InvalidValue {
+    // Validate every explicit size even when credentials are currently absent.
+    // A fully disabled section retains its existing skipped behavior above.
+    crate::config::ifac::parse_ifac_size(section).map_err(|error| {
+        InterfaceFactoryError::InvalidValue {
             field: format!("{name}.ifac_size"),
-            message: format!("{size} is out of range (1-64 bytes)"),
-        });
+            message: error.to_string(),
+        }
+    })?;
+    InterfacePostInit::try_from_section(section)?;
+    if section.has("ifac_size_bytes") {
+        warn!(interface = %name, "legacy ifac_size_bytes; migrate to explicit bits");
     }
 
     let iface_type = section.get("type").ok_or_else(|| {
@@ -555,6 +589,7 @@ fn synthesize_tcp_client(
 
     let mut config = TcpClientConfig::new(name, host, port);
     config.mode = mode;
+    config.i2p_tunneled = parse_bool_strict(name, "i2p_tunneled", section, false)?;
 
     if let Some(kiss) = section.get_bool("kiss_framing") {
         config.kiss_framing = kiss;
@@ -562,21 +597,75 @@ fn synthesize_tcp_client(
     if let Some(timeout) = section.get_uint("connect_timeout") {
         config.connect_timeout_secs = timeout;
     }
-    if let Some(mtu) = section.get_uint("fixed_mtu") {
-        // Python TCPInterface.py:112 — fixed MTU below protocol MTU is invalid.
-        if (mtu as usize) < rns_wire::constants::MTU {
-            return Err(InterfaceFactoryError::InvalidValue {
+    if let Some(raw) = section.get("fixed_mtu") {
+        let mtu = raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| InterfaceFactoryError::InvalidValue {
                 field: format!("{name}.fixed_mtu"),
-                message: format!("{mtu} is below the protocol MTU of 500"),
-            });
-        }
-        config.fixed_mtu = Some(mtu as u32);
+                message: "must be a representable nonnegative integer".into(),
+            })?;
+        config.fixed_mtu = Some(mtu);
     }
     if let Some(retries) = section.get_uint("max_reconnect_tries") {
         config.max_reconnect_tries = Some(retries as usize);
     }
 
-    Ok(InterfaceConfig::TcpClient(config))
+    let config = InterfaceConfig::TcpClient(config);
+    let post_init = InterfacePostInit::try_from_section(section)?
+        .with_default_ifac_size(default_ifac_size_for(&config));
+    validate_config_capacity(&config, &post_init)?;
+    Ok(config)
+}
+
+/// Validate explicit IFAC byte sizes and TCP client `fixed_mtu` before driver
+/// startup. A fixed MTU must be at least 500 and fit the driver wire budget
+/// after active IFAC overhead. This does not validate every interface field;
+/// automatic capacity selection happens during runtime registration.
+pub fn validate_config_capacity(
+    config: &InterfaceConfig,
+    post_init: &InterfacePostInit,
+) -> Result<(), InterfaceFactoryError> {
+    if post_init
+        .ifac_size
+        .is_some_and(|size| !(1..=64).contains(&size))
+    {
+        return Err(InterfaceFactoryError::InvalidValue {
+            field: "ifac_size".into(),
+            message: "effective byte size must be between 1 and 64".into(),
+        });
+    }
+    let InterfaceConfig::TcpClient(tcp) = config else {
+        return Ok(());
+    };
+    let Some(fixed) = tcp.fixed_mtu else {
+        return Ok(());
+    };
+    let active_ifac = post_init.ifac_network_name.is_some() || post_init.ifac_passphrase.is_some();
+    let tag = if active_ifac {
+        post_init.ifac_size.unwrap_or(post_init.default_ifac_size)
+    } else {
+        0
+    };
+    // IFAC masking expands HKDF-SHA256 over the complete wire packet. Its
+    // 255-block limit is smaller than TCP's driver buffer when IFAC is active.
+    let wire_budget: usize = if active_ifac {
+        rns_transport::ifac::MAX_IFAC_WIRE_BYTES
+    } else {
+        262144
+    };
+    let maximum = wire_budget
+        .checked_sub(tag)
+        .filter(|_| !active_ifac || (1..=64).contains(&tag));
+    if fixed < 500 || maximum.is_none_or(|maximum| fixed as u64 > maximum as u64) {
+        return Err(InterfaceFactoryError::InvalidValue {
+            field: format!("{}.fixed_mtu", tcp.name),
+            message: format!(
+                "must be at least 500 and fit the {wire_budget}-byte wire budget with {tag} active IFAC bytes"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn synthesize_tcp_server(
@@ -749,22 +838,12 @@ fn synthesize_auto(
         None => rns_interface::auto::McastAddrType::Temporary,
     };
 
-    // Python: comma-separated `devices` (whitelist) and `ignored_devices` (blacklist).
-    let devices = section.get("devices").map(|s| {
-        s.split(',')
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
-            .collect::<Vec<String>>()
-    });
-    let ignored_devices = section
-        .get("ignored_devices")
-        .map(|s| {
-            s.split(',')
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .collect::<Vec<String>>()
-        })
-        .unwrap_or_default();
+    // Python `as_list`; an empty whitelist allows every interface
+    // (AutoInterface.py:111-112, :229).
+    let devices = section
+        .get_list("devices")
+        .filter(|devices| !devices.is_empty());
+    let ignored_devices = section.get_list("ignored_devices").unwrap_or_default();
 
     let configured_bitrate = section
         .get_uint("configured_bitrate")
@@ -1048,7 +1127,7 @@ fn parse_generic_rnode_airtime_value(
 /// Radio parameters are deliberately required: Python errors when they are
 /// absent (RNodeInterface validation fails on the 0 fallbacks), and silently
 /// inventing RF parameters — especially TX power — risks misconfigured
-/// transmissions. Documented in fix-registry (final sweep decision items).
+/// transmissions.
 #[cfg(any(feature = "serial", feature = "ble"))]
 fn require_rnode_radio_params(
     name: &str,
@@ -1178,15 +1257,8 @@ fn synthesize_i2p(
     mode: InterfaceMode,
 ) -> Result<InterfaceConfig, InterfaceFactoryError> {
     let connectable = section.get_bool("connectable").unwrap_or(false);
-    let peers = section
-        .get("peers")
-        .map(|s| {
-            s.split(',')
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    // Python `as_list`: each item is a peer (I2PInterface.py:731, :812-813).
+    let peers = section.get_list("peers").unwrap_or_default();
     let i2p_sam_host = section
         .get("i2p_sam_host")
         .unwrap_or("127.0.0.1")
@@ -1249,10 +1321,20 @@ fn synthesize_rnode_multi(
     let mut subinterfaces = Vec::new();
     let mut seen_vports = std::collections::HashSet::new();
     for (sub_name, sub_section) in &section.subsections {
-        let enabled = sub_section
-            .get_bool("interface_enabled")
-            .or_else(|| sub_section.get_bool("enabled"))
-            .unwrap_or(true);
+        if let Some(key) = sub_section.invalid_enable_key() {
+            return Err(InterfaceFactoryError::InvalidValue {
+                field: format!("{sub_name}.{key}"),
+                message: "expected yes or no".to_string(),
+            });
+        }
+        // Upstream enables a subinterface by its own `interface_enabled` or the
+        // parent's `enabled`; an explicit subinterface flag wins, as upstream
+        // documents, so a radio switched off never transmits.
+        let enabled = if sub_section.has_enable_key() {
+            sub_section.interface_enabled()
+        } else {
+            section.get_bool("enabled") == Some(true)
+        };
         if !enabled {
             continue;
         }
@@ -1555,28 +1637,62 @@ fn synthesize_backbone(
 pub struct InterfacePostInit {
     pub outgoing: bool,
     pub bitrate: Option<u64>,
+    /// Normalized fraction of interface bitrate, parsed from file percentages.
+    /// `None` uses the runtime default; for example, file value `2` becomes `0.02`.
     pub announce_cap: Option<f64>,
     pub announce_rate_target: Option<u64>,
     pub announce_rate_grace: Option<u32>,
     pub announce_rate_penalty: Option<u64>,
     pub ifac_network_name: Option<String>,
-    pub ifac_passphrase: Option<String>,
+    /// This owned copy is wiped on drop. The input `ConfigSection` retains its
+    /// separate ordinary `String` copy.
+    pub ifac_passphrase: Option<zeroize::Zeroizing<String>>,
+    /// Effective IFAC tag length in bytes, already decoded from file units.
     pub ifac_size: Option<usize>,
-    /// Fallback when `ifac_size` is unset; per-class in Python.
+    /// IFAC size in bytes used when `ifac_size` is unset. `try_from_section`
+    /// starts at 8; apply `with_default_ifac_size(default_ifac_size_for(config))`
+    /// for the selected interface class.
     pub default_ifac_size: usize,
     pub ingress_control: bool,
-    /// Per-interface overrides for Python `ic_*` ingress knobs.
+    /// Per-interface ingress/egress overrides parsed from `ic_*`, `ec_pr_freq`
+    /// and `egress_control` settings.
     pub ingress_overrides: rns_transport::ingress::IngressOverrides,
-    /// Python 1.3.8 `recursive_prs` (Reticulum.py:808-809, default false):
-    /// force unknown-path discovery on path requests regardless of mode.
+    /// Allow recursive discovery of unknown destinations regardless of interface
+    /// mode. Transport enablement, ingress limiting and discovery admission
+    /// still apply. Parser default: false.
     pub recursive_prs: bool,
-    /// Python 1.3.8 `announces_from_internal` (Reticulum.py:811-812, default
-    /// true): rebroadcast announces learned via MODE_INTERNAL interfaces.
+    /// Allow relaying non-local announces whose next hop is an Internal-mode
+    /// interface. Other relay policy gates still apply; locally originated
+    /// announces bypass this option. Parser default: true.
     pub announces_from_internal: bool,
 }
 
 impl InterfacePostInit {
-    pub fn from_section(section: &ConfigSection) -> Self {
+    pub fn try_from_section(section: &ConfigSection) -> Result<Self, InterfaceFactoryError> {
+        let ifac_size = crate::config::ifac::parse_ifac_size(section).map_err(|error| {
+            InterfaceFactoryError::InvalidValue {
+                field: "ifac_size".into(),
+                message: error.to_string(),
+            }
+        })?;
+        for field in [
+            "ic_burst_freq_new",
+            "ic_burst_freq",
+            "ic_pr_burst_freq_new",
+            "ic_pr_burst_freq",
+            "ic_new_time",
+            "ic_burst_hold",
+            "ic_burst_penalty",
+            "ic_held_release_interval",
+            "ec_pr_freq",
+        ] {
+            if section.has(field) && section.get_float(field).is_none() {
+                return Err(InterfaceFactoryError::InvalidValue {
+                    field: field.into(),
+                    message: "expected a numeric scalar".into(),
+                });
+            }
+        }
         let ingress_control = section.get_bool("ingress_control").unwrap_or(true);
         let announce_rate_target = section.get_uint("announce_rate_target");
         let ingress_overrides = rns_transport::ingress::IngressOverrides {
@@ -1595,7 +1711,13 @@ impl InterfacePostInit {
             ec_pr_freq: section.get_float("ec_pr_freq"),
             egress_control: section.get_bool("egress_control"),
         };
-        Self {
+        ingress_overrides
+            .validate()
+            .map_err(|error| InterfaceFactoryError::InvalidValue {
+                field: error.field.into(),
+                message: error.to_string(),
+            })?;
+        Ok(Self {
             outgoing: section.get_bool("outgoing").unwrap_or(true),
             bitrate: section.get_uint("bitrate"),
             announce_cap: section
@@ -1616,14 +1738,14 @@ impl InterfacePostInit {
             ifac_passphrase: section
                 .get("passphrase")
                 .or_else(|| section.get("pass_phrase"))
-                .map(|s| s.to_string()),
-            ifac_size: section.get_uint("ifac_size").map(|v| v as usize),
+                .map(|s| zeroize::Zeroizing::new(s.to_string())),
+            ifac_size,
             default_ifac_size: 8,
             ingress_control,
             ingress_overrides,
             recursive_prs: section.get_bool("recursive_prs").unwrap_or(false),
             announces_from_internal: section.get_bool("announces_from_internal").unwrap_or(true),
-        }
+        })
     }
 
     pub fn with_default_ifac_size(mut self, size: usize) -> Self {
@@ -1640,7 +1762,8 @@ fn normalize_announce_cap_percent(value: f64) -> Option<f64> {
     }
 }
 
-/// Python `DEFAULT_IFAC_SIZE`: network interfaces 16 bytes, serial/packet-radio 8.
+/// Default IFAC tag length in bytes: 16 for TCP, UDP, Auto, I2P and Backbone;
+/// 8 for the remaining built-in interface classes. This does not activate IFAC.
 pub fn default_ifac_size_for(config: &InterfaceConfig) -> usize {
     match config {
         InterfaceConfig::TcpClient(_)
@@ -1666,9 +1789,17 @@ pub fn default_ifac_size_for(config: &InterfaceConfig) -> usize {
 mod tests {
     use super::*;
 
+    /// Fixtures are enabled unless a test says otherwise; upstream skips a
+    /// section with no `enabled` key.
+    fn enabled_section() -> ConfigSection {
+        let mut section = ConfigSection::new();
+        section.set("enabled", "yes");
+        section
+    }
+
     #[test]
     fn test_synthesize_tcp_client() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "TCPClientInterface");
         section.set("target_host", "127.0.0.1");
         section.set("target_port", "4242");
@@ -1685,8 +1816,40 @@ mod tests {
     }
 
     #[test]
+    fn tcp_client_parses_i2p_tunneled_from_config() {
+        for (setting, expected) in [
+            ("", false),
+            ("i2p_tunneled = yes\n", true),
+            ("i2p_tunneled = no\n", false),
+        ] {
+            let config = crate::config::Config::parse(&format!(
+                "[interfaces]\n[[tunnel]]\ntype = TCPClientInterface\nenabled = yes\ntarget_host = 127.0.0.1\ntarget_port = 4242\n{setting}"
+            )).unwrap();
+            let section = config.subsection("interfaces", "tunnel").unwrap();
+            let InterfaceConfig::TcpClient(config) =
+                synthesize_interface("tunnel", section).unwrap()
+            else {
+                panic!("expected TcpClient");
+            };
+            assert_eq!(config.i2p_tunneled, expected);
+        }
+    }
+
+    #[test]
+    fn tcp_client_rejects_invalid_i2p_tunneled() {
+        let config = crate::config::Config::parse(
+            "[interfaces]\n[[tunnel]]\ntype = TCPClientInterface\nenabled = yes\ntarget_host = 127.0.0.1\ntarget_port = 4242\ni2p_tunneled = fish\n"
+        ).unwrap();
+        let section = config.subsection("interfaces", "tunnel").unwrap();
+        assert!(matches!(
+            synthesize_interface("tunnel", section),
+            Err(InterfaceFactoryError::InvalidValue { field, .. }) if field == "tunnel.i2p_tunneled"
+        ));
+    }
+
+    #[test]
     fn test_synthesize_tcp_server() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "TCPServerInterface");
         section.set("listen_port", "4242");
 
@@ -1702,7 +1865,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_udp() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "UDPInterface");
         section.set("listen_ip", "0.0.0.0");
         section.set("listen_port", "4242");
@@ -1722,7 +1885,7 @@ mod tests {
 
     #[test]
     fn test_disabled_interface() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "TCPClientInterface");
         section.set("enabled", "no");
         section.set("target_host", "127.0.0.1");
@@ -1736,7 +1899,7 @@ mod tests {
 
     #[test]
     fn test_unknown_type() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "FooInterface");
 
         match synthesize_interface("unknown", &section) {
@@ -1748,7 +1911,7 @@ mod tests {
     /// T1-11: ports over 65535 are config errors, never silent u16 wraps.
     #[test]
     fn test_out_of_range_port_rejected() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "TCPClientInterface");
         section.set("target_host", "127.0.0.1");
         section.set("target_port", "70000");
@@ -1760,7 +1923,7 @@ mod tests {
             other => panic!("expected InvalidValue, got {other:?}"),
         }
 
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "UDPInterface");
         section.set("listen_ip", "0.0.0.0");
         section.set("listen_port", "65536");
@@ -1771,7 +1934,7 @@ mod tests {
             other => panic!("expected InvalidValue, got {other:?}"),
         }
 
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "AutoInterface");
         section.set("discovery_port", "99999");
         match synthesize_interface("auto_badport", &section) {
@@ -1787,7 +1950,7 @@ mod tests {
     #[test]
     fn test_ifac_size_out_of_range_rejected() {
         for bad in ["0", "65", "4096"] {
-            let mut section = ConfigSection::new();
+            let mut section = enabled_section();
             section.set("type", "TCPClientInterface");
             section.set("target_host", "127.0.0.1");
             section.set("target_port", "4242");
@@ -1801,17 +1964,18 @@ mod tests {
         }
 
         // In-range sizes still parse.
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "TCPClientInterface");
         section.set("target_host", "127.0.0.1");
         section.set("target_port", "4242");
-        section.set("ifac_size", "64");
+        section.set("ifac_size", "512");
+        section.set("ifac_size_unit", "bits");
         assert!(synthesize_interface("tcp_ifac_ok", &section).is_ok());
     }
 
     #[test]
     fn test_missing_type() {
-        let section = ConfigSection::new();
+        let section = enabled_section();
         match synthesize_interface("no_type", &section) {
             Err(InterfaceFactoryError::MissingField { field, .. }) => {
                 assert_eq!(field, "type");
@@ -1854,7 +2018,7 @@ mod tests {
 
     #[test]
     fn test_tcp_client_with_options() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "TCPClientInterface");
         section.set("target_host", "10.0.0.1");
         section.set("target_port", "5555");
@@ -1878,7 +2042,7 @@ mod tests {
     #[test]
     fn test_post_init_defaults() {
         let section = ConfigSection::new();
-        let pi = InterfacePostInit::from_section(&section);
+        let pi = InterfacePostInit::try_from_section(&section).unwrap();
         assert!(pi.outgoing);
         assert!(pi.ingress_control);
         assert!(pi.bitrate.is_none());
@@ -1887,10 +2051,10 @@ mod tests {
 
     #[test]
     fn test_announce_rate_target_defaults_grace_and_penalty() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("announce_rate_target", "2");
 
-        let pi = InterfacePostInit::from_section(&section);
+        let pi = InterfacePostInit::try_from_section(&section).unwrap();
 
         assert_eq!(pi.announce_rate_target, Some(2));
         assert_eq!(pi.announce_rate_grace, Some(0));
@@ -1901,7 +2065,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_kiss_defaults_match_python() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "KISSInterface");
         section.set("port", "/dev/ttyUSB1");
 
@@ -1922,7 +2086,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_kiss_full_params_and_beacon() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "KISSInterface");
         section.set("port", "/dev/ttyUSB1");
         section.set("preamble", "150");
@@ -1951,7 +2115,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_ax25kiss_defaults_and_ssid() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "AX25KISSInterface");
         section.set("port", "/dev/ttyUSB2");
         section.set("callsign", "NO1CLL");
@@ -1967,7 +2131,7 @@ mod tests {
             _ => panic!("expected AX25KISS"),
         }
 
-        let mut no_ssid = ConfigSection::new();
+        let mut no_ssid = enabled_section();
         no_ssid.set("type", "AX25KISSInterface");
         no_ssid.set("port", "/dev/ttyUSB2");
         no_ssid.set("callsign", "NO1CLL");
@@ -1985,7 +2149,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_tcp_fixed_mtu_and_device() {
-        let mut client = ConfigSection::new();
+        let mut client = enabled_section();
         client.set("type", "TCPClientInterface");
         client.set("target_host", "example.com");
         client.set("target_port", "4242");
@@ -2001,7 +2165,7 @@ mod tests {
             Err(InterfaceFactoryError::InvalidValue { field, .. }) if field.ends_with("fixed_mtu")
         ));
 
-        let mut server = ConfigSection::new();
+        let mut server = enabled_section();
         server.set("type", "TCPServerInterface");
         server.set("listen_port", "4242");
         server.set("device", "eth0");
@@ -2011,10 +2175,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fixed_mtu_checks_exact_integer_and_active_ifac_before_spawn() {
+        let mut client = enabled_section();
+        client.set("type", "TCPClientInterface");
+        client.set("target_host", "example.com");
+        client.set("target_port", "4242");
+        for invalid in [
+            "",
+            "NaN",
+            "1.5",
+            "-1",
+            "499",
+            "262145",
+            "4294967296",
+            "18446744073709551615",
+        ] {
+            client.set("fixed_mtu", invalid);
+            assert!(synthesize_interface("tcp", &client).is_err(), "{invalid}");
+        }
+        client.set("fixed_mtu", "262144");
+        assert!(synthesize_interface("tcp", &client).is_ok());
+        // All supported credential spellings activate the tag, including an
+        // explicitly empty credential (which differs from an absent field).
+        for credential in ["networkname", "network_name", "passphrase", "pass_phrase"] {
+            let mut active = client.clone();
+            active.set(credential, "");
+            assert!(synthesize_interface("tcp", &active).is_err());
+            active.set("fixed_mtu", "8144");
+            assert!(synthesize_interface("tcp", &active).is_ok());
+            active.set("ifac_size", "512");
+            active.set("ifac_size_unit", "bits");
+            assert!(synthesize_interface("tcp", &active).is_err());
+            active.set("fixed_mtu", "8096");
+            assert!(synthesize_interface("tcp", &active).is_ok());
+        }
+        client.set("ifac_size", "512");
+        client.set("ifac_size_unit", "bits");
+        assert!(
+            synthesize_interface("tcp", &client).is_ok(),
+            "inactive credentials do not consume wire capacity"
+        );
+    }
+
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_beacon_keys() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "/dev/ttyACM0");
         section.set("frequency", "868000000");
@@ -2034,7 +2241,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_airtime_and_flow_control() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "/dev/ttyACM0");
         section.set("frequency", "868000000");
@@ -2058,7 +2265,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_airtime_defaults() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "/dev/ttyACM0");
         section.set("frequency", "868000000");
@@ -2078,7 +2285,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_airtime_out_of_range() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "/dev/ttyACM0");
         section.set("frequency", "868000000");
@@ -2096,7 +2303,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_serial() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "SerialInterface");
         section.set("port", "/dev/ttyUSB0");
         section.set("speed", "115200");
@@ -2121,7 +2328,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_serial_defaults() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "SerialInterface");
         section.set("port", "/dev/ttyS0");
 
@@ -2140,7 +2347,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_serial_missing_port() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "SerialInterface");
 
         match synthesize_interface("serial_no_port", &section) {
@@ -2154,7 +2361,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_kiss_serial() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "KISSInterface");
         section.set("port", "/dev/ttyUSB1");
         section.set("speed", "57600");
@@ -2173,7 +2380,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_kiss_serial_defaults() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "KISSInterface");
         section.set("port", "/dev/ttyS0");
 
@@ -2188,7 +2395,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_auto() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "AutoInterface");
         section.set("group_id", "mygroup");
         section.set("discovery_port", "30000");
@@ -2208,7 +2415,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_auto_defaults() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "AutoInterface");
 
         let config = synthesize_interface("auto_defaults", &section).unwrap();
@@ -2231,14 +2438,62 @@ mod tests {
     }
 
     #[test]
+    fn test_synthesize_auto_reads_parsed_device_lists() {
+        let config = crate::config::Config::parse(
+            "[interfaces]\n  [[Local Network]]\n    type = AutoInterface\n    enabled = yes\n    devices = en0, en1\n    ignored_devices = bridge0, awdl0\n",
+        )
+        .unwrap();
+        let section = config.subsection("interfaces", "Local Network").unwrap();
+        let InterfaceConfig::Auto(config) = synthesize_interface("Local Network", section).unwrap()
+        else {
+            panic!("expected Auto");
+        };
+        assert_eq!(
+            (config.devices, config.ignored_devices),
+            (
+                Some(vec!["en0".to_string(), "en1".to_string()]),
+                vec!["bridge0".to_string(), "awdl0".to_string()],
+            )
+        );
+    }
+
+    /// Python reads both lists with `as_list`, and an empty whitelist allows
+    /// every interface (AutoInterface.py:111-112, :154-162, :229).
+    #[test]
+    fn auto_device_lists_read_like_python_as_list() {
+        let lists = |devices: &str, ignored: &str| {
+            let text = format!(
+                "[interfaces]\n  [[Local]]\n    type = AutoInterface\n    enabled = yes\n    devices = {devices}\n    ignored_devices = {ignored}\n"
+            );
+            let config = crate::config::Config::parse(&text).unwrap();
+            let section = config.subsection("interfaces", "Local").unwrap();
+            let InterfaceConfig::Auto(config) = synthesize_interface("Local", section).unwrap()
+            else {
+                panic!("expected Auto");
+            };
+            (config.devices, config.ignored_devices)
+        };
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(lists(",", ","), (None, vec![]));
+        assert_eq!(
+            lists("\"eth0,wlan0\"", "\"vmnet1,docker0\""),
+            (Some(names(&["eth0,wlan0"])), names(&["vmnet1,docker0"]))
+        );
+        assert_eq!(lists("", ""), (Some(names(&[""])), names(&[""])));
+    }
+
+    #[test]
     fn test_synthesize_auto_advanced_options() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "AutoInterface");
         section.set("group_id", "campus");
         section.set("discovery_scope", "site");
         section.set("multicast_address_type", "permanent");
-        section.set("devices", "eth0, wlan0 ,br-lan");
-        section.set("ignored_devices", "vmnet1,docker0");
+        section.set_list(
+            "devices",
+            vec!["eth0".into(), "wlan0".into(), "br-lan".into()],
+        );
+        section.set_list("ignored_devices", vec!["vmnet1".into(), "docker0".into()]);
         section.set("configured_bitrate", "100000000");
 
         let config = synthesize_interface("campus_auto", &section).unwrap();
@@ -2262,7 +2517,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "/dev/ttyACM0");
         section.set("frequency", "868000000");
@@ -2300,7 +2555,7 @@ mod tests {
 
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     fn complete_rnode_section() -> ConfigSection {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "tcp://rnode.local");
         section.set("frequency", "868000000");
@@ -2310,7 +2565,7 @@ mod tests {
 
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     fn complete_rnode_alias_section() -> ConfigSection {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "tcp://rnode.local");
         section.set("frequency", "868000000");
@@ -2476,7 +2731,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_requires_radio_params() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "/dev/ttyACM0");
         section.set("frequency", "915000000");
@@ -2502,7 +2757,7 @@ mod tests {
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     #[test]
     fn test_synthesize_rnode_tcp() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "tcp://rnode.local");
         section.set("frequency", "915000000");
@@ -2539,7 +2794,7 @@ mod tests {
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     #[test]
     fn test_synthesize_rnode_missing_port() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("frequency", "868000000");
 
@@ -2554,7 +2809,7 @@ mod tests {
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     #[test]
     fn android_usb_stable_selector_and_station_id_round_trip_through_factory() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         for (key, value) in [
             ("port", "androidusb:///dev/bus/usb/001/002"),
             ("frequency", "915000000"),
@@ -2586,7 +2841,7 @@ mod tests {
     #[test]
     fn android_usb_stable_selector_rejects_partial_or_narrowed_ids() {
         let base = |vendor: &str, product: Option<&str>| {
-            let mut section = ConfigSection::new();
+            let mut section = enabled_section();
             for (key, value) in [
                 ("port", "androidusb:///dev/bus/usb/001/002"),
                 ("frequency", "915000000"),
@@ -2617,7 +2872,7 @@ mod tests {
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     #[test]
     fn test_synthesize_rnode_missing_frequency() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeInterface");
         section.set("port", "tcp://rnode.local");
 
@@ -2631,7 +2886,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_local() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "LocalInterface");
         section.set("port", "12345");
 
@@ -2647,7 +2902,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_local_default_port() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "LocalInterface");
 
         let config = synthesize_interface("local_defaults", &section).unwrap();
@@ -2731,12 +2986,13 @@ mod tests {
 
     #[test]
     fn test_post_init_with_values() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("outgoing", "no");
         section.set("bitrate", "115200");
         section.set("networkname", "testnet");
         section.set("passphrase", "secret");
-        section.set("ifac_size", "16");
+        section.set("ifac_size", "128");
+        section.set("ifac_size_unit", "bits");
         section.set("ingress_control", "false");
         section.set("announce_cap", "5.0");
         section.set("ic_pr_burst_freq_new", "4.5");
@@ -2744,11 +3000,14 @@ mod tests {
         section.set("ec_pr_freq", "6.5");
         section.set("egress_control", "Yes");
 
-        let pi = InterfacePostInit::from_section(&section);
+        let pi = InterfacePostInit::try_from_section(&section).unwrap();
         assert!(!pi.outgoing);
         assert_eq!(pi.bitrate, Some(115200));
         assert_eq!(pi.ifac_network_name.as_deref(), Some("testnet"));
-        assert_eq!(pi.ifac_passphrase.as_deref(), Some("secret"));
+        assert_eq!(
+            pi.ifac_passphrase.as_deref().map(String::as_str),
+            Some("secret")
+        );
         assert_eq!(pi.ifac_size, Some(16));
         assert!(!pi.ingress_control);
         assert!((pi.announce_cap.unwrap() - 0.05).abs() < f64::EPSILON);
@@ -2761,30 +3020,55 @@ mod tests {
 
     #[test]
     fn announce_cap_config_uses_python_percent_shape() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("announce_cap", "2");
-        let pi = InterfacePostInit::from_section(&section);
+        let pi = InterfacePostInit::try_from_section(&section).unwrap();
         assert_eq!(pi.announce_cap, Some(0.02));
 
         section.set("announce_cap", "100");
-        let pi = InterfacePostInit::from_section(&section);
+        let pi = InterfacePostInit::try_from_section(&section).unwrap();
         assert_eq!(pi.announce_cap, Some(1.0));
 
         section.set("announce_cap", "0");
-        let pi = InterfacePostInit::from_section(&section);
+        let pi = InterfacePostInit::try_from_section(&section).unwrap();
         assert_eq!(pi.announce_cap, None);
 
         section.set("announce_cap", "101");
-        let pi = InterfacePostInit::from_section(&section);
+        let pi = InterfacePostInit::try_from_section(&section).unwrap();
         assert_eq!(pi.announce_cap, None);
+    }
+
+    /// Python takes each `as_list` item as a peer (I2PInterface.py:731, :812-813).
+    #[test]
+    fn i2p_peers_read_like_python_as_list() {
+        let peers = |value: &str| {
+            let text = format!(
+                "[interfaces]\n  [[I2P]]\n    type = I2PInterface\n    enabled = yes\n    peers = {value}\n"
+            );
+            let config = crate::config::Config::parse(&text).unwrap();
+            let section = config.subsection("interfaces", "I2P").unwrap();
+            let InterfaceConfig::I2P(config) = synthesize_interface("I2P", section).unwrap() else {
+                panic!("expected I2P");
+            };
+            config.peers
+        };
+        assert_eq!(peers(","), Vec::<String>::new());
+        assert_eq!(
+            peers("\"a.b32.i2p,b.b32.i2p\", c.b32.i2p"),
+            ["a.b32.i2p,b.b32.i2p", "c.b32.i2p"]
+        );
+        assert_eq!(peers(""), [""]);
     }
 
     #[test]
     fn test_synthesize_i2p() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "I2PInterface");
         section.set("connectable", "yes");
-        section.set("peers", "abc123.b32.i2p, def456.b32.i2p");
+        section.set_list(
+            "peers",
+            vec!["abc123.b32.i2p".into(), "def456.b32.i2p".into()],
+        );
 
         let config = synthesize_interface("test_i2p", &section).unwrap();
         match config {
@@ -2802,8 +3086,21 @@ mod tests {
     }
 
     #[test]
+    fn test_synthesize_i2p_reads_every_configured_peer() {
+        let config = crate::config::Config::parse(
+            "[interfaces]\n  [[Golden I2P]]\n    type = I2PInterface\n    enabled = yes\n    peers = peera.b32.i2p, peerb.b32.i2p\n",
+        )
+        .unwrap();
+        let section = config.subsection("interfaces", "Golden I2P").unwrap();
+        match synthesize_interface("Golden I2P", section).unwrap() {
+            InterfaceConfig::I2P(c) => assert_eq!(c.peers, ["peera.b32.i2p", "peerb.b32.i2p"]),
+            _ => panic!("expected I2P"),
+        }
+    }
+
+    #[test]
     fn test_synthesize_i2p_defaults() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "I2PInterface");
 
         let config = synthesize_interface("i2p_defaults", &section).unwrap();
@@ -2820,7 +3117,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_pipe() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "PipeInterface");
         section.set("command", "netcat -l 5757");
         section.set("respawn_delay", "10");
@@ -2838,7 +3135,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_pipe_defaults() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "PipeInterface");
         section.set("command", "cat");
 
@@ -2853,7 +3150,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_pipe_missing_command() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "PipeInterface");
 
         match synthesize_interface("pipe_no_cmd", &section) {
@@ -2866,7 +3163,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_client() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("target_host", "amsterdam.connect.reticulum.network");
         section.set("target_port", "4251");
@@ -2888,7 +3185,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_listener() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("listen_on", "0.0.0.0");
         section.set("port", "4242");
@@ -2906,7 +3203,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_with_remote() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("remote", "some.host.network");
         section.set("target_port", "4343");
@@ -2925,7 +3222,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_defaults() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
 
         // Python BackboneInterface errors without an explicit port.
@@ -2957,7 +3254,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_fast_flap_overrides_allow_fractions() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("listen_on", "0.0.0.0");
         section.set("port", "4242");
@@ -2993,7 +3290,7 @@ mod tests {
             ("fast_flapping_block_time", "-1"),
             ("fast_flapping_block_time", "1e307"),
         ] {
-            let mut section = ConfigSection::new();
+            let mut section = enabled_section();
             section.set("type", "BackboneInterface");
             section.set("listen_on", "0.0.0.0");
             section.set("port", "4242");
@@ -3010,7 +3307,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_connect_timeout() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("target_host", "host.example");
         section.set("target_port", "4242");
@@ -3025,7 +3322,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_max_reconnect_tries() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("target_host", "host.example");
         section.set("target_port", "4242");
@@ -3040,7 +3337,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_i2p_tunneled() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("target_host", "host.example");
         section.set("target_port", "4242");
@@ -3055,7 +3352,7 @@ mod tests {
 
     #[test]
     fn test_synthesize_backbone_listen_port_alias() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "BackboneInterface");
         section.set("listen_on", "0.0.0.0");
         section.set("listen_port", "5151");
@@ -3070,7 +3367,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_ax25kiss() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "AX25KISSInterface");
         section.set("port", "/dev/ttyUSB2");
         section.set("callsign", "NO1CLL");
@@ -3102,7 +3399,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_ax25kiss_missing_callsign() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "AX25KISSInterface");
         section.set("port", "/dev/ttyUSB2");
 
@@ -3114,16 +3411,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn interfaces_start_only_when_an_enable_key_is_true() {
+        let synthesize = |pairs: &[(&str, &str)]| {
+            let mut section = ConfigSection::new();
+            section.set("type", "AutoInterface");
+            for (key, value) in pairs {
+                section.set(key, value);
+            }
+            synthesize_interface("auto", &section)
+        };
+        for skipped in [
+            &[][..],
+            &[("enabled", "no")],
+            &[("interface_enabled", "off")],
+        ] {
+            assert!(
+                matches!(synthesize(skipped), Err(InterfaceFactoryError::Disabled(_))),
+                "{skipped:?}"
+            );
+        }
+        for started in [
+            &[("enabled", "yes")][..],
+            &[("interface_enabled", "True")],
+            &[("enabled", "no"), ("interface_enabled", "yes")],
+            &[("enabled", "yes"), ("interface_enabled", "no")],
+        ] {
+            assert!(synthesize(started).is_ok(), "{started:?}");
+        }
+        assert!(matches!(
+            synthesize(&[("enabled", "maybe")]),
+            Err(InterfaceFactoryError::InvalidValue { field, .. }) if field == "auto.enabled"
+        ));
+    }
+
+    #[cfg(feature = "serial")]
+    #[test]
+    fn rnode_multi_subinterfaces_follow_upstream_unless_flagged() {
+        let radio = |vport: &str, flag: Option<(&str, &str)>| {
+            let mut sub = ConfigSection::new();
+            if let Some((key, value)) = flag {
+                sub.set(key, value);
+            }
+            sub.set("vport", vport);
+            sub.set("frequency", "865600000");
+            sub.set("bandwidth", "125000");
+            sub.set("txpower", "14");
+            sub.set("spreadingfactor", "7");
+            sub.set("codingrate", "5");
+            sub
+        };
+        let vports = |parent: (&str, &str), subs: Vec<ConfigSection>| {
+            let mut section = ConfigSection::new();
+            section.set(parent.0, parent.1);
+            section.set("type", "RNodeMultiInterface");
+            section.set("port", "/dev/ttyACM0");
+            for (i, sub) in subs.into_iter().enumerate() {
+                section.subsections.insert(format!("sub{i}"), sub);
+            }
+            match synthesize_interface("multi", &section) {
+                Ok(InterfaceConfig::RNodeMulti(c)) => {
+                    c.subinterfaces.iter().map(|s| s.vport).collect::<Vec<_>>()
+                }
+                other => panic!("expected RNodeMulti, got {other:?}"),
+            }
+        };
+        // A parent `enabled = yes` enables flagless subinterfaces, as upstream;
+        // a subinterface switched off stays off (upstream would enable it).
+        assert_eq!(
+            vports(
+                ("enabled", "yes"),
+                vec![radio("0", None), radio("1", Some(("enabled", "no")))]
+            ),
+            vec![0]
+        );
+        // A parent `interface_enabled` enables none by itself, as upstream; a
+        // subinterface's own `enabled = yes` is honored (upstream ignores it).
+        assert_eq!(
+            vports(
+                ("interface_enabled", "yes"),
+                vec![radio("0", None), radio("1", Some(("enabled", "yes")))]
+            ),
+            vec![1]
+        );
+    }
+
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_multi() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeMultiInterface");
         section.set("port", "/dev/ttyACM0");
         section.set("baud_rate", "230400");
         section.set("flow_control", "yes");
 
-        let mut high = ConfigSection::new();
+        let mut high = enabled_section();
         high.set("enabled", "yes");
         high.set("vport", "1");
         high.set("frequency", "2400000000");
@@ -3139,7 +3521,7 @@ mod tests {
             .subsections
             .insert("High Datarate".to_string(), high);
 
-        let mut low = ConfigSection::new();
+        let mut low = enabled_section();
         low.set("enabled", "yes");
         low.set("vport", "0");
         low.set("frequency", "865600000");
@@ -3192,11 +3574,11 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_multi_no_enabled_subinterfaces() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeMultiInterface");
         section.set("port", "/dev/ttyACM0");
 
-        let mut disabled = ConfigSection::new();
+        let mut disabled = enabled_section();
         disabled.set("enabled", "no");
         disabled.set("vport", "0");
         disabled.set("frequency", "865600000");
@@ -3213,11 +3595,11 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_multi_rejects_first_out_of_range_vport() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeMultiInterface");
         section.set("port", "/dev/ttyACM0");
 
-        let mut sub = ConfigSection::new();
+        let mut sub = enabled_section();
         sub.set(
             "vport",
             &rns_interface::rnode_multi::MAX_SUBINTERFACES.to_string(),
@@ -3238,12 +3620,12 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_multi_duplicate_vport() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeMultiInterface");
         section.set("port", "/dev/ttyACM0");
 
         for name in ["a", "b"] {
-            let mut sub = ConfigSection::new();
+            let mut sub = enabled_section();
             sub.set("vport", "0");
             sub.set("frequency", "865600000");
             sub.set("bandwidth", "125000");
@@ -3265,7 +3647,7 @@ mod tests {
     #[cfg(feature = "serial")]
     #[test]
     fn test_synthesize_rnode_multi_missing_port() {
-        let mut section = ConfigSection::new();
+        let mut section = enabled_section();
         section.set("type", "RNodeMultiInterface");
 
         match synthesize_interface("rnodemulti_no_port", &section) {

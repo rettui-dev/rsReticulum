@@ -1,5 +1,7 @@
-//! Local control port for CLI tools (rnstatus, rnpath). Default 37429.
-//! Wire-compatible with Python `multiprocessing.connection`.
+//! Local control servers for CLI tools such as `rnstatus-rs` and `rnpath-rs`.
+//! TCP binds to IPv4 loopback; Unix sockets are also supported. Connections
+//! use mutual RPC-key authentication and framed MessagePack, with a 30-second
+//! session budget and up to 64 concurrent clients. RPC frames are not encrypted.
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -8,24 +10,169 @@ use tokio::sync::mpsc;
 use rns_transport::messages::TransportMessage;
 
 use crate::lifecycle::ShutdownSignal;
+use crate::reticulum::InterfaceIfacStats;
 use crate::rpc::{self, RpcError, RpcRequest, RpcResponse};
 
 const MAX_REQUEST_SIZE: usize = 1_048_576;
 const MAX_CONTROL_CLIENTS: usize = 64;
 const CONTROL_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What the control port answers from: the transport, plus the runtime's IFAC
+/// records and transport instance when a runtime serves it.
+#[derive(Clone)]
+pub(crate) struct RpcBackend {
+    transport_tx: mpsc::Sender<TransportMessage>,
+    ifac: Option<InterfaceIfacStats>,
+    transport: Option<TransportStatsSource>,
+}
+
+impl RpcBackend {
+    pub(crate) fn new(
+        transport_tx: mpsc::Sender<TransportMessage>,
+        ifac: Option<InterfaceIfacStats>,
+    ) -> Self {
+        Self {
+            transport_tx,
+            ifac,
+            transport: None,
+        }
+    }
+
+    pub(crate) fn with_transport(mut self, transport: Option<TransportStatsSource>) -> Self {
+        self.transport = transport;
+        self
+    }
+}
+
+/// A transport instance's identity, network identity, start and probe
+/// responder for its interface stats; the responder registers after the
+/// control port starts.
+#[derive(Clone)]
+pub(crate) struct TransportStatsSource {
+    transport_id: [u8; 16],
+    network_id: Option<[u8; 16]>,
+    started_at: std::time::Instant,
+    probe_responder: std::sync::Arc<std::sync::OnceLock<[u8; 16]>>,
+}
+
+impl TransportStatsSource {
+    pub(crate) fn new(
+        transport_id: [u8; 16],
+        network_id: Option<[u8; 16]>,
+        started_at: std::time::Instant,
+    ) -> Self {
+        Self {
+            transport_id,
+            network_id,
+            started_at,
+            probe_responder: Default::default(),
+        }
+    }
+
+    pub(crate) fn set_probe_responder(&self, destination: [u8; 16]) {
+        let _ = self.probe_responder.set(destination);
+    }
+
+    pub(crate) fn snapshot(&self) -> rpc::TransportStats {
+        rpc::TransportStats {
+            transport_id: self.transport_id,
+            network_id: self.network_id,
+            uptime: self.started_at.elapsed().as_secs_f64(),
+            probe_responder: self.probe_responder.get().copied(),
+        }
+    }
+}
+
+/// Transport stat entries as the control port and remote management report
+/// them: with IFAC, and accepted clients naming their listener.
+pub(crate) fn stat_entries(
+    entries: Vec<rns_transport::messages::InterfaceStatRpcEntry>,
+    ifac: Option<&InterfaceIfacStats>,
+) -> Vec<rpc::InterfaceStatEntry> {
+    let names: std::collections::HashMap<u64, String> = entries
+        .iter()
+        .map(|entry| (entry.id, entry.name.clone()))
+        .collect();
+    entries
+        .into_iter()
+        .map(|e| {
+            let autoconnect_source = ifac.and_then(|records| records.autoconnect_source(e.id));
+            let ifac = ifac.map(|ifac| ifac.lookup(e.id)).unwrap_or_default();
+            rpc::InterfaceStatEntry {
+                autoconnect_source,
+                parent_interface_name: e.parent_id.and_then(|id| names.get(&id).cloned()),
+                id: e.id,
+                name: e.name,
+                rx_bytes: e.rx_bytes,
+                tx_bytes: e.tx_bytes,
+                rx_rate: e.rx_rate,
+                tx_rate: e.tx_rate,
+                online: e.online,
+                bitrate: e.bitrate,
+                mtu: e.mtu,
+                mode: e.mode,
+                role: e.role,
+                announce_queue: e.announce_queue,
+                held_announces: e.held_announces,
+                incoming_announce_frequency: e.incoming_announce_frequency,
+                outgoing_announce_frequency: e.outgoing_announce_frequency,
+                incoming_pr_frequency: e.incoming_pr_frequency,
+                outgoing_pr_frequency: e.outgoing_pr_frequency,
+                burst_active: e.burst_active,
+                burst_activated: e.burst_activated,
+                pr_burst_active: e.pr_burst_active,
+                pr_burst_activated: e.pr_burst_activated,
+                clients: e.clients,
+                blocked_ips: e.blocked_ips,
+                announce_rate_target: e.announce_rate_target,
+                announce_rate_grace: e.announce_rate_grace,
+                announce_rate_penalty: e.announce_rate_penalty,
+                announce_cap: e.announce_cap,
+                ifac_signature: ifac.signature.map(Vec::from),
+                ifac_size: ifac.size,
+                ifac_netname: ifac.netname,
+                tx_drops: e.tx_drops,
+                tx_dropped_bytes: e.tx_dropped_bytes,
+                announces_received: e.announces_received,
+                announces_sent: e.announces_sent,
+                path_requests_received: e.path_requests_received,
+                path_requests_sent: e.path_requests_sent,
+                protocol_violations: e.protocol_violations,
+                ifac_violations: e.ifac_violations,
+                packet_filter_hits: e.packet_filter_hits,
+            }
+        })
+        .collect()
+}
+
+/// Serve a TCP control endpoint on IPv4 loopback using a bare transport.
+/// IFAC fields in interface stats are absent because no runtime IFAC records
+/// are supplied; that does not establish whether an interface uses IFAC.
 pub async fn run_rpc_server(
     port: u16,
     rpc_key: Vec<u8>,
-    _transport_tx: mpsc::Sender<TransportMessage>,
+    transport_tx: mpsc::Sender<TransportMessage>,
+    shutdown: ShutdownSignal,
+) -> Result<(), RpcError> {
+    serve_rpc_port(port, rpc_key, RpcBackend::new(transport_tx, None), shutdown).await
+}
+
+pub(crate) async fn serve_rpc_port(
+    port: u16,
+    rpc_key: Vec<u8>,
+    backend: RpcBackend,
     shutdown: ShutdownSignal,
 ) -> Result<(), RpcError> {
     let listener = TcpListener::bind(format!("127.0.0.1:{}", port))
         .await
         .map_err(RpcError::Io)?;
-    run_rpc_server_with_listener(listener, rpc_key, _transport_tx, shutdown).await
+    run_rpc_server_with_listener(listener, rpc_key, backend, shutdown).await
 }
 
+/// Serve a Unix control endpoint using a bare transport, without runtime IFAC
+/// records in interface stats. A filesystem socket path is removed before
+/// binding; supply a path owned by this service. A leading NUL selects an
+/// abstract name, supported on Linux and Android.
 #[cfg(unix)]
 pub async fn run_unix_rpc_server(
     socket_path: &str,
@@ -33,12 +180,28 @@ pub async fn run_unix_rpc_server(
     transport_tx: mpsc::Sender<TransportMessage>,
     shutdown: ShutdownSignal,
 ) -> Result<(), RpcError> {
+    serve_unix_rpc(
+        socket_path,
+        rpc_key,
+        RpcBackend::new(transport_tx, None),
+        shutdown,
+    )
+    .await
+}
+
+#[cfg(unix)]
+pub(crate) async fn serve_unix_rpc(
+    socket_path: &str,
+    rpc_key: Vec<u8>,
+    backend: RpcBackend,
+    shutdown: ShutdownSignal,
+) -> Result<(), RpcError> {
     let listener = bind_unix_rpc_listener(socket_path).map_err(RpcError::Io)?;
     run_unix_rpc_server_with_listener(
         listener,
         display_socket_path(socket_path),
         rpc_key,
-        transport_tx,
+        backend,
         shutdown,
     )
     .await
@@ -46,9 +209,25 @@ pub async fn run_unix_rpc_server(
 
 #[cfg(not(unix))]
 pub async fn run_unix_rpc_server(
+    socket_path: &str,
+    rpc_key: Vec<u8>,
+    transport_tx: mpsc::Sender<TransportMessage>,
+    shutdown: ShutdownSignal,
+) -> Result<(), RpcError> {
+    serve_unix_rpc(
+        socket_path,
+        rpc_key,
+        RpcBackend::new(transport_tx, None),
+        shutdown,
+    )
+    .await
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn serve_unix_rpc(
     _socket_path: &str,
     _rpc_key: Vec<u8>,
-    _transport_tx: mpsc::Sender<TransportMessage>,
+    _backend: RpcBackend,
     _shutdown: ShutdownSignal,
 ) -> Result<(), RpcError> {
     Err(RpcError::Io(std::io::Error::new(
@@ -60,7 +239,7 @@ pub async fn run_unix_rpc_server(
 pub(crate) async fn run_rpc_server_with_listener(
     listener: TcpListener,
     rpc_key: Vec<u8>,
-    _transport_tx: mpsc::Sender<TransportMessage>,
+    backend: RpcBackend,
     shutdown: ShutdownSignal,
 ) -> Result<(), RpcError> {
     let port = listener.local_addr().map_err(RpcError::Io)?.port();
@@ -79,10 +258,10 @@ pub(crate) async fn run_rpc_server_with_listener(
                         if clients.len() >= MAX_CONTROL_CLIENTS { continue; }
                         tracing::debug!("RPC connection from {}", addr);
                         let key = rpc_key.clone();
-                        let tx = _transport_tx.clone();
+                        let backend = backend.clone();
                         clients.spawn(async move {
                             let _ = tokio::time::timeout(CONTROL_SESSION_TIMEOUT,
-                                handle_rpc_client(stream, &key, tx)).await;
+                                handle_rpc_client(stream, &key, backend)).await;
                         });
                     }
                     Err(e) => {
@@ -101,7 +280,7 @@ pub(crate) async fn run_unix_rpc_server_with_listener(
     listener: tokio::net::UnixListener,
     display_path: String,
     rpc_key: Vec<u8>,
-    transport_tx: mpsc::Sender<TransportMessage>,
+    backend: RpcBackend,
     shutdown: ShutdownSignal,
 ) -> Result<(), RpcError> {
     tracing::info!("RPC server listening on {}", display_path);
@@ -119,10 +298,10 @@ pub(crate) async fn run_unix_rpc_server_with_listener(
                         if clients.len() >= MAX_CONTROL_CLIENTS { continue; }
                         tracing::debug!("Unix RPC connection accepted");
                         let key = rpc_key.clone();
-                        let tx = transport_tx.clone();
+                        let backend = backend.clone();
                         clients.spawn(async move {
                             let _ = tokio::time::timeout(CONTROL_SESSION_TIMEOUT,
-                                handle_rpc_client(stream, &key, tx)).await;
+                                handle_rpc_client(stream, &key, backend)).await;
                         });
                     }
                     Err(e) => {
@@ -183,7 +362,7 @@ fn display_socket_path(path: &str) -> String {
 async fn handle_rpc_client(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     rpc_key: &[u8],
-    transport_tx: mpsc::Sender<TransportMessage>,
+    backend: RpcBackend,
 ) -> Result<(), RpcError> {
     let challenge = rpc::new_python_challenge();
     let mut challenge_frame = Vec::with_capacity(rpc::MP_CHALLENGE.len() + challenge.len());
@@ -219,18 +398,31 @@ async fn handle_rpc_client(
     let req_buf = rpc::read_mp_frame(&mut stream, MAX_REQUEST_SIZE).await?;
     let request = rpc::decode_request(&req_buf)?;
 
-    let response = process_rpc_request(request, &transport_tx).await;
-    let resp_data = rpc::encode_response(&response)?;
-
+    let resp_data = respond(request, &backend).await?;
     rpc::write_mp_frame(&mut stream, &resp_data).await?;
 
     Ok(())
+}
+
+async fn respond(request: RpcRequest, backend: &RpcBackend) -> Result<Vec<u8>, RpcError> {
+    match process_rpc_request(request, &backend.transport_tx, backend.ifac.as_ref()).await {
+        RpcResponse::InterfaceStats(entries) => rpc::encode_interface_stats(
+            &entries,
+            backend
+                .transport
+                .as_ref()
+                .map(TransportStatsSource::snapshot)
+                .as_ref(),
+        ),
+        response => rpc::encode_response(&response),
+    }
 }
 
 const TRANSPORT_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransportQueryFailure {
+    InvalidTimeout,
     SendTimedOut,
     ChannelClosed,
     ResponseTimedOut,
@@ -240,6 +432,7 @@ enum TransportQueryFailure {
 impl TransportQueryFailure {
     fn description(self) -> &'static str {
         match self {
+            Self::InvalidTimeout => "invalid timeout: must be finite and representable",
             Self::SendTimedOut => "request enqueue timed out",
             Self::ChannelClosed => "query channel is closed",
             Self::ResponseTimedOut => "response timed out",
@@ -252,6 +445,9 @@ fn transport_failure_response(
     operation: &'static str,
     failure: TransportQueryFailure,
 ) -> RpcResponse {
+    if matches!(failure, TransportQueryFailure::InvalidTimeout) {
+        return RpcResponse::Error("invalid timeout: must be finite and representable".into());
+    }
     RpcResponse::Error(format!(
         "transport actor failed {operation}: {}",
         failure.description()
@@ -303,7 +499,15 @@ async fn request_path(
     destination_hash: [u8; 16],
     timeout_secs: Option<f64>,
 ) -> Result<bool, TransportQueryFailure> {
-    let wait = std::time::Duration::from_secs_f64(timeout_secs.unwrap_or(5.0).max(0.1));
+    let seconds = timeout_secs.unwrap_or(5.0);
+    if !seconds.is_finite() {
+        return Err(TransportQueryFailure::InvalidTimeout);
+    }
+    let wait = std::time::Duration::try_from_secs_f64(seconds.max(0.1))
+        .map_err(|_| TransportQueryFailure::InvalidTimeout)?;
+    std::time::Instant::now()
+        .checked_add(wait)
+        .ok_or(TransportQueryFailure::InvalidTimeout)?;
     match tokio::time::timeout(
         TRANSPORT_QUERY_BUDGET,
         transport_tx.send(TransportMessage::RequestPath { destination_hash }),
@@ -342,6 +546,7 @@ async fn request_path(
 async fn process_rpc_request(
     request: RpcRequest,
     transport_tx: &mpsc::Sender<TransportMessage>,
+    ifac: Option<&InterfaceIfacStats>,
 ) -> RpcResponse {
     use rns_transport::messages::{TransportQuery, TransportQueryResponse};
 
@@ -378,41 +583,7 @@ async fn process_rpc_request(
         RpcRequest::GetInterfaceStats => {
             match authoritative_query!(TransportQuery::GetInterfaceStats, "interface stats query") {
                 TransportQueryResponse::InterfaceStats(entries) => {
-                    let rpc_entries = entries
-                        .into_iter()
-                        .map(|e| rpc::InterfaceStatEntry {
-                            id: e.id,
-                            name: e.name,
-                            rx_bytes: e.rx_bytes,
-                            tx_bytes: e.tx_bytes,
-                            rx_rate: e.rx_rate,
-                            tx_rate: e.tx_rate,
-                            online: e.online,
-                            bitrate: e.bitrate,
-                            mtu: e.mtu,
-                            mode: e.mode,
-                            role: e.role,
-                            announce_queue: e.announce_queue,
-                            held_announces: e.held_announces,
-                            incoming_announce_frequency: e.incoming_announce_frequency,
-                            outgoing_announce_frequency: e.outgoing_announce_frequency,
-                            incoming_pr_frequency: e.incoming_pr_frequency,
-                            outgoing_pr_frequency: e.outgoing_pr_frequency,
-                            burst_active: e.burst_active,
-                            burst_activated: e.burst_activated,
-                            pr_burst_active: e.pr_burst_active,
-                            pr_burst_activated: e.pr_burst_activated,
-                            clients: e.clients,
-                            blocked_ips: e.blocked_ips,
-                            announce_rate_target: e.announce_rate_target,
-                            announce_rate_grace: e.announce_rate_grace,
-                            announce_rate_penalty: e.announce_rate_penalty,
-                            announce_cap: e.announce_cap,
-                            ifac_size: e.ifac_size,
-                            tx_drops: e.tx_drops,
-                        })
-                        .collect();
-                    RpcResponse::InterfaceStats(rpc_entries)
+                    RpcResponse::InterfaceStats(stat_entries(entries, ifac))
                 }
                 _ => unexpected_transport_response("interface stats query"),
             }
@@ -719,6 +890,18 @@ fn packet_hash_to_array(hash: &[u8]) -> Option<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn invalid_path_timeout_never_enqueues_network_work() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        for seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            assert!(matches!(
+                super::request_path(&tx, [1; 16], Some(seconds)).await,
+                Err(super::TransportQueryFailure::InvalidTimeout)
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     use super::*;
 
     // These are cross-process compatibility checks, not latency benchmarks.
@@ -843,7 +1026,13 @@ mod tests {
         let shutdown_clone = shutdown.clone();
         let handle = tokio::spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            run_rpc_server_with_listener(listener, rpc_key, tx, shutdown_clone).await
+            run_rpc_server_with_listener(
+                listener,
+                rpc_key,
+                RpcBackend::new(tx, None),
+                shutdown_clone,
+            )
+            .await
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -872,6 +1061,77 @@ mod tests {
         }
 
         shutdown.trigger();
+    }
+
+    /// A transport instance adds its identity, network identity, uptime and
+    /// probe responder to the stats dict (Reticulum.py:1700-1705).
+    #[tokio::test]
+    async fn interface_stats_answer_names_the_transport_instance() {
+        let (actor, tx) = rns_transport::actor::TransportActor::new();
+        tokio::spawn(actor.run());
+        let transport = TransportStatsSource::new(
+            [0x11; 16],
+            Some([0x22; 16]),
+            std::time::Instant::now() - std::time::Duration::from_secs(3),
+        );
+        let backend = RpcBackend::new(tx, None).with_transport(Some(transport.clone()));
+
+        let stats = |encoded: Vec<u8>| -> Vec<(rmpv::Value, rmpv::Value)> {
+            rmpv::decode::read_value(&mut encoded.as_slice())
+                .unwrap()
+                .as_map()
+                .expect("stats dict")
+                .clone()
+        };
+        let field = |stats: &[(rmpv::Value, rmpv::Value)], key: &str| {
+            stats
+                .iter()
+                .find(|(k, _)| k.as_str() == Some(key))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+
+        let before = stats(
+            respond(RpcRequest::GetInterfaceStats, &backend)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            field(&before, "transport_id").as_slice(),
+            Some(&[0x11; 16][..])
+        );
+        assert_eq!(
+            field(&before, "network_id").as_slice(),
+            Some(&[0x22; 16][..])
+        );
+        assert!(field(&before, "transport_uptime").as_f64().unwrap() >= 3.0);
+        assert!(
+            field(&before, "probe_responder").is_nil(),
+            "no probe responder has registered yet"
+        );
+
+        transport.set_probe_responder([0x33; 16]);
+        let after = stats(
+            respond(RpcRequest::GetInterfaceStats, &backend)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            field(&after, "probe_responder").as_slice(),
+            Some(&[0x33; 16][..])
+        );
+
+        let (actor, tx) = rns_transport::actor::TransportActor::new();
+        tokio::spawn(actor.run());
+        let leaf = stats(
+            respond(RpcRequest::GetInterfaceStats, &RpcBackend::new(tx, None))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            !leaf.iter().any(|(k, _)| k.as_str() == Some("transport_id")),
+            "a leaf names no transport instance"
+        );
     }
 
     #[tokio::test]
@@ -1152,7 +1412,7 @@ listener.close()
         tokio::spawn(actor.run());
 
         for req in all_rpc_requests() {
-            let resp = process_rpc_request(req, &tx).await;
+            let resp = process_rpc_request(req, &tx, None).await;
             assert!(
                 !matches!(resp, RpcResponse::Error(_)),
                 "unexpected Error response"
@@ -1173,6 +1433,7 @@ listener.close()
                     timeout_secs: Some(1.0),
                 },
                 &tx,
+                None,
             )
             .await
         });
@@ -1229,7 +1490,13 @@ listener.close()
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let _ = run_rpc_server_with_listener(listener, rpc_key, tx, shutdown).await;
+            let _ = run_rpc_server_with_listener(
+                listener,
+                rpc_key,
+                RpcBackend::new(tx, None),
+                shutdown,
+            )
+            .await;
         });
         port
     }

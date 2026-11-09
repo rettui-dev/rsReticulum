@@ -1,9 +1,13 @@
 use crate::resource::{MAPHASH_LEN, ResourceFlags};
 
-/// Advertisement overhead in bytes (non-hashmap data).
+/// Nominal non-hashmap overhead used by the hashmap-capacity estimator.
+/// Actual MessagePack size depends on field values; use exact control admission
+/// before transmission.
 pub const OVERHEAD: usize = 134;
 
-/// Maximum map-hash entries that fit alongside the advertisement overhead in one MDU.
+/// Estimate map-hash capacity as `(mdu - OVERHEAD) / MAPHASH_LEN`. This does
+/// not check the actual advertisement encoding or encrypted packet length; use
+/// [`crate::resource_control::check_advertisement`] for admission.
 pub fn hashmap_max_len(mdu: usize) -> usize {
     if mdu > OVERHEAD {
         (mdu - OVERHEAD) / MAPHASH_LEN
@@ -48,8 +52,9 @@ pub struct ResourceAdvertisement {
 }
 
 impl ResourceAdvertisement {
-    /// Build an advertisement with no metadata prefix. Equivalent to
-    /// [`Self::with_metadata_size`] with `metadata_size = 0`.
+    /// Build an advertisement with a local metadata-size annotation of zero.
+    /// Equivalent to [`Self::with_metadata_size`] with `metadata_size = 0`; it
+    /// does not clear the caller-supplied `has_metadata` flag.
     // Mirrors the Resource ADV wire fields; grouping these into a builder
     // would hide the packet layout this constructor exists to preserve.
     #[allow(clippy::too_many_arguments)]
@@ -76,9 +81,10 @@ impl ResourceAdvertisement {
         )
     }
 
-    /// Build an advertisement, truncating `map_hashes` to what actually fits in
-    /// the MDU. Callers are expected to send the remaining hashes in a
-    /// subsequent hashmap-update packet.
+    /// Build an advertisement, truncating `map_hashes` using the nominal MDU
+    /// estimate. Send remaining hashes in subsequent hashmap updates. Before
+    /// sending, call [`crate::resource_control::check_advertisement`] to verify
+    /// the actual encoded packet size.
     // Same Resource ADV field set as `new`, plus the local metadata prefix
     // size needed to split payload from metadata after receive.
     #[allow(clippy::too_many_arguments)]
@@ -117,11 +123,25 @@ impl ResourceAdvertisement {
         }
     }
 
-    /// Decode an advertisement produced by [`Self::pack`] or by the Python
-    /// reference implementation.
+    /// Decode an advertisement body after checking that its length fits an
+    /// encrypted Link control packet with a minimum header and base MTU.
+    ///
+    /// This is field decoding, not complete transfer admission. It accepts
+    /// trailing bytes, chooses the first matching map key, and truncates `h`
+    /// and `o` to 32 bytes. The random tag must contain at least four bytes.
+    /// Callers must validate segment counts, lengths, flags and hash-map shape
+    /// before allocating a receiver; see [`crate::resource::InboundResource`].
     pub fn unpack(data: &[u8]) -> Result<Self, String> {
         use rmpv::Value;
 
+        crate::resource_control::check_control_frame(
+            rns_wire::context::PacketContext::ResourceAdv,
+            data.len(),
+            true,
+            rns_wire::constants::HEADER_MINSIZE,
+            rns_wire::constants::MTU,
+        )
+        .map_err(|error| error.to_string())?;
         let value =
             rmpv::decode::read_value(&mut &data[..]).map_err(|e| format!("msgpack decode: {e}"))?;
 
@@ -205,64 +225,29 @@ impl ResourceAdvertisement {
 
     /// Encode as the msgpack map described on the struct docs.
     pub fn pack(&self) -> Vec<u8> {
-        use rmpv::Value;
-
-        let q_val = match &self.request_id {
-            Some(id) => Value::Binary(id.clone()),
-            None => Value::Nil,
-        };
-
-        let pairs: Vec<(Value, Value)> = vec![
-            (
-                Value::String("t".into()),
-                Value::Integer(self.transfer_size.into()),
-            ),
-            (
-                Value::String("d".into()),
-                Value::Integer(self.data_size.into()),
-            ),
-            (
-                Value::String("n".into()),
-                Value::Integer(self.num_parts.into()),
-            ),
-            (
-                Value::String("h".into()),
-                Value::Binary(self.resource_hash.to_vec()),
-            ),
-            (
-                Value::String("r".into()),
-                Value::Binary(self.random_hash.to_vec()),
-            ),
-            (
-                Value::String("o".into()),
-                Value::Binary(self.original_hash.to_vec()),
-            ),
-            (
-                Value::String("i".into()),
-                Value::Integer(self.segment_index.into()),
-            ),
-            (
-                Value::String("l".into()),
-                Value::Integer(self.total_segments.into()),
-            ),
-            (Value::String("q".into()), q_val),
-            (
-                Value::String("f".into()),
-                Value::Integer(self.flags.to_byte().into()),
-            ),
-            (
-                Value::String("m".into()),
-                Value::Binary(self.hashmap.clone()),
-            ),
-        ];
-
-        let value = Value::Map(pairs);
-        let mut buf = Vec::new();
-        rmpv::encode::write_value(&mut buf, &value).expect("msgpack encode should succeed");
-        buf
+        let mut output = Vec::new();
+        self.pack_into(&mut output).expect("Vec messagepack write");
+        output
     }
 
-    /// Split the packed `hashmap` field into fixed-length map-hash entries.
+    /// Write the same wire encoding to either a real buffer or bounded counter.
+    /// Borrowing fields avoids allocating a duplicate hashmap/request-ID tree.
+    pub fn pack_into<W: std::io::Write>(&self, writer: W) -> Result<(), rmp_serde::encode::Error> {
+        serde::Serialize::serialize(
+            &AdvertisementRef(self),
+            &mut rmp_serde::Serializer::new(writer),
+        )
+    }
+
+    pub fn encoded_len(&self) -> Result<usize, crate::resource::ResourceError> {
+        let mut counter = EncodedLength(0);
+        self.pack_into(&mut counter)
+            .map_err(|_| crate::resource::ResourceError::TooLarge)?;
+        Ok(counter.0)
+    }
+
+    /// Split `hashmap` into four-byte entries, dropping any incomplete trailing
+    /// entry. Validate divisibility first when rejecting malformed input.
     pub fn get_map_hashes(&self) -> Vec<[u8; MAPHASH_LEN]> {
         self.hashmap
             .as_chunks::<MAPHASH_LEN>()
@@ -274,6 +259,47 @@ impl ResourceAdvertisement {
                 hash
             })
             .collect()
+    }
+}
+
+struct AdvertisementRef<'a>(&'a ResourceAdvertisement);
+struct BinaryRef<'a>(&'a [u8]);
+impl serde::Serialize for BinaryRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+impl serde::Serialize for AdvertisementRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let a = self.0;
+        let mut map = serializer.serialize_map(Some(11))?;
+        map.serialize_entry("t", &a.transfer_size)?;
+        map.serialize_entry("d", &a.data_size)?;
+        map.serialize_entry("n", &a.num_parts)?;
+        map.serialize_entry("h", &BinaryRef(&a.resource_hash))?;
+        map.serialize_entry("r", &BinaryRef(&a.random_hash))?;
+        map.serialize_entry("o", &BinaryRef(&a.original_hash))?;
+        map.serialize_entry("i", &a.segment_index)?;
+        map.serialize_entry("l", &a.total_segments)?;
+        map.serialize_entry("q", &a.request_id.as_deref().map(BinaryRef))?;
+        map.serialize_entry("f", &a.flags.to_byte())?;
+        map.serialize_entry("m", &BinaryRef(&a.hashmap))?;
+        map.end()
+    }
+}
+/// Counting sink uses the actual serializer, with no transfer-sized scratch.
+struct EncodedLength(usize);
+impl std::io::Write for EncodedLength {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("length overflow"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

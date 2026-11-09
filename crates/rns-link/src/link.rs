@@ -11,7 +11,7 @@ use crate::handshake::{
 };
 use crate::keepalive::KeepaliveState;
 use crate::key_derivation::LinkKeys;
-use crate::mtu_discovery::SignallingData;
+use crate::mtu_discovery::{LinkMtu, SignallingData};
 use crate::request::RequestReceipt;
 
 /// Link lifecycle states.
@@ -25,11 +25,12 @@ pub enum LinkState {
     Active = 0x02,
     /// No inbound traffic for `stale_time`.
     Stale = 0x03,
-    /// Link torn down and keys purged.
+    /// Link torn down and its owned keys purged. External key copies remain
+    /// the responsibility of their owners.
     Closed = 0x04,
 }
 
-/// The local endpoint's immutable role in a Link session.
+/// The local endpoint's role, fixed by construction for a valid Link session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkRole {
     Initiator,
@@ -54,6 +55,11 @@ pub enum PacketProofError {
     #[error("packet proof signature is invalid")]
     InvalidSignature,
 }
+
+/// Local timeout input cannot be represented without overflow.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+#[error("timeout must be finite, nonnegative and representable by this platform")]
+pub struct TimeoutError;
 
 /// Reason for link closure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +108,8 @@ pub enum OutboundResourceState {
     Failed,
 }
 
-/// The result of a `request()` call indicating how the request should be sent.
+/// Size classification returned by [`Link::classify_request`].
+/// The contained bytes remain plaintext and have not been sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestSendMode {
     /// Request fits in a single packet (data size <= MDU).
@@ -150,7 +157,10 @@ fn peer_reported_rtt(secs: f64) -> Option<Duration> {
 /// An encrypted bidirectional tunnel between two peers.
 ///
 /// The state machine is driven by `tick()` calls from the owning actor/runtime;
-/// there is no internal watchdog thread.
+/// there is no internal watchdog thread. It uses `std::time::Instant` for
+/// state deadlines. The owner handles transport, peer-key trust, callback
+/// dispatch and packet-size admission. Keep public role, ID, mode and budget
+/// fields consistent with construction; changing them does not renegotiate a Link.
 pub struct Link {
     /// Truncated SHA-256 of the request's hashable part.
     pub link_id: [u8; 16],
@@ -160,6 +170,8 @@ pub struct Link {
     pub teardown_reason: Option<CloseReason>,
     pub is_initiator: bool,
     pub mode: u8,
+    offered_mode: u8,
+    offered_mtu: LinkMtu,
 
     ephemeral_keys: Option<EphemeralKeys>,
     peer_x25519_pub: Option<[u8; 32]>,
@@ -217,24 +229,29 @@ pub struct Link {
     pub rssi: Option<f64>,
     /// Signal-to-noise ratio in dB.
     pub snr: Option<f64>,
-    /// Link quality indicator in `[0.0, 1.0]`.
+    /// Caller/interface-supplied quality value. Stored without normalization
+    /// or clamping; its scale depends on the source interface.
     pub q: Option<f64>,
     track_phy_stats: bool,
 
     pub has_channel: bool,
 
     pub packet_callback: Option<PacketCallback>,
-    /// Called when a resource transfer begins; returns `true` to accept.
+    /// Stored acceptance callback for an owner that dispatches it. Link itself
+    /// does not invoke this callback; [`Self::should_accept_resource`] returns
+    /// the configured strategy without calling it.
     pub resource_callback: Option<ResourceCallback>,
     pub remote_identified_callback: Option<RemoteIdentifiedCallback>,
-    /// Fires when the link transitions to `Active`.
+    /// Stored activation callback. The owner dispatches it; state transitions
+    /// in this type do not invoke Link lifecycle callbacks themselves.
     pub link_established_callback: Option<LinkCallback>,
     pub link_closed_callback: Option<LinkCallback>,
 }
 
 /// Callback for decrypted link-packet payloads.
 pub type PacketCallback = Box<dyn Fn(&[u8]) + Send + Sync>;
-/// Callback for accepting or rejecting an incoming resource transfer.
+/// Owner-dispatched Resource acceptance callback. Its boolean input is supplied
+/// by that owner; `true` as the return value means acceptance.
 pub type ResourceCallback = Box<dyn Fn(bool) -> bool + Send + Sync>;
 /// Callback fired after the remote peer identifies on the link.
 pub type RemoteIdentifiedCallback = Box<dyn Fn(&Link, &[u8; 64]) + Send + Sync>;
@@ -274,6 +291,8 @@ impl Link {
             teardown_reason: None,
             is_initiator: true,
             mode: DEFAULT_MODE,
+            offered_mode: DEFAULT_MODE,
+            offered_mtu: LinkMtu::BASE,
             ephemeral_keys: Some(ephemeral_keys),
             peer_x25519_pub: None,
             peer_packet_proof_key: None,
@@ -320,14 +339,32 @@ impl Link {
     }
 
     /// Extend the establishment timeout, typically by the transport's first-hop RTT.
+    #[deprecated(note = "use try_extend_establishment_timeout to report invalid input")]
     pub fn extend_establishment_timeout(&mut self, additional_secs: f64) {
-        self.establishment_timeout += Duration::from_secs_f64(additional_secs);
+        let _ = self.try_extend_establishment_timeout(additional_secs);
+    }
+
+    pub fn try_extend_establishment_timeout(
+        &mut self,
+        additional_secs: f64,
+    ) -> Result<(), TimeoutError> {
+        let additional = Duration::try_from_secs_f64(additional_secs).map_err(|_| TimeoutError)?;
+        let timeout = self
+            .establishment_timeout
+            .checked_add(additional)
+            .ok_or(TimeoutError)?;
+        self.request_time.checked_add(timeout).ok_or(TimeoutError)?;
+        self.establishment_timeout = timeout;
+        Ok(())
     }
 
     /// Handle a received link proof (initiator side, Message 2).
     ///
     /// Verifies the signature, runs ECDH, derives session keys, and returns the
     /// encrypted RTT measurement (Message 3) to hand back to the responder.
+    /// The caller must supply the authenticated destination identity key and
+    /// its matching Ed25519 public bytes. Success activates the local initiator;
+    /// it does not transmit the RTT payload or dispatch lifecycle callbacks.
     pub fn validate_proof(
         &mut self,
         proof_data: &[u8],
@@ -338,90 +375,68 @@ impl Link {
             return Err(HandshakeError::InvalidSignature);
         }
 
-        // LRPROOF is unauthenticated until its signature validates. Reject a
-        // mismatched mode without mutating the pending Link, otherwise any
-        // party that learns the link id could cancel establishment before the
-        // legitimate proof arrives.
-        if proof_data.len() > 96 {
-            let proof_mode = (proof_data[96] & MODE_BYTEMASK as u8) >> 5;
-            if proof_mode != self.mode {
-                return Err(HandshakeError::InvalidSignature);
-            }
+        let checked = rns_wire::link_signalling::parse_proof_signalling(proof_data)?;
+        if checked.mode != self.offered_mode {
+            return Err(HandshakeError::InvalidSignature);
         }
-
+        if !ENABLED_MODES.contains(&checked.mode) {
+            return Err(HandshakeError::UnsupportedMode(checked.mode));
+        }
+        if checked.mtu > self.offered_mtu {
+            return Err(rns_wire::link_signalling::LinkSignallingError::InvalidMtu(
+                checked.mtu.get(),
+            )
+            .into());
+        }
+        let mdu = checked.mtu.checked_mdu()?;
         let proof = LinkProofData::unpack(proof_data)?;
-
-        if proof.signalling.mode != self.mode {
+        // Authenticate the original trailer, including zero or exact absence.
+        // Normalizing metadata must never change bytes covered by the signature.
+        let mut signed = Vec::with_capacity(83);
+        signed.extend_from_slice(&self.link_id);
+        signed.extend_from_slice(&proof.responder_x25519_pub);
+        signed.extend_from_slice(identity_ed25519_pub_bytes);
+        signed.extend_from_slice(&proof_data[96..]);
+        if identity_verify_key
+            .verify(&signed, &proof.signature)
+            .is_err()
+        {
             return Err(HandshakeError::InvalidSignature);
         }
-
-        // Verify the signature before deriving session keys so we never hold keys
-        // tied to an unvalidated proof, even transiently. Invalid proofs leave
-        // the initiator Pending so another interface can still deliver the
-        // authentic proof before the establishment timeout.
-        if !proof.validate(
-            identity_verify_key,
-            &self.link_id,
-            identity_ed25519_pub_bytes,
-        ) {
-            return Err(HandshakeError::InvalidSignature);
-        }
-
-        self.establishment_cost += proof_data.len();
-
-        self.peer_x25519_pub = Some(proof.responder_x25519_pub);
-        self.peer_packet_proof_key = Some(*identity_ed25519_pub_bytes);
-
         let ephemeral = self
             .ephemeral_keys
             .as_ref()
             .ok_or(HandshakeError::InvalidSignature)?;
-
         let keys = perform_handshake(
             &ephemeral.x25519_prv,
             &proof.responder_x25519_pub,
             &self.link_id,
-            self.mode,
+            checked.mode,
         )?;
-
-        self.session_keys = Some(keys);
-        self.state = LinkState::Handshake;
-        tracing::debug!(link_id = ?self.link_id, "link state -> Handshake (initiator)");
-
         let rtt = self.request_time.elapsed();
+        let mut rtt_bytes = Vec::new();
+        rmpv::encode::write_value(&mut rtt_bytes, &rmpv::Value::F64(rtt.as_secs_f64()))
+            .map_err(|_| HandshakeError::InvalidSignature)?;
+        let encrypted_rtt =
+            link_encrypt(&keys, &rtt_bytes).map_err(|_| HandshakeError::InvalidSignature)?;
+        // All fallible validation/crypto work completes before pending state,
+        // key ownership, timing or accounting is changed.
+        self.establishment_cost = self.establishment_cost.saturating_add(proof_data.len());
+        self.peer_x25519_pub = Some(proof.responder_x25519_pub);
+        self.peer_packet_proof_key = Some(*identity_ed25519_pub_bytes);
+        self.session_keys = Some(keys);
+        self.mode = checked.mode;
+        self.mtu = checked.mtu.get();
+        self.mdu = mdu;
         self.rtt = Some(rtt);
-
         self.state = LinkState::Active;
         self.activated_at = Some(Instant::now());
-        tracing::debug!(
-            link_id = ?self.link_id,
-            rtt_ms = rtt.as_millis() as u64,
-            "link state -> Active (initiator)"
-        );
-
-        // Seed the keepalive baseline so stale detection starts from activation.
         self.keepalive.mark_activated();
-
-        let rtt_secs_val = rtt.as_secs_f64();
-        if rtt_secs_val > 0.0 && self.establishment_cost > 0 {
-            self.establishment_rate = Some(self.establishment_cost as f64 / rtt_secs_val);
-        }
-
         self.keepalive.update_from_rtt(rtt);
-
-        if proof.signalling.mtu > 0 {
-            self.mtu = self.mtu.min(proof.signalling.mtu);
+        if rtt.as_secs_f64() > 0.0 {
+            self.establishment_rate = Some(self.establishment_cost as f64 / rtt.as_secs_f64());
         }
-        self.update_mdu();
-
-        // RTT is carried as a msgpack f64 so both ends see the same encoding.
-        let rtt_secs = rtt.as_secs_f64();
-        let mut rtt_bytes = Vec::new();
-        rmpv::encode::write_value(&mut rtt_bytes, &rmpv::Value::F64(rtt_secs))
-            .map_err(|_| HandshakeError::InvalidSignature)?;
-        let encrypted_rtt = self
-            .encrypt(&rtt_bytes)
-            .map_err(|_| HandshakeError::InvalidSignature)?;
+        tracing::debug!(link_id = ?self.link_id, rtt_ms = rtt.as_millis() as u64, "link state -> Active (initiator)");
 
         Ok(encrypted_rtt)
     }
@@ -491,10 +506,14 @@ impl Link {
         let request = LinkRequestData::unpack(request_data)?;
         let link_id = compute_link_id(&destination_hash, request_data);
 
-        if request.signalling.mode != MODE_AES128_CBC && request.signalling.mode != MODE_AES256_CBC
-        {
+        if !ENABLED_MODES.contains(&request.signalling.mode) {
             return Err(HandshakeError::UnsupportedMode(request.signalling.mode));
         }
+        // Current host endpoints are deliberately base-only; transit upgrade
+        // support does not imply high-MTU Resource support at an endpoint.
+        let offered = LinkMtu::try_from_signal(Some(request.signalling.mtu))?;
+        let accepted_mtu = offered.min(LinkMtu::BASE);
+        let accepted_mdu = accepted_mtu.checked_mdu()?;
 
         let responder_keys = EphemeralKeys::generate();
 
@@ -507,8 +526,7 @@ impl Link {
 
         // The proof binds the link to the responder's long-term identity key, not
         // its ephemeral one — that's what lets the initiator authenticate us.
-        let signalling =
-            SignallingData::new(request.signalling.mode, rns_wire::constants::MTU as u32);
+        let signalling = SignallingData::try_new(request.signalling.mode, accepted_mtu.get())?;
         let responder_x25519_pub = responder_keys.x25519_pub.to_bytes();
         let sig_bytes = signalling.pack();
         let mut signed_data = Vec::with_capacity(16 + 32 + 32 + 3);
@@ -535,6 +553,8 @@ impl Link {
             teardown_reason: None,
             is_initiator: false,
             mode: request.signalling.mode,
+            offered_mode: request.signalling.mode,
+            offered_mtu: accepted_mtu,
             ephemeral_keys: Some(responder_keys),
             peer_x25519_pub: Some(request.peer_x25519_pub),
             peer_packet_proof_key: Some(request.peer_ed25519_pub),
@@ -547,8 +567,8 @@ impl Link {
             activated_at: None,
             stale_since: None,
             keepalive: KeepaliveState::new(false),
-            mtu: request.signalling.mtu.min(rns_wire::constants::MTU as u32),
-            mdu: rns_wire::constants::LINK_MDU,
+            mtu: accepted_mtu.get(),
+            mdu: accepted_mdu,
             resource_strategy: ResourceStrategy::default(),
             pending_requests: Vec::new(),
             incoming_resources: Vec::new(),
@@ -588,6 +608,7 @@ impl Link {
             return Err(HandshakeError::InvalidSignature);
         }
 
+        let mdu = LinkMtu::try_from_signal(Some(self.mtu))?.checked_mdu()?;
         self.establishment_cost += encrypted_data.len();
 
         let plaintext = self
@@ -607,7 +628,7 @@ impl Link {
         self.state = LinkState::Active;
         self.activated_at = Some(Instant::now());
         self.keepalive.mark_activated();
-        self.update_mdu();
+        self.mdu = mdu;
         tracing::debug!(link_id = ?self.link_id, "link state -> Active (responder)");
 
         if let Some(rtt) = self.rtt {
@@ -620,7 +641,9 @@ impl Link {
         Ok(())
     }
 
-    /// AES-CBC encrypt with the initiator-to-responder session key.
+    /// AES-CBC encrypt with the shared bidirectional session keys.
+    /// Requires keys, but does not check active state, enforce the MDU, send a
+    /// packet, or update traffic counters.
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, LinkCryptoError> {
         let keys = self
             .session_keys
@@ -640,7 +663,7 @@ impl Link {
 
     /// Build a LINKIDENTIFY payload that reveals the initiator's identity.
     ///
-    /// Wire format (after encryption): `public_key(64) || signature(64)`, where
+    /// Plaintext before encryption: `public_key(64) || signature(64)`, where
     /// the signature covers `link_id(16) || public_key(64)`. Send with context
     /// LINKIDENTIFY (0xFB).
     pub fn identify(
@@ -694,11 +717,22 @@ impl Link {
     }
 
     /// Verify a received LINKIDENTIFY and record the remote identity key.
+    ///
+    /// As in Python's `Link.receive`, only a responder accepts it, from the
+    /// handshake on: the initiator turns Active on the proof and may identify
+    /// before its RTT packet arrives. The first valid identity is retained;
+    /// subsequent valid identifications return the existing key. The owner
+    /// handles callbacks and any application admission policy.
     pub fn handle_identification(
         &mut self,
         encrypted_data: &[u8],
     ) -> Result<[u8; 64], LinkCryptoError> {
-        if self.state != LinkState::Active {
+        if self.role() != LinkRole::Responder
+            || !matches!(
+                self.state,
+                LinkState::Handshake | LinkState::Active | LinkState::Stale
+            )
+        {
             return Err(LinkCryptoError::DecryptionFailed);
         }
 
@@ -751,8 +785,10 @@ impl Link {
     /// Build a REQUEST payload and return `(encrypted, request_id)`.
     ///
     /// Plaintext is msgpack `[timestamp_f64, sha256_trunc(path), data]`. Send with
-    /// context REQUEST (0x09); the returned `request_id` matches what the remote
-    /// side will compute.
+    /// context REQUEST (0x09). The initial ID hashes the plaintext body. For an
+    /// inline packet, the owner must replace it with that packet's truncated
+    /// hash via [`Self::update_pending_request_id`]. Resource requests retain
+    /// the body hash. This method does not enforce the MDU or send data.
     pub fn request(
         &mut self,
         path: &str,
@@ -773,6 +809,10 @@ impl Link {
     ///
     /// Packet-sized callers encrypt the returned body directly. Bodies larger
     /// than the Link MDU are passed to Resource with the returned request ID.
+    /// A complete MessagePack value in `data` is embedded as that value; other
+    /// bytes become a binary field. `None` becomes nil. Inline packet callers
+    /// replace the initial body-hash ID after packing the packet, as described
+    /// on [`Self::request`].
     pub fn prepare_request(
         &mut self,
         path: &str,
@@ -909,7 +949,9 @@ impl Link {
         }
     }
 
-    /// Decrypt and parse a REQUEST packet into `(request_id, path_hash, timestamp, data)`.
+    /// Decrypt and parse a REQUEST body into `(request_id, path_hash, timestamp, data)`.
+    /// The returned ID hashes the plaintext body; an inline-packet dispatcher
+    /// uses the received packet's truncated hash as the actual request ID.
     pub fn handle_request(
         &self,
         encrypted_data: &[u8],
@@ -922,7 +964,10 @@ impl Link {
     ///
     /// Packet requests use [`Self::handle_request`]. Request Resources are
     /// decrypted by the Resource transfer before reaching the Link runtime,
-    /// so they use this parser directly.
+    /// so they use this parser directly. This parser checks the first three
+    /// array fields but accepts additional fields and trailing bytes; it does
+    /// not authorize a handler or validate timestamp freshness. Binary/string
+    /// payloads become raw bytes; other MessagePack values are re-encoded.
     pub fn parse_request(plaintext: &[u8]) -> Result<ParsedRequestData, LinkCryptoError> {
         // request_id = SHA-256(packed_request)[:16]
         let request_id = truncated_hash(plaintext);
@@ -965,7 +1010,8 @@ impl Link {
     }
 
     /// Build plaintext msgpack `[request_id, response_data]` for a Link
-    /// response packet or response resource.
+    /// response packet or response resource. A complete MessagePack value in
+    /// `response_data` is embedded as that value; other bytes become binary.
     pub fn pack_response(
         request_id: &[u8; 16],
         response_data: &[u8],
@@ -982,7 +1028,9 @@ impl Link {
     }
 
     /// Decrypt a RESPONSE payload, deliver it to the matching receipt, and return
-    /// `(request_id, response_data)`.
+    /// `(request_id, response_data)`. A well-formed response is returned even
+    /// when no pending receipt matches; successful parsing is not proof that a
+    /// request was completed.
     pub fn handle_response(
         &mut self,
         encrypted_data: &[u8],
@@ -1006,7 +1054,9 @@ impl Link {
     }
 
     /// Parse plaintext MsgPack `[request_id, response_data]` without mutating
-    /// pending request state.
+    /// pending request state. Checks the first two array fields, accepts extra
+    /// fields and trailing bytes, and applies the same payload-byte conversion
+    /// as [`Self::parse_request`].
     pub fn parse_response_plaintext(
         plaintext: &[u8],
     ) -> Result<([u8; 16], Vec<u8>), LinkCryptoError> {
@@ -1085,7 +1135,8 @@ impl Link {
         self.encrypt(&rtt_bytes)
     }
 
-    /// Return this endpoint's immutable Link role.
+    /// Return the role selected by `is_initiator`. The owner must not change
+    /// that field during a session.
     pub fn role(&self) -> LinkRole {
         if self.is_initiator {
             LinkRole::Initiator
@@ -1348,7 +1399,8 @@ impl Link {
         }
     }
 
-    /// Current PHY measurements as `(rssi, snr, q)`.
+    /// Current PHY measurements as `(rssi, snr, q)`. Returns three `None` values
+    /// when tracking is disabled, even if forced measurements were stored.
     pub fn phy_stats(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         let stats = self.phy_stats_snapshot();
         (stats.rssi, stats.snr, stats.q)
@@ -1378,7 +1430,8 @@ impl Link {
         self.track_phy_stats.then_some(self.q).flatten()
     }
 
-    /// Clone of the session keys, for handing to a Channel or Resource.
+    /// Clone the session keys for a Channel or Resource. Closing this Link
+    /// drops its own keys, not copies already returned to callers.
     pub fn session_keys(&self) -> Option<LinkKeys> {
         self.session_keys.clone()
     }
@@ -1568,7 +1621,8 @@ impl Link {
         self.packet_callback = Some(Box::new(cb));
     }
 
-    /// Install a callback invoked for each inbound resource; return `true` to accept.
+    /// Store a Resource acceptance callback for the owner to dispatch. This
+    /// setter does not connect it to a runtime or invoke it automatically.
     pub fn set_resource_callback(&mut self, cb: impl Fn(bool) -> bool + Send + Sync + 'static) {
         self.resource_callback = Some(Box::new(cb));
     }
@@ -1586,21 +1640,6 @@ impl Link {
 
     pub fn set_link_closed_callback(&mut self, cb: impl Fn(&Link) + Send + Sync + 'static) {
         self.link_closed_callback = Some(Box::new(cb));
-    }
-
-    /// Recompute MDU from the current MTU.
-    ///
-    /// MDU = `floor((mtu - header - token) / AES block) * AES block - 1`; the
-    /// trailing `-1` reserves room for PKCS7 padding worst case.
-    fn update_mdu(&mut self) {
-        let mtu = self.mtu as usize;
-        let overhead =
-            1 + rns_wire::constants::HEADER_MINSIZE + rns_wire::constants::TOKEN_OVERHEAD;
-        if mtu > overhead {
-            self.mdu = ((mtu - overhead) / rns_wire::constants::AES128_BLOCKSIZE)
-                * rns_wire::constants::AES128_BLOCKSIZE
-                - 1;
-        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -1733,7 +1772,8 @@ impl Link {
         }
     }
 
-    /// Whether the link can accept a new outbound resource.
+    /// Whether the tracked outbound Resource states allow another transfer.
+    /// The owner must separately check Link state and admission limits.
     ///
     /// Allows new transfers not just when the queue is empty but also when all
     /// existing transfers have finished sending data and are only waiting on the
@@ -1763,6 +1803,7 @@ impl Link {
     }
 
     /// Default request timeout: `rtt * TRAFFIC_TIMEOUT_FACTOR + 1.125 * RESPONSE_MAX_GRACE_TIME`.
+    /// Uses a one-second RTT when none has been measured.
     pub fn default_request_timeout(&self) -> Duration {
         self.rtt
             .unwrap_or(Duration::from_secs(1))
@@ -1950,39 +1991,116 @@ mod tests {
     }
 
     #[test]
-    fn test_responder_accepts_python_inbound_modes() {
-        let dest_hash = [0xA2; 16];
-        let identity_key = Ed25519PrivateKey::generate();
-        let (mut request_link, request_data) = Link::new_initiator(dest_hash, 1);
-
-        let mut aes128_request = request_data.clone();
-        aes128_request[64] = MODE_AES128_CBC << 5;
-        let (responder, proof) =
-            Link::new_responder(&aes128_request, &identity_key, dest_hash, 1).unwrap();
-        assert_eq!(responder.mode, MODE_AES128_CBC);
+    fn responder_mtu_boundary_matrix_is_base_only_and_never_wraps() {
+        let identity = Ed25519PrivateKey::generate();
+        let (_, request) = Link::new_initiator([5; 16], 1);
+        for mtu in 1..500 {
+            let mut candidate = request.clone();
+            candidate[64..].copy_from_slice(&SignallingData::new(DEFAULT_MODE, mtu).pack());
+            assert!(
+                Link::new_responder(&candidate, &identity, [5; 16], 1).is_err(),
+                "mtu {mtu}"
+            );
+        }
+        for mtu in [0, 500, 501, MTU_BYTEMASK] {
+            let mut candidate = request.clone();
+            candidate[64..].copy_from_slice(&SignallingData::new(DEFAULT_MODE, mtu).pack());
+            let (responder, proof) =
+                Link::new_responder(&candidate, &identity, [5; 16], 1).unwrap();
+            assert_eq!(responder.mtu, 500);
+            assert_eq!(responder.mdu, rns_wire::constants::LINK_MDU);
+            assert_eq!(LinkProofData::unpack(&proof).unwrap().signalling.mtu, 500);
+        }
         assert_eq!(
-            LinkProofData::unpack(&proof).unwrap().signalling.mode,
-            MODE_AES128_CBC
+            Link::new_responder(&request[..64], &identity, [5; 16], 1)
+                .unwrap()
+                .0
+                .mtu,
+            500
         );
+    }
 
-        let identity_pub = identity_key.public_key();
+    #[test]
+    fn initiator_bad_mtu_proof_never_mutates_pending_owner() {
+        let identity = Ed25519PrivateKey::generate();
+        let public = identity.public_key();
+        let (mut initiator, request) = Link::new_initiator([6; 16], 1);
+        let (_responder, good) = Link::new_responder(&request, &identity, [6; 16], 1).unwrap();
+        let parsed = LinkProofData::unpack(&good).unwrap();
+        let cost = initiator.establishment_cost;
+        for mtu in (1..500).chain([501, MTU_BYTEMASK]) {
+            let invalid = LinkProofData::create(
+                &identity,
+                &parsed.responder_x25519_pub,
+                &public.to_bytes(),
+                &initiator.link_id,
+                SignallingData::new(DEFAULT_MODE, mtu),
+            )
+            .pack();
+            assert!(
+                initiator
+                    .validate_proof(&invalid, &public, &public.to_bytes())
+                    .is_err(),
+                "mtu {mtu}"
+            );
+            assert_eq!(initiator.state, LinkState::Pending);
+            assert!(!initiator.has_keys());
+            assert_eq!(initiator.establishment_cost, cost);
+            assert_eq!(initiator.mtu, 500);
+            assert_eq!(initiator.mdu, rns_wire::constants::LINK_MDU);
+        }
         assert!(
-            request_link
-                .validate_proof(&proof, &identity_pub, &identity_pub.to_bytes())
-                .is_err(),
-            "initiator requested AES256 and must reject an AES128 proof"
+            initiator
+                .validate_proof(&good, &public, &public.to_bytes())
+                .is_ok()
         );
-        assert_eq!(request_link.state, LinkState::Pending);
+    }
 
-        let mut unsupported_request = request_data;
-        unsupported_request[64] = MODE_AES256_GCM << 5;
-        assert!(
-            matches!(
-                Link::new_responder(&unsupported_request, &identity_key, dest_hash, 1),
-                Err(HandshakeError::UnsupportedMode(mode)) if mode == MODE_AES256_GCM
-            ),
-            "Python raises for unsupported inbound mode 2"
-        );
+    #[test]
+    fn legacy_and_zero_proofs_authenticate_original_bytes_then_normalize() {
+        let identity = Ed25519PrivateKey::generate();
+        let public = identity.public_key();
+        for legacy in [false, true] {
+            let (mut initiator, request) = Link::new_initiator([7; 16], 1);
+            let (_, proof) = Link::new_responder(&request, &identity, [7; 16], 1).unwrap();
+            let parsed = LinkProofData::unpack(&proof).unwrap();
+            let mut signed = Vec::new();
+            signed.extend_from_slice(&initiator.link_id);
+            signed.extend_from_slice(&parsed.responder_x25519_pub);
+            signed.extend_from_slice(&public.to_bytes());
+            let signalling = SignallingData::new(DEFAULT_MODE, 0).pack();
+            if !legacy {
+                signed.extend_from_slice(&signalling);
+            }
+            let mut wire = identity.sign(&signed).to_vec();
+            wire.extend_from_slice(&parsed.responder_x25519_pub);
+            if !legacy {
+                wire.extend_from_slice(&signalling);
+            }
+            initiator
+                .validate_proof(&wire, &public, &public.to_bytes())
+                .unwrap();
+            assert_eq!(initiator.mtu, 500);
+            assert_eq!(initiator.mdu, rns_wire::constants::LINK_MDU);
+        }
+    }
+
+    #[test]
+    fn responder_rejects_disabled_modes() {
+        let identity = Ed25519PrivateKey::generate();
+        let (_, request) = Link::new_initiator([0xA2; 16], 1);
+        for mode in 0..=7 {
+            let mut candidate = request.clone();
+            candidate[64..].copy_from_slice(&SignallingData::new(mode, 500).pack());
+            let result = Link::new_responder(&candidate, &identity, [0xA2; 16], 1);
+            if ENABLED_MODES.contains(&mode) {
+                assert!(result.is_ok());
+            } else {
+                assert!(
+                    matches!(result,Err(HandshakeError::UnsupportedMode(value)) if value==mode)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1998,6 +2116,19 @@ mod tests {
         let result = initiator.validate_proof(&proof_data, &identity_pub, &identity_pub.to_bytes());
         assert!(matches!(result, Err(HandshakeError::InvalidSignature)));
         assert_eq!(initiator.state, LinkState::Pending);
+    }
+
+    #[test]
+    fn establishment_extension_rejects_invalid_without_mutation() {
+        let (mut link, _) = Link::new_initiator([3; 16], 1);
+        let initial = link.establishment_timeout;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+            assert!(link.try_extend_establishment_timeout(bad).is_err());
+            assert_eq!(link.establishment_timeout, initial);
+        }
+        link.try_extend_establishment_timeout(0.0).unwrap();
+        link.try_extend_establishment_timeout(2.0).unwrap();
+        assert_eq!(link.establishment_timeout, initial + Duration::from_secs(2));
     }
 
     #[test]
@@ -2477,6 +2608,51 @@ mod tests {
         let returned = responder.handle_identification(&second_data).unwrap();
         assert_eq!(returned, first_pub);
         assert_eq!(responder.remote_identity().unwrap(), &first_pub);
+    }
+
+    #[test]
+    fn test_identify_before_rtt_is_accepted() {
+        // Python's initiator turns Active on the proof, so its LINKIDENTIFY can
+        // reach a responder still waiting for the RTT packet.
+        let dest_hash = [0xAB; 16];
+        let identity_key = Ed25519PrivateKey::generate();
+        let identity_pub = identity_key.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(dest_hash, 1);
+        let (mut responder, proof_data) =
+            Link::new_responder(&request_data, &identity_key, dest_hash, 1).unwrap();
+        let rtt_data = initiator
+            .validate_proof(&proof_data, &identity_pub, &identity_pub.to_bytes())
+            .unwrap();
+        assert_eq!(responder.state, LinkState::Handshake);
+
+        let client = Ed25519PrivateKey::generate();
+        let mut client_pub = [0u8; 64];
+        client_pub[..32].copy_from_slice(&[0x11; 32]);
+        client_pub[32..].copy_from_slice(&client.public_key().to_bytes());
+        let identify_data = initiator.identify(&client_pub, &client).unwrap();
+
+        assert_eq!(
+            responder.handle_identification(&identify_data).unwrap(),
+            client_pub
+        );
+        responder.receive_rtt_packet(&rtt_data).unwrap();
+        assert_eq!(responder.state, LinkState::Active);
+        assert_eq!(responder.remote_identity(), Some(&client_pub));
+    }
+
+    #[test]
+    fn test_initiator_rejects_identification() {
+        // Only the responder learns a remote identity from LINKIDENTIFY.
+        let (mut initiator, _responder, _) = make_active_link();
+        let before = initiator.remote_identity().copied();
+        let peer = Ed25519PrivateKey::generate();
+        let mut peer_pub = [0u8; 64];
+        peer_pub[32..].copy_from_slice(&peer.public_key().to_bytes());
+        let identify_data = initiator.identify(&peer_pub, &peer).unwrap();
+
+        assert!(initiator.handle_identification(&identify_data).is_err());
+        assert!(!initiator.identified);
+        assert_eq!(initiator.remote_identity().copied(), before);
     }
 
     #[test]

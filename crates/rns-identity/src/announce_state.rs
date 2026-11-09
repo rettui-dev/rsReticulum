@@ -64,14 +64,15 @@ impl RatchetControlState {
         }
     }
 
-    /// Rotation is due only when a persisted age exists and the wall clock has
+    /// Rotation is due only when an age anchor exists and the wall clock has
     /// advanced by the full interval. Clock rollback never looks elapsed.
     pub fn rotation_due(&self, wall_now: u64, interval_secs: u64) -> bool {
         self.last_rotation_wall
             .is_some_and(|last| wall_now >= last && wall_now.saturating_sub(last) >= interval_secs)
     }
 
-    /// Return a cloned candidate recording a successful rotation.
+    /// Return a cloned candidate recording the supplied rotation time.
+    /// The caller performs the rotation and persists the candidate.
     pub fn with_rotation_at(&self, wall_now: u64) -> Self {
         let mut candidate = self.clone();
         candidate.last_rotation_wall = Some(wall_now);
@@ -100,6 +101,22 @@ impl RatchetControlState {
 
     /// Persist this state as a signed, bounded MessagePack envelope.
     pub fn save_verified(&self, path: &Path, identity: &Identity) -> std::io::Result<()> {
+        self.save_verified_impl(path, identity, false)
+    }
+
+    /// Persist announce ordering through [`persistence::durable_write`].
+    /// The caller must wait for success before releasing the corresponding
+    /// wire bytes and must handle the storage limits documented by that helper.
+    pub fn save_verified_durable(&self, path: &Path, identity: &Identity) -> std::io::Result<()> {
+        self.save_verified_impl(path, identity, true)
+    }
+
+    fn save_verified_impl(
+        &self,
+        path: &Path,
+        identity: &Identity,
+        durable: bool,
+    ) -> std::io::Result<()> {
         if identity.hash != self.identity_hash {
             return Err(invalid_data("control state identity binding mismatch"));
         }
@@ -131,7 +148,13 @@ impl RatchetControlState {
         if encoded.len() > CONTROL_STATE_MAX_BYTES {
             return Err(invalid_data("ratchet control state exceeds size limit"));
         }
-        persistence::atomic_write(path, &encoded)
+        if durable {
+            persistence::durable_write(path, &encoded)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        } else {
+            persistence::atomic_write(path, &encoded)
+        }
     }
 
     /// Load and verify state for exactly `identity` and `destination_hash`.

@@ -1,6 +1,8 @@
-//! Shared-instance IPC. Unix domain sockets where available, TCP on
-//! 127.0.0.1 as fallback. HDLC-framed.
+//! Shared-instance IPC with HDLC framing. Uses Unix domain sockets on Unix
+//! and TCP on non-Unix platforms. TCP defaults to loopback; a `tcp://` value
+//! in `socket_path` overrides that endpoint.
 
+use rns_transport::messages::{InterfaceOwner, InterfacePacketCapacity, InterfaceTransportSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -16,10 +18,12 @@ use rns_transport::messages::{InboundPacket, TransportMessage};
 
 pub const LOCAL_MTU: u32 = 262_144;
 
-/// Default filesystem socket path for non-Linux fallback use.
+/// Default filesystem socket path for local IPC.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/rns_reticulum.sock";
 
-/// On Android `/tmp` isn't writable; falls back to caller's data directory.
+/// Return `data_dir/cache/rns_reticulum.sock` on Android when `data_dir` is
+/// provided; otherwise return [`DEFAULT_SOCKET_PATH`]. This helper creates no
+/// directories and does not check whether the returned path is writable.
 pub fn socket_path(data_dir: Option<&std::path::Path>) -> std::path::PathBuf {
     if cfg!(target_os = "android")
         && let Some(dir) = data_dir
@@ -32,16 +36,6 @@ pub fn socket_path(data_dir: Option<&std::path::Path>) -> std::path::PathBuf {
 pub const FALLBACK_TCP_PORT: u16 = 37428;
 #[cfg(unix)]
 const LOCAL_RECONNECT_WAIT_SECS: u64 = 8;
-
-#[cfg(all(unix, not(test)))]
-fn local_reconnect_wait() -> std::time::Duration {
-    std::time::Duration::from_secs(LOCAL_RECONNECT_WAIT_SECS)
-}
-
-#[cfg(all(unix, test))]
-fn local_reconnect_wait() -> std::time::Duration {
-    std::time::Duration::from_millis(50)
-}
 
 pub fn socket_path_for(instance_name: &str) -> String {
     format!("/tmp/rns_{}.sock", instance_name)
@@ -71,7 +65,8 @@ fn display_socket_path(path: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct LocalServerConfig {
-    /// Unix socket path (ignored on non-Unix).
+    /// Unix socket path. On non-Unix platforms, a nonempty `tcp://host:port`
+    /// value selects the TCP endpoint; other values use the loopback default.
     pub socket_path: String,
     pub name: String,
 }
@@ -103,7 +98,7 @@ impl Default for LocalClientConfig {
 async fn local_read_loop<R: AsyncReadExt + Unpin>(
     mut reader: R,
     interface_id: InterfaceId,
-    transport_tx: mpsc::Sender<TransportMessage>,
+    transport_tx: InterfaceTransportSender,
     online: Arc<AtomicBool>,
     rxb: Arc<AtomicU64>,
 ) {
@@ -178,7 +173,7 @@ async fn run_local_client_connection<R, W>(
     mut writer: W,
     rx: &mut mpsc::Receiver<Bytes>,
     interface_id: InterfaceId,
-    transport_tx: &mpsc::Sender<TransportMessage>,
+    transport_tx: &InterfaceTransportSender,
     rxb: &AtomicU64,
     txb: &AtomicU64,
 ) -> LocalClientConnectionEnd
@@ -253,6 +248,8 @@ where
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
 {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     let online = Arc::new(AtomicBool::new(true));
     let rxb = Arc::new(AtomicU64::new(0));
     let txb = Arc::new(AtomicU64::new(0));
@@ -277,6 +274,8 @@ where
 
     InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(262144, 262144, true),
         parent_id,
         name,
         mode: InterfaceMode::Full,
@@ -297,16 +296,20 @@ where
     }
 }
 
-/// Handle for the listener pseudo-interface (id 0): inbound-only, no
-/// per-byte counters of its own.
+/// Handle for the listener pseudo-interface: inbound-only, no per-byte
+/// counters of its own.
 fn server_listener_handle(
+    id: InterfaceId,
     name: String,
     online: Arc<AtomicBool>,
     tx: mpsc::Sender<Bytes>,
     read_task: tokio::task::JoinHandle<()>,
+    owner: InterfaceOwner,
 ) -> InterfaceHandle {
     InterfaceHandle {
-        id: 0,
+        id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(262144, 262144, true),
         parent_id: None,
         name,
         mode: InterfaceMode::Full,
@@ -397,10 +400,12 @@ mod platform {
 
     pub async fn spawn_local_server_impl(
         config: LocalServerConfig,
+        id: InterfaceId,
         id_gen: Arc<AtomicU64>,
         transport_tx: mpsc::Sender<TransportMessage>,
         handle_tx: mpsc::Sender<InterfaceHandle>,
     ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+        let owner = InterfaceOwner::new();
         let listener = bind_unix_listener(&config.socket_path)?;
         tracing::info!(name = %config.name, path = %display_socket_path(&config.socket_path), "local server listening");
 
@@ -421,7 +426,7 @@ mod platform {
                         let handle = wire_local_stream(
                             client_id,
                             client_name,
-                            Some(0),
+                            Some(id),
                             reader,
                             writer,
                             transport_tx.clone(),
@@ -444,7 +449,9 @@ mod platform {
             online2.store(false, Ordering::SeqCst);
         });
 
-        Ok(server_listener_handle(name, online, tx, read_task))
+        Ok(server_listener_handle(
+            id, name, online, tx, read_task, owner,
+        ))
     }
 
     pub async fn spawn_local_client_impl(
@@ -452,6 +459,8 @@ mod platform {
         id: InterfaceId,
         transport_tx: mpsc::Sender<TransportMessage>,
     ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+        let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+        let owner = transport_tx.owner();
         let initial_stream = connect_unix_stream(&config.socket_path).await?;
         tracing::info!(name = %config.name, path = %display_socket_path(&config.socket_path), "local client connected");
 
@@ -495,13 +504,16 @@ mod platform {
                     "local shared-instance connection lost; reconnecting"
                 );
                 loop {
-                    tokio::time::sleep(local_reconnect_wait()).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(LOCAL_RECONNECT_WAIT_SECS))
+                        .await;
                     if transport_tx.is_closed() || rx.is_closed() {
                         return;
                     }
                     match connect_unix_stream(&task_socket_path).await {
                         Ok(connected) => {
                             stream = connected;
+                            // Python drops traffic while offline (LocalInterface.py:218).
+                            while rx.try_recv().is_ok() {}
                             task_online.store(true, Ordering::SeqCst);
                             tracing::info!(
                                 name = %task_name,
@@ -525,6 +537,8 @@ mod platform {
 
         Ok(InterfaceHandle {
             id,
+            owner,
+            packet_capacity: InterfacePacketCapacity::new(262144, 262144, true),
             parent_id: None,
             name: config.name,
             mode: InterfaceMode::Full,
@@ -564,11 +578,13 @@ mod platform {
 
     pub async fn spawn_local_server_impl(
         config: LocalServerConfig,
+        id: InterfaceId,
         id_gen: Arc<AtomicU64>,
         transport_tx: mpsc::Sender<TransportMessage>,
         handle_tx: mpsc::Sender<InterfaceHandle>,
     ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
         let addr = fallback_tcp_addr(&config.socket_path);
+        let owner = InterfaceOwner::new();
         let listener = TcpListener::bind(&addr).await?;
         let local_addr = listener.local_addr()?;
         tracing::info!(name = %config.name, addr = %local_addr, "local server (TCP fallback) listening");
@@ -590,7 +606,7 @@ mod platform {
                         let handle = wire_local_stream(
                             client_id,
                             client_name,
-                            Some(0),
+                            Some(id),
                             reader,
                             writer,
                             transport_tx.clone(),
@@ -613,7 +629,9 @@ mod platform {
             online2.store(false, Ordering::SeqCst);
         });
 
-        Ok(server_listener_handle(name, online, tx, read_task))
+        Ok(server_listener_handle(
+            id, name, online, tx, read_task, owner,
+        ))
     }
 
     pub async fn spawn_local_client_impl(
@@ -646,11 +664,12 @@ mod platform {
 )]
 pub async fn spawn_local_server(
     config: LocalServerConfig,
+    id: InterfaceId,
     id_gen: Arc<AtomicU64>,
     transport_tx: mpsc::Sender<TransportMessage>,
     handle_tx: mpsc::Sender<InterfaceHandle>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
-    platform::spawn_local_server_impl(config, id_gen, transport_tx, handle_tx).await
+    platform::spawn_local_server_impl(config, id, id_gen, transport_tx, handle_tx).await
 }
 
 #[tracing::instrument(
@@ -695,6 +714,24 @@ mod tests {
         }
     }
 
+    /// The client's real reconnect wait, plus one missed attempt on a loaded host.
+    #[cfg(unix)]
+    const RECONNECT_DEADLINE: std::time::Duration =
+        std::time::Duration::from_secs(2 * LOCAL_RECONNECT_WAIT_SECS);
+
+    /// The server hands off an accepted client before that client has
+    /// necessarily published itself online, so wait for the flag itself.
+    #[cfg(unix)]
+    async fn wait_until_online(online: &AtomicBool) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !online.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stable client handle must return online after reconnect");
+    }
+
     #[test]
     fn test_local_mtu() {
         assert_eq!(LOCAL_MTU, 262_144);
@@ -733,9 +770,12 @@ mod tests {
             name: "test-local-server".to_string(),
         };
 
-        let server_handle = spawn_local_server(server_cfg, id_gen, transport_tx.clone(), handle_tx)
-            .await
-            .unwrap();
+        let server_handle =
+            spawn_local_server(server_cfg, 499, id_gen, transport_tx.clone(), handle_tx)
+                .await
+                .unwrap();
+        server_handle.owner.mark_registered();
+        assert_eq!(server_handle.id, 499);
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -747,12 +787,21 @@ mod tests {
         let client_handle = spawn_local_client(client_cfg, 42, transport_tx.clone())
             .await
             .unwrap();
+        client_handle.owner.mark_registered();
 
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
             .await
             .expect("timeout waiting for accepted handle")
             .expect("handle channel closed");
+        accepted.owner.mark_registered();
 
+        assert_ne!(accepted.owner, server_handle.owner);
+        assert_ne!(accepted.owner, client_handle.owner);
+        assert_eq!(accepted.parent_id, Some(server_handle.id));
+        assert_eq!(
+            accepted.packet_capacity,
+            InterfacePacketCapacity::new(262144, 262144, true)
+        );
         let payload = Bytes::from_static(b"local ipc test");
         client_handle.tx.send(payload.clone()).await.unwrap();
 
@@ -761,7 +810,7 @@ mod tests {
             .expect("timeout")
             .expect("channel closed");
 
-        match msg {
+        match crate::traits::test_event_for_handle(msg, &accepted) {
             TransportMessage::Inbound(pkt) => {
                 assert_eq!(pkt.raw, payload);
                 assert_eq!(pkt.interface_id, accepted.id);
@@ -777,7 +826,7 @@ mod tests {
             .expect("timeout")
             .expect("channel closed");
 
-        match msg2 {
+        match crate::traits::test_event_for_handle(msg2, &client_handle) {
             TransportMessage::Inbound(pkt) => {
                 assert_eq!(pkt.raw, reply);
                 assert_eq!(pkt.interface_id, 42);
@@ -804,9 +853,11 @@ mod tests {
             socket_path: socket_path.clone(),
             name: "dereg-server".to_string(),
         };
-        let server_handle = spawn_local_server(server_cfg, id_gen, transport_tx.clone(), handle_tx)
-            .await
-            .unwrap();
+        let server_handle =
+            spawn_local_server(server_cfg, 599, id_gen, transport_tx.clone(), handle_tx)
+                .await
+                .unwrap();
+        server_handle.owner.mark_registered();
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -817,11 +868,13 @@ mod tests {
         let client_handle = spawn_local_client(client_cfg, 77, transport_tx.clone())
             .await
             .unwrap();
+        client_handle.owner.mark_registered();
 
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
             .await
             .expect("timeout waiting for accepted handle")
             .expect("handle channel closed");
+        accepted.owner.mark_registered();
         let server_side_client_id = accepted.id;
 
         // Abort client; server's per-client read_loop sees EOF and exits.
@@ -833,7 +886,9 @@ mod tests {
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(std::time::Duration::from_millis(500), transport_rx.recv())
                 .await
-            {
+                .map(|message| {
+                    message.map(|event| crate::traits::test_event_for_handle(event, &accepted))
+                }) {
                 Ok(Some(TransportMessage::DeregisterInterface { id }))
                     if id == server_side_client_id =>
                 {
@@ -869,12 +924,14 @@ mod tests {
         };
         let server_handle = spawn_local_server(
             server_config(),
+            699,
             id_gen.clone(),
             transport_tx.clone(),
             handle_tx.clone(),
         )
         .await
         .unwrap();
+        server_handle.owner.mark_registered();
         let client_handle = spawn_local_client(
             LocalClientConfig {
                 socket_path: socket_path.clone(),
@@ -885,11 +942,13 @@ mod tests {
         )
         .await
         .unwrap();
+        client_handle.owner.mark_registered();
         let first_accepted =
             tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
                 .await
                 .expect("timeout waiting for first accepted client")
                 .expect("handle channel closed");
+        first_accepted.owner.mark_registered();
 
         server_handle.read_task.abort();
         first_accepted.read_task.abort();
@@ -902,19 +961,22 @@ mod tests {
         .await
         .expect("client did not observe server shutdown");
 
-        let restarted_server =
-            spawn_local_server(server_config(), id_gen, transport_tx.clone(), handle_tx)
-                .await
-                .unwrap();
-        let second_accepted =
-            tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
-                .await
-                .expect("client did not reconnect to restarted server")
-                .expect("handle channel closed");
-        assert!(
-            client_handle.online.load(Ordering::SeqCst),
-            "stable client handle must return online after reconnect"
-        );
+        let restarted_server = spawn_local_server(
+            server_config(),
+            699,
+            id_gen,
+            transport_tx.clone(),
+            handle_tx,
+        )
+        .await
+        .unwrap();
+        restarted_server.owner.mark_registered();
+        let second_accepted = tokio::time::timeout(RECONNECT_DEADLINE, handle_rx.recv())
+            .await
+            .expect("client did not reconnect to restarted server")
+            .expect("handle channel closed");
+        second_accepted.owner.mark_registered();
+        wait_until_online(&client_handle.online).await;
 
         let payload = Bytes::from_static(b"after shared restart");
         second_accepted.tx.send(payload.clone()).await.unwrap();
@@ -922,7 +984,7 @@ mod tests {
             .await
             .expect("timeout waiting for post-restart frame")
             .expect("transport channel closed");
-        match inbound {
+        match crate::traits::test_event_for_handle(inbound, &client_handle) {
             TransportMessage::Inbound(packet) => {
                 assert_eq!(packet.interface_id, 88);
                 assert_eq!(packet.raw, payload);
@@ -933,6 +995,111 @@ mod tests {
         restarted_server.read_task.abort();
         second_accepted.read_task.abort();
         drop(second_accepted.tx);
+        client_handle.read_task.abort();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    /// Python's `LocalClientInterface` drops outgoing traffic while offline
+    /// (LocalInterface.py:218), so nothing queued during an outage reaches
+    /// the restarted shared instance.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_local_client_drops_traffic_queued_while_disconnected() {
+        let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(64);
+        let (handle_tx, mut handle_rx) = mpsc::channel::<InterfaceHandle>(8);
+        let id_gen = Arc::new(AtomicU64::new(950));
+        let socket_path = unique_test_socket_path("reticulum_offline_queue_test");
+        let server_config = || LocalServerConfig {
+            socket_path: socket_path.clone(),
+            name: "restartable-local-server".to_string(),
+        };
+        let server_handle = spawn_local_server(
+            server_config(),
+            698,
+            id_gen.clone(),
+            transport_tx.clone(),
+            handle_tx.clone(),
+        )
+        .await
+        .unwrap();
+        server_handle.owner.mark_registered();
+        let client_handle = spawn_local_client(
+            LocalClientConfig {
+                socket_path: socket_path.clone(),
+                name: "offline-local-client".to_string(),
+            },
+            89,
+            transport_tx.clone(),
+        )
+        .await
+        .unwrap();
+        client_handle.owner.mark_registered();
+        let first_accepted =
+            tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
+                .await
+                .expect("timeout waiting for first accepted client")
+                .expect("handle channel closed");
+        server_handle.read_task.abort();
+        first_accepted.read_task.abort();
+        drop(first_accepted.tx);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while client_handle.online.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("client did not observe server shutdown");
+        client_handle
+            .tx
+            .send(Bytes::from_static(b"queued while offline"))
+            .await
+            .unwrap();
+
+        let restarted_server = spawn_local_server(
+            server_config(),
+            698,
+            id_gen,
+            transport_tx.clone(),
+            handle_tx,
+        )
+        .await
+        .unwrap();
+        restarted_server.owner.mark_registered();
+        let second_accepted = tokio::time::timeout(RECONNECT_DEADLINE, handle_rx.recv())
+            .await
+            .expect("client did not reconnect to restarted server")
+            .expect("handle channel closed");
+        second_accepted.owner.mark_registered();
+        // Online is published only after the offline queue is dropped.
+        wait_until_online(&client_handle.online).await;
+        let after = Bytes::from_static(b"after reconnect");
+        client_handle.tx.send(after.clone()).await.unwrap();
+
+        let first_frame = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match transport_rx.recv().await.expect("transport channel closed") {
+                    TransportMessage::InterfaceEvent {
+                        interface_id,
+                        message,
+                        ..
+                    } if interface_id == second_accepted.id => {
+                        if let TransportMessage::Inbound(packet) = *message {
+                            return packet.raw;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the reconnected client's traffic reaches the shared instance");
+        assert_eq!(
+            first_frame, after,
+            "traffic queued while disconnected is dropped"
+        );
+
+        restarted_server.read_task.abort();
+        second_accepted.read_task.abort();
         client_handle.read_task.abort();
         let _ = std::fs::remove_file(&socket_path);
     }

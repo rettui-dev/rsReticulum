@@ -3,7 +3,6 @@
 //! Exit codes: 0 all delivered, 1 path timeout, 2 packet loss, 3 size > MTU.
 
 use std::process;
-use std::time::Duration;
 
 use clap::Parser;
 
@@ -25,7 +24,7 @@ struct Args {
     #[arg(long)]
     config: Option<String>,
 
-    /// Size of probe packet payload in bytes
+    /// Plaintext probe payload size in bytes (default: 16)
     #[arg(short = 's', long)]
     size: Option<usize>,
 
@@ -33,15 +32,17 @@ struct Args {
     #[arg(short = 'n', long, default_value_t = 1)]
     probes: u32,
 
-    /// Timeout before giving up (seconds)
+    /// Seconds to wait separately for a path and each probe proof.
+    /// Default: 12 seconds plus the first-hop timeout; transport work can add time.
     #[arg(short = 't', long, value_name = "seconds")]
     timeout: Option<f64>,
 
-    /// Time between each probe (seconds)
+    /// Delay after one probe completes before starting the next (seconds)
     #[arg(short = 'w', long, default_value_t = 0.0, value_name = "seconds")]
     wait: f64,
 
-    /// Output one JSON object per probe to stdout (machine-readable)
+    /// Print probe results as JSON; some fatal errors are reported only on stderr.
+    /// Known limitation: destination and interface names are not JSON-escaped.
     #[arg(long)]
     json: bool,
 
@@ -106,8 +107,24 @@ pub(crate) async fn main() {
 
     let size = args.size.unwrap_or(DEFAULT_PROBE_SIZE);
     // None = Python default: 12 s + first-hop timeout, resolved per wait.
-    let timeout = args.timeout.map(Duration::from_secs_f64);
-    let wait = Duration::from_secs_f64(args.wait.max(0.0));
+    let timeout = match args
+        .timeout
+        .map(rns_runtime::probe::checked_probe_timeout)
+        .transpose()
+    {
+        Ok(timeout) => timeout,
+        Err(error) => {
+            eprintln!("rnprobe-rs: invalid --timeout: {error}");
+            process::exit(1);
+        }
+    };
+    let wait = match rns_runtime::probe::checked_probe_timeout(args.wait) {
+        Ok(wait) => wait,
+        Err(error) => {
+            eprintln!("rnprobe-rs: invalid --wait: {error}");
+            process::exit(1);
+        }
+    };
 
     let shutdown = rns_runtime::lifecycle::ShutdownSignal::new();
     let _signal_rx = rns_runtime::lifecycle::install_signal_handlers(shutdown.clone());

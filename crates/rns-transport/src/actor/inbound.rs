@@ -1,6 +1,25 @@
 use super::*;
 use crate::now_f64;
 
+/// Where an inbound packet comes from. Python re-injects held and cached
+/// announces with `ifac_handled=True` (Interface.py:296, Transport.py:3119),
+/// and its byte counters live in the interface drivers, so neither passes
+/// IFAC or counts as received traffic again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InboundOrigin {
+    Wire,
+    HeldAnnounce,
+    CachedAnnounce,
+}
+
+/// A transit link proof's verdict; only a bad signature is a protocol
+/// violation (Transport.py:2668).
+enum TransitProof {
+    Valid,
+    InvalidSignature,
+    Refused,
+}
+
 impl TransportActor {
     #[tracing::instrument(
         level = "trace",
@@ -9,37 +28,122 @@ impl TransportActor {
         fields(interface_id = packet.interface_id, raw_len = packet.raw.len()),
     )]
     pub(super) fn on_inbound(&mut self, packet: crate::messages::InboundPacket) {
-        self.traffic
-            .record_rx(packet.interface_id, packet.raw.len() as u64);
+        self.on_inbound_inner(packet, InboundOrigin::Wire);
+    }
+
+    /// An announce the ingress controller held, released for processing; it
+    /// can be held again (Interface.py:278-297).
+    pub(super) fn on_released_announce(&mut self, announce: crate::ingress::HeldAnnounce) {
+        self.on_inbound_inner(
+            crate::messages::InboundPacket {
+                raw: announce.raw,
+                interface_id: announce.receiving_interface_id,
+                rssi: None,
+                snr: None,
+                q: None,
+            },
+            InboundOrigin::HeldAnnounce,
+        );
+    }
+
+    /// Python `Interface.protocol_violation`, `ifac_violation` and
+    /// `packet_filter_hit` (Interface.py:327-338).
+    pub(super) fn protocol_violation(&mut self, interface_id: InterfaceId) {
+        if let Some(entry) = self.interfaces.get_mut(&interface_id) {
+            entry.protocol_violations = entry.protocol_violations.saturating_add(1);
+        }
+    }
+
+    fn ifac_violation(&mut self, interface_id: InterfaceId) {
+        if let Some(entry) = self.interfaces.get_mut(&interface_id) {
+            entry.ifac_violations = entry.ifac_violations.saturating_add(1);
+        }
+    }
+
+    fn packet_filter_hit(&mut self, interface_id: InterfaceId) {
+        if let Some(entry) = self.interfaces.get_mut(&interface_id) {
+            entry.packet_filter_hits = entry.packet_filter_hits.saturating_add(1);
+        }
+    }
+
+    pub(super) fn on_cached_announce(&mut self, packet: crate::messages::InboundPacket) {
+        if packet.raw.len() > 500
+            || !rns_wire::header::PacketHeader::unpack(&packet.raw).is_ok_and(|(header, _)| {
+                header.flags.packet_type == rns_wire::flags::PacketType::Announce
+            })
+        {
+            return;
+        }
+        self.on_inbound_inner(packet, InboundOrigin::CachedAnnounce);
+    }
+
+    fn on_inbound_inner(&mut self, packet: crate::messages::InboundPacket, origin: InboundOrigin) {
+        if origin == InboundOrigin::Wire {
+            self.traffic
+                .record_rx(packet.interface_id, packet.raw.len() as u64);
+        }
+
+        // Check the complete wire budget before IFAC allocates an unmasked copy.
+        let clear_limit = if origin == InboundOrigin::CachedAnnounce {
+            500
+        } else {
+            let Some(entry) = self.interfaces.get(&packet.interface_id) else {
+                return;
+            };
+            if !entry.owner.is_current() {
+                return;
+            }
+            let oversized = packet.raw.len() > entry.packet_capacity.max_wire_packet_bytes as usize;
+            let clear_mtu = entry.effective_clear_mtu();
+            if oversized {
+                self.protocol_violation(packet.interface_id);
+                return;
+            }
+            match clear_mtu {
+                Ok(n) => n as usize,
+                Err(_) => return,
+            }
+        };
 
         // Strip the IFAC tag if the interface gates membership on one; packets
-        // that fail verification are silently dropped so a misconfigured peer
-        // can't leak into a closed access group.
-        let raw: bytes::Bytes = if let Some(entry) = self.interfaces.get(&packet.interface_id) {
-            if let Some(ref ifac_key) = entry.ifac_key {
-                let ifac_size = entry.ifac_size;
-                match crate::ifac::ifac_verify(&packet.raw, ifac_key, ifac_size) {
+        // that fail verification are dropped so a misconfigured peer can't
+        // leak into a closed access group.
+        let ifac = if origin != InboundOrigin::Wire {
+            None
+        } else {
+            self.interfaces
+                .get(&packet.interface_id)
+                .map(|entry| (entry.ifac_key.clone(), entry.ifac_size))
+        };
+        let raw: bytes::Bytes = match ifac {
+            Some((Some(ifac_key), ifac_size)) => {
+                match crate::ifac::ifac_verify(&packet.raw, &ifac_key, ifac_size) {
                     Some(stripped) => bytes::Bytes::from(stripped),
                     None => {
                         trace!(
                             interface_id = packet.interface_id,
                             "IFAC verification failed, dropping packet"
                         );
+                        self.ifac_violation(packet.interface_id);
                         return;
                     }
                 }
-            } else if crate::ifac::has_ifac_flag(&packet.raw) {
+            }
+            Some((None, _)) if crate::ifac::has_ifac_flag(&packet.raw) => {
                 trace!(
                     interface_id = packet.interface_id,
                     "IFAC packet received on clear interface, dropping packet"
                 );
+                self.ifac_violation(packet.interface_id);
                 return;
-            } else {
-                packet.raw.clone()
             }
-        } else {
-            packet.raw.clone()
+            _ => packet.raw.clone(),
         };
+
+        if raw.len() > clear_limit {
+            self.protocol_violation(packet.interface_id);
+            return;
+        }
 
         let (mut parsed, data_offset) = match rns_wire::header::PacketHeader::unpack(&raw) {
             Ok((header, offset)) => (header, offset),
@@ -51,6 +155,7 @@ impl TransportActor {
                     error = %e,
                     "inbound packet dropped: header parse failed"
                 );
+                self.protocol_violation(packet.interface_id);
                 return;
             }
         };
@@ -65,6 +170,7 @@ impl TransportActor {
                 interface_id = packet.interface_id,
                 "inbound packet dropped: invalid hop count"
             );
+            self.protocol_violation(packet.interface_id);
             return;
         }
 
@@ -86,19 +192,13 @@ impl TransportActor {
                 interface_id = packet.interface_id,
                 "packet for another transport dropped before hash admission"
             );
+            self.packet_filter_hit(packet.interface_id);
             return;
         }
 
-        // Dedup via the packet hashlist. A handful of contexts legitimately
-        // repeat (keepalives, resource transfer frames, channel traffic) and
-        // must bypass the check.
-        let pkt_hash = rns_wire::hash::packet_hash(&raw, parsed.flags.header_type);
-        let packet_metrics = PacketMetrics {
-            rssi: packet.rssi,
-            snr: packet.snr,
-            q: packet.q,
-        };
-        self.record_packet_metrics(pkt_hash, packet_metrics);
+        // A handful of contexts legitimately repeat (keepalives, resource
+        // transfer frames, channel traffic): they bypass Python's packet
+        // filter and the hashlist (Transport.py:1635-1640).
         let skip_hashlist = matches!(
             parsed.context,
             rns_wire::context::PacketContext::Keepalive
@@ -109,11 +209,72 @@ impl TransportActor {
                 | rns_wire::context::PacketContext::Channel
         );
 
+        // PLAIN and GROUP packets travel one hop at most and are never
+        // announced (Transport.py:1642-1666). Checked on wire hops before
+        // the hashlist, so a dropped copy reserves no hash; the shared
+        // owner already filtered its ingress (:1627).
+        if !skip_hashlist
+            && !from_shared_owner
+            && matches!(
+                parsed.flags.destination_type,
+                rns_wire::flags::DestinationType::Plain | rns_wire::flags::DestinationType::Group
+            )
+            && (parsed.flags.packet_type == rns_wire::flags::PacketType::Announce
+                || parsed.hops > 1)
+        {
+            debug!(
+                interface_id = packet.interface_id,
+                hops = parsed.hops,
+                destination_type = ?parsed.flags.destination_type,
+                packet_type = ?parsed.flags.packet_type,
+                "PLAIN or GROUP packet filtered"
+            );
+            self.packet_filter_hit(packet.interface_id);
+            return;
+        }
+
+        // A malformed request must not reserve a hash or reach a destination.
+        if parsed.flags.packet_type == rns_wire::flags::PacketType::LinkRequest {
+            let Ok(signal) =
+                rns_wire::link_signalling::parse_request_signalling(&raw[data_offset..])
+            else {
+                return;
+            };
+            let Some(ingress) = self.interfaces.get(&packet.interface_id) else {
+                return;
+            };
+            if ingress
+                .packet_capacity
+                .link_ceiling(packet.interface_id, ingress.active_ifac_bytes())
+                .is_err()
+            {
+                return;
+            }
+            if self.local_destinations.contains(&parsed.destination_hash)
+                && signal.mode != rns_wire::link_signalling::DEFAULT_LINK_MODE
+            {
+                return;
+            }
+        }
+
+        // Dedup via the packet hashlist.
+        let pkt_hash = rns_wire::hash::packet_hash(&raw, parsed.flags.header_type);
+        let packet_metrics = PacketMetrics {
+            rssi: packet.rssi,
+            snr: packet.snr,
+            q: packet.q,
+        };
+        self.record_packet_metrics(pkt_hash, packet_metrics);
+
         // On shared media (e.g. LoRa) we overhear our own forwards and link
         // traffic; if we dedup against that, legitimate copies disappear.
         // Defer the hashlist check for packets owned by the link table or
         // carrying link-proof context.
+        // A LinkRequest has not reserved anything until its exact LinkID is
+        // admitted. Queue/capacity refusals must leave an identical retry usable;
+        // the pending/established Link table already suppresses owned requests.
         let defer_hashlist = self.link_table.contains(&parsed.destination_hash)
+            || parsed.flags.packet_type == rns_wire::flags::PacketType::LinkRequest
             || parsed.context == rns_wire::context::PacketContext::Lrproof;
 
         if !skip_hashlist && !defer_hashlist && !self.packet_hashlist.insert(pkt_hash) {
@@ -124,6 +285,7 @@ impl TransportActor {
             {
             } else {
                 trace!("duplicate packet dropped");
+                self.packet_filter_hit(packet.interface_id);
                 return;
             }
         }
@@ -164,11 +326,6 @@ impl TransportActor {
     ) {
         let is_from_local_client = self.is_local_client_interface(interface_id);
 
-        if header.hops >= PATHFINDER_M {
-            debug!(hops = header.hops, "announce exceeded hop limit");
-            return;
-        }
-
         if self.local_destinations.contains(&header.destination_hash) {
             debug!("dropping own announce");
             return;
@@ -180,6 +337,7 @@ impl TransportActor {
                     dest = hex::encode(header.destination_hash),
                     "announce missing payload, dropping"
                 );
+                self.protocol_violation(interface_id);
                 return;
             }
 
@@ -219,6 +377,7 @@ impl TransportActor {
                                 error = %e,
                                 "announce validation failed, dropping"
                             );
+                            self.protocol_violation(interface_id);
                             return;
                         }
                     }
@@ -231,6 +390,7 @@ impl TransportActor {
                         error = %e,
                         "announce unpack failed, dropping"
                     );
+                    self.protocol_violation(interface_id);
                     return;
                 }
             }
@@ -282,6 +442,7 @@ impl TransportActor {
                 error = %e,
                 "announce validation failed, dropping"
             );
+            self.protocol_violation(interface_id);
             return;
         }
 
@@ -297,6 +458,43 @@ impl TransportActor {
         let announce_name_hash = announce_data.name_hash;
         let announce_identity_hash = Some(validated_identity.hash);
         let announce_random_hash = announce_data.random_hash;
+
+        // Python remembers every validated announce, replays included, before
+        // it decides whether the path changes (Transport.py:2172,
+        // Identity.py:101-113, :597).
+        match self.recent_announces.entry(header.destination_hash) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let e = o.get_mut();
+                e.timestamp = now_f64();
+                e.public_key = announce_public_key;
+                e.app_data = announce_app_data.clone();
+                if announce_ratchet.is_some() {
+                    e.ratchet = announce_ratchet;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(RecentAnnounce {
+                    dest_hash: header.destination_hash,
+                    hops: header.hops,
+                    app_data: announce_app_data.clone(),
+                    timestamp: now_f64(),
+                    public_key: announce_public_key,
+                    ratchet: announce_ratchet,
+                    packet_hash: None,
+                    is_path_response: header.context
+                        == rns_wire::context::PacketContext::PathResponse,
+                    retained: false,
+                    last_used: None,
+                    name_hash: announce_name_hash,
+                });
+                self.state_dirty = true;
+            }
+        }
+
+        if header.hops >= PATHFINDER_M {
+            debug!(hops = header.hops, "announce exceeded hop limit");
+            return;
+        }
 
         let mut rate_blocked = false;
 
@@ -521,45 +719,21 @@ impl TransportActor {
             return;
         }
 
-        // Diagnostics + identity cache (metadata only — raw bytes go to the
-        // disk announce cache below, Python `Transport.cache` parity).
+        // The remembered announce takes this path's metadata (raw bytes go to
+        // the disk announce cache below, Python `Transport.cache` parity).
         // `retained` pins survive re-announce so a fresh announce never
         // silently un-pins an RPC-retained destination. Swept by
         // `cleanup_known_destinations` (linger + 7-day eviction).
-        let now_ts = now_f64();
         let announce_packet_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
         let is_path_response = header.context == rns_wire::context::PacketContext::PathResponse;
         self.cache_announce_to_disk(&announce_packet_hash, raw, interface_id);
-        let app_data_for_handlers = announce_app_data.clone();
-        match self.recent_announces.entry(header.destination_hash) {
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let e = o.get_mut();
-                e.hops = header.hops;
-                e.app_data = announce_app_data;
-                e.timestamp = now_ts;
-                e.public_key = announce_public_key;
-                e.ratchet = announce_ratchet;
-                e.packet_hash = Some(announce_packet_hash);
-                e.is_path_response = is_path_response;
-                e.name_hash = announce_name_hash;
-            }
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(RecentAnnounce {
-                    dest_hash: header.destination_hash,
-                    hops: header.hops,
-                    app_data: announce_app_data,
-                    timestamp: now_ts,
-                    public_key: announce_public_key,
-                    ratchet: announce_ratchet,
-                    packet_hash: Some(announce_packet_hash),
-                    is_path_response,
-                    retained: false,
-                    last_used: None,
-                    name_hash: announce_name_hash,
-                });
-                self.state_dirty = true;
-            }
+        if let Some(e) = self.recent_announces.get_mut(&header.destination_hash) {
+            e.hops = header.hops;
+            e.ratchet = announce_ratchet;
+            e.packet_hash = Some(announce_packet_hash);
+            e.is_path_response = is_path_response;
         }
+        let app_data_for_handlers = announce_app_data;
 
         if is_from_local_client
             && header.context == rns_wire::context::PacketContext::PathResponse
@@ -698,60 +872,31 @@ impl TransportActor {
             return;
         }
 
-        // Tunnel-synthesis: validate the Ed25519 signature, install the
-        // tunnel, and replay any cached paths for it. Uses TUNNEL_TIMEOUT
-        // (short) rather than DESTINATION_TIMEOUT (long) because the
-        // tunnel-layer binding is more volatile than identity lifetime.
+        // Tunnel synthesis: install the tunnel, and replay its cached paths,
+        // once the signature verifies (Transport.py:2788-2805).
         if header.destination_hash == tunnel_synth_dest {
             if let Some(payload_start) = self.data_payload_offset(raw, header) {
-                let payload = &raw[payload_start..];
-                if let Some(synth_data) = crate::tunnel::TunnelSynthesisData::unpack(payload) {
-                    let ed25519_pub_bytes: [u8; 32] = {
-                        let mut buf = [0u8; 32];
-                        // First 32 bytes of the 64-byte public_key blob are
-                        // the Ed25519 signing key; remaining 32 are X25519.
-                        buf.copy_from_slice(&synth_data.public_key[..32]);
-                        buf
-                    };
-
-                    match rns_crypto::ed25519::Ed25519PublicKey::from_bytes(&ed25519_pub_bytes) {
-                        Ok(verify_key) => {
-                            let mut signed_data = Vec::with_capacity(112);
-                            signed_data.extend_from_slice(&synth_data.public_key);
-                            signed_data.extend_from_slice(&synth_data.interface_hash);
-                            signed_data.extend_from_slice(&synth_data.random_hash);
-
-                            if verify_key
-                                .verify(&signed_data, &synth_data.signature)
-                                .is_ok()
-                            {
-                                let tunnel_id = synth_data.tunnel_id();
-                                debug!(
-                                    tunnel_id = hex::encode(&tunnel_id[..16]),
-                                    interface_id, "tunnel synthesis request validated"
-                                );
-                                crate::tunnel::handle_tunnel(
-                                    &mut self.tunnel_table,
-                                    tunnel_id,
-                                    interface_id,
-                                    TUNNEL_TIMEOUT as f64,
-                                );
-                                self.state_dirty = true;
-
-                                self.restore_tunnel_paths(&tunnel_id, interface_id);
-                            } else {
-                                debug!(
-                                    interface_id,
-                                    "tunnel synthesis signature verification failed"
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            debug!(interface_id, "tunnel synthesis invalid Ed25519 public key");
-                        }
+                match crate::tunnel::TunnelSynthesisData::unpack(&raw[payload_start..])
+                    .filter(crate::tunnel::TunnelSynthesisData::is_signed)
+                {
+                    Some(synthesis) => {
+                        let tunnel_id = synthesis.tunnel_id();
+                        debug!(
+                            tunnel_id = hex::encode(&tunnel_id[..16]),
+                            interface_id, "tunnel synthesis request validated"
+                        );
+                        crate::tunnel::handle_tunnel(
+                            &mut self.tunnel_table,
+                            tunnel_id,
+                            interface_id,
+                        );
+                        self.state_dirty = true;
+                        self.restore_tunnel_paths(&tunnel_id, interface_id);
                     }
-                } else {
-                    trace!(interface_id, "tunnel synthesis data too short or malformed");
+                    None => {
+                        debug!(interface_id, "invalid tunnel synthesis");
+                        self.protocol_violation(interface_id);
+                    }
                 }
             }
             return;
@@ -772,6 +917,10 @@ impl TransportActor {
         if self.local_destinations.contains(&header.destination_hash) {
             if let Some(tx) = self.destination_channels.get(&header.destination_hash)
                 && let Err(e) = tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
+                    interface_owner: self
+                        .interfaces
+                        .get(&interface_id)
+                        .map(|entry| entry.owner.id()),
                     raw: raw.clone(),
                     interface_id,
                     metrics,
@@ -829,10 +978,15 @@ impl TransportActor {
         let to_local_client = for_local_client || proof_for_local_client;
 
         // on_inbound already established transport ownership (or the exact
-        // attached shared-owner ingress) before admitting this packet's hash.
+        // attached shared-owner ingress). Exact LinkID ownership is committed
+        // only after successful egress admission below.
         if self.local_destinations.contains(&header.destination_hash) {
             if let Some(tx) = self.destination_channels.get(&header.destination_hash)
                 && let Err(e) = tx.try_send(crate::link_messages::DestinationEvent::LinkRequest {
+                    interface_owner: self
+                        .interfaces
+                        .get(&interface_id)
+                        .map(|entry| entry.owner.id()),
                     raw: raw.clone(),
                     interface_id,
                     metrics,
@@ -845,7 +999,7 @@ impl TransportActor {
             return;
         }
 
-        if let Some((target_interface, forwarded)) = self.transport_forward_candidate(
+        if let Some((target_interface, mut forwarded)) = self.transport_forward_candidate(
             raw,
             header,
             from_local_client,
@@ -869,6 +1023,31 @@ impl TransportActor {
                 debug!("transit Link table capacity exhausted; request not forwarded");
                 return;
             }
+            let Some(ingress) = self.interfaces.get(&interface_id) else {
+                return;
+            };
+            let Some(egress) = self.interfaces.get(&target_interface) else {
+                return;
+            };
+            let Ok((payload, requested_mode, accepted_mtu_ceiling)) =
+                crate::link_transit::attenuate_request(
+                    &raw[header.size()..],
+                    interface_id,
+                    ingress,
+                    target_interface,
+                    egress,
+                )
+            else {
+                return;
+            };
+            let interface_owner = Some(egress.owner.clone());
+            let receiving_owner = Some(ingress.owner.clone());
+            let Ok((forwarded_header, _)) = rns_wire::header::PacketHeader::unpack(&forwarded)
+            else {
+                return;
+            };
+            forwarded.truncate(forwarded_header.size());
+            forwarded.extend_from_slice(&payload);
             let bitrate = self
                 .interfaces
                 .get(&target_interface)
@@ -899,6 +1078,10 @@ impl TransportActor {
                 proof_timeout,
                 receiving_interface: interface_id,
                 taken_hops: header.hops,
+                interface_owner,
+                receiving_owner,
+                requested_mode,
+                accepted_mtu_ceiling,
             };
             self.link_table.insert(link_id, link_entry);
 
@@ -1138,6 +1321,41 @@ impl TransportActor {
         // receive rule, so the proof must equal the remaining hops recorded
         // when the request was forwarded.
         if header.context == rns_wire::context::PacketContext::Lrproof {
+            // Local initiators may only adopt a proof from a registration to
+            // which this exact request was actually admitted. This gate runs
+            // before delivery; a later bind never looks up a replacement by ID.
+            if self.local_destinations.contains(&header.destination_hash) {
+                let admitted = self
+                    .pending_local_link_requests
+                    .get(&header.destination_hash)
+                    .and_then(|owners| owners.get(&_interface_id))
+                    .is_some_and(|owner| {
+                        self.interfaces
+                            .get(&_interface_id)
+                            .is_some_and(|entry| owner.matches(&entry.owner))
+                    });
+                let signal_valid =
+                    rns_wire::link_signalling::parse_proof_signalling(&raw[header.size()..])
+                        .is_ok_and(|signal| {
+                            signal.mode == rns_wire::link_signalling::DEFAULT_LINK_MODE
+                                && signal.mtu.get() <= 500
+                        });
+                if !admitted || !signal_valid {
+                    return;
+                }
+                if let Some(tx) = self.destination_channels.get(&header.destination_hash) {
+                    let _ = tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
+                        raw: raw.clone(),
+                        interface_id: _interface_id,
+                        metrics,
+                        interface_owner: self
+                            .interfaces
+                            .get(&_interface_id)
+                            .map(|entry| entry.owner.id()),
+                    });
+                }
+                return;
+            }
             if (self.is_transport_enabled || from_local_client || for_local_client_link)
                 && let Some(link_entry) = self.link_table.get(&header.destination_hash)
             {
@@ -1162,8 +1380,13 @@ impl TransportActor {
                 // change or a spoof and must not be relayed.
                 let hops_match = header.hops == expected_hops;
                 if hops_match && _interface_id == outbound_interface {
-                    if !self.validate_transit_lrproof(raw, header, link_entry) {
-                        return;
+                    match self.validate_transit_lrproof(raw, header, link_entry) {
+                        TransitProof::Valid => {}
+                        TransitProof::InvalidSignature => {
+                            self.protocol_violation(_interface_id);
+                            return;
+                        }
+                        TransitProof::Refused => return,
                     }
                     let pkt_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
                     if !self.packet_hashlist.insert(pkt_hash) {
@@ -1184,10 +1407,19 @@ impl TransportActor {
                             self.local_hops_delta
                         };
                     }
+                    if !self.send_to_interface(target_interface, &forwarded) {
+                        return;
+                    }
                     if let Some(entry) = self.link_table.get_mut(&header.destination_hash) {
                         entry.validated = true;
+                        entry.accepted_mtu_ceiling =
+                            rns_wire::link_signalling::parse_proof_signalling(
+                                &raw[header.size()..],
+                            )
+                            .expect("validated proof")
+                            .mtu
+                            .get();
                     }
-                    self.send_to_interface(target_interface, &forwarded);
                     if !self.is_shared_instance {
                         self.use_destination(&destination_hash);
                     }
@@ -1220,6 +1452,10 @@ impl TransportActor {
             if let Some(tx) = self.destination_channels.get(&header.destination_hash) {
                 let delivered =
                     tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
+                        interface_owner: self
+                            .interfaces
+                            .get(&_interface_id)
+                            .map(|entry| entry.owner.id()),
                         raw: raw.clone(),
                         interface_id: _interface_id,
                         metrics,
@@ -1295,6 +1531,10 @@ impl TransportActor {
 
         if let Some(tx) = self.destination_channels.get(&header.destination_hash)
             && let Err(e) = tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
+                interface_owner: self
+                    .interfaces
+                    .get(&_interface_id)
+                    .map(|entry| entry.owner.id()),
                 raw: raw.clone(),
                 interface_id: _interface_id,
                 metrics,
@@ -1322,6 +1562,12 @@ impl TransportActor {
         let Some(entry) = self.link_table.get(&header.destination_hash).cloned() else {
             return false;
         };
+        if !self.link_registration_is_current(&entry)
+            || raw.len() > entry.accepted_mtu_ceiling as usize
+        {
+            return true;
+        }
+
         if !entry.validated
             && (now_f64() >= entry.proof_timeout || !entry.proof_timeout.is_finite())
         {
@@ -1434,12 +1680,29 @@ impl TransportActor {
         true
     }
 
+    fn link_registration_is_current(&self, entry: &crate::link_table::LinkEntry) -> bool {
+        [
+            (entry.interface_id, &entry.interface_owner),
+            (entry.receiving_interface, &entry.receiving_owner),
+        ]
+        .into_iter()
+        .all(|(id, owner)| {
+            owner.as_ref().is_some_and(|owner| {
+                owner.is_current()
+                    && self
+                        .interfaces
+                        .get(&id)
+                        .is_some_and(|current| current.owner == *owner)
+            })
+        })
+    }
+
     fn validate_transit_lrproof(
         &self,
         raw: &[u8],
         header: &rns_wire::header::PacketHeader,
         link_entry: &crate::link_table::LinkEntry,
-    ) -> bool {
+    ) -> TransitProof {
         let payload_offset = header.size();
         if raw.len() < payload_offset {
             warn!(
@@ -1447,7 +1710,7 @@ impl TransportActor {
                 raw_len = raw.len(),
                 "link proof missing payload, not transporting"
             );
-            return false;
+            return TransitProof::Refused;
         }
 
         let proof_data = &raw[payload_offset..];
@@ -1457,7 +1720,18 @@ impl TransportActor {
                 proof_len = proof_data.len(),
                 "malformed link request proof length, not transporting"
             );
-            return false;
+            return TransitProof::Refused;
+        }
+
+        let Ok(signal) = rns_wire::link_signalling::parse_proof_signalling(proof_data) else {
+            return TransitProof::Refused;
+        };
+        if signal.mode != link_entry.requested_mode
+            || signal.mtu.get() > link_entry.accepted_mtu_ceiling
+            || (link_entry.validated && signal.mtu.get() != link_entry.accepted_mtu_ceiling)
+            || !self.link_registration_is_current(link_entry)
+        {
+            return TransitProof::Refused;
         }
 
         let mut signature = [0u8; 64];
@@ -1479,7 +1753,7 @@ impl TransportActor {
                 destination = hex::encode(link_entry.destination_hash),
                 "link request proof has no known destination identity, not transporting"
             );
-            return false;
+            return TransitProof::Refused;
         };
 
         let mut destination_ed25519 = [0u8; 32];
@@ -1494,7 +1768,7 @@ impl TransportActor {
                         error = %err,
                         "link request proof destination identity is invalid, not transporting"
                     );
-                    return false;
+                    return TransitProof::Refused;
                 }
             };
 
@@ -1505,14 +1779,14 @@ impl TransportActor {
         signed_data.extend_from_slice(signalling);
 
         if verify_key.verify(&signed_data, &signature).is_ok() {
-            true
+            TransitProof::Valid
         } else {
             warn!(
                 link_id = hex::encode(header.destination_hash),
                 destination = hex::encode(link_entry.destination_hash),
                 "invalid link request proof signature, not transporting"
             );
-            false
+            TransitProof::InvalidSignature
         }
     }
 }

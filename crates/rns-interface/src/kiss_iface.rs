@@ -1,5 +1,6 @@
 //! Serial port + KISS framing; CMD_DATA + CMD_READY flow control.
 
+use rns_transport::messages::{InterfacePacketCapacity, InterfaceTransportSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -28,8 +29,14 @@ pub struct KissInterfaceConfig {
     pub txtail: Option<u8>,
     /// Honour CMD_READY from TNC.
     pub flow_control: bool,
-    /// Station-ID beacon: seconds between IDs, counted from the first data
-    /// TX after the previous beacon (Python `id_interval`/`id_callsign`).
+    /// Station-ID delay in seconds, armed by data transmission. Both this field
+    /// and `id_callsign` must be set to enable automatic beacons.
+    ///
+    /// In this implementation, callsigns shorter than 15 bytes are padded for
+    /// transmission but compared with the unpadded value when resetting the timer.
+    /// After becoming due, such a beacon can repeat on each one-second idle poll,
+    /// subject to flow control and successful writes. Set either option to `None`
+    /// to disable automatic beaconing.
     pub id_interval: Option<u64>,
     pub id_callsign: Option<Vec<u8>>,
 }
@@ -56,7 +63,7 @@ impl KissInterfaceConfig {
 }
 
 /// Beacon frame payload: callsign zero-padded to the 15-byte minimum
-/// (Python KISSInterface.py:350-353).
+/// (Python `KISSInterface.read_loop`).
 pub fn beacon_frame_payload(id_callsign: &[u8]) -> Vec<u8> {
     let mut frame = id_callsign.to_vec();
     while frame.len() < 15 {
@@ -89,6 +96,8 @@ async fn spawn_kiss_with_port(
     transport_tx: mpsc::Sender<TransportMessage>,
     port: Box<dyn serialport::SerialPort>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     tracing::info!(
         name = %config.name,
         port = %config.port,
@@ -283,6 +292,8 @@ async fn spawn_kiss_with_port(
 
     Ok(InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(500, 564, false),
         parent_id: None,
         name,
         mode,
@@ -371,6 +382,7 @@ mod tests {
         let driver = spawn_kiss_with_port(config, 1, inbound, Box::new(slave))
             .await
             .unwrap();
+        driver.owner.mark_registered();
         let mut revoke = kiss::frame_with_command(kiss::CMD_READY, &[0]);
         revoke.extend(kiss::frame(b"read barrier"));
         master.write_all(&revoke).unwrap();

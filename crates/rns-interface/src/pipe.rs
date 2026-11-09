@@ -1,5 +1,9 @@
-//! HDLC-framed data over a subprocess's stdin/stdout; respawns on exit.
+//! HDLC-framed data over a subprocess's stdin/stdout. The task retries failed
+//! spawns and respawns after stdout EOF or a read error. The command is split
+//! on whitespace and executed directly: shell quoting, expansion, and
+//! pipelines are not interpreted.
 
+use rns_transport::messages::{InterfacePacketCapacity, InterfaceTransportSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -20,7 +24,8 @@ pub const DEFAULT_RESPAWN_DELAY: f64 = 5.0;
 pub struct PipeInterfaceConfig {
     pub name: String,
     pub command: String,
-    /// Seconds before respawning after subprocess exit.
+    /// Seconds before respawning. Must be finite, non-negative, and representable
+    /// as a `Duration`; this field is not validated before the task starts.
     pub respawn_delay: f64,
     pub mode: InterfaceMode,
 }
@@ -41,6 +46,8 @@ pub async fn spawn_pipe_interface(
     id: InterfaceId,
     transport_tx: mpsc::Sender<TransportMessage>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     let online = Arc::new(AtomicBool::new(true));
     let shared_rxb = Arc::new(AtomicU64::new(0));
     let shared_txb = Arc::new(AtomicU64::new(0));
@@ -189,6 +196,8 @@ pub async fn spawn_pipe_interface(
 
     Ok(InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(500, 1064, false),
         parent_id: None,
         name,
         mode,

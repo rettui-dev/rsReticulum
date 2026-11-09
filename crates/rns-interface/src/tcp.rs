@@ -1,3 +1,4 @@
+use rns_transport::messages::{InterfacePacketCapacity, InterfaceTransportSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -9,7 +10,8 @@ use tokio::sync::mpsc;
 use crate::hdlc;
 use crate::kiss;
 use crate::traits::{
-    InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, handoff_accepted_interface,
+    InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, TunnelIdentity,
+    handoff_accepted_interface, open_client_connection, python_host,
 };
 use rns_transport::messages::{InboundPacket, TransportMessage};
 
@@ -26,15 +28,30 @@ pub const TCP_KEEPIDLE: u32 = 5;
 pub const TCP_KEEPINTVL: u32 = 2;
 pub const TCP_KEEPCNT: u32 = 12;
 
-/// Tuned keepalive (idle/interval/count + Linux `TCP_USER_TIMEOUT`) for plain
-/// TCP client and accepted sockets, matching Python `set_timeouts_linux`.
-pub(crate) fn set_tcp_keepalive_tuned(stream: &TcpStream) {
+/// Python's ordinary TCP or I2P Linux timeout values through the shared Rust
+/// socket tuner. Accepted sockets use ordinary TCP tuning.
+pub(crate) fn set_tcp_keepalive_tuned(stream: &TcpStream, i2p_tunneled: bool) {
+    let (idle, interval, count, user_timeout) = if i2p_tunneled {
+        (
+            crate::i2p::I2P_PROBE_AFTER,
+            crate::i2p::I2P_PROBE_INTERVAL,
+            crate::i2p::I2P_PROBES as u32,
+            crate::i2p::I2P_TCP_USER_TIMEOUT,
+        )
+    } else {
+        (
+            TCP_KEEPIDLE as u64,
+            TCP_KEEPINTVL as u64,
+            TCP_KEEPCNT,
+            DEFAULT_TCP_USER_TIMEOUT,
+        )
+    };
     crate::socket_tuning::set_keepalive_tuned(
         stream,
-        std::time::Duration::from_secs(TCP_KEEPIDLE as u64),
-        std::time::Duration::from_secs(TCP_KEEPINTVL as u64),
-        TCP_KEEPCNT,
-        std::time::Duration::from_secs(DEFAULT_TCP_USER_TIMEOUT as u64),
+        std::time::Duration::from_secs(idle),
+        std::time::Duration::from_secs(interval),
+        count,
+        std::time::Duration::from_secs(user_timeout as u64),
     );
 }
 
@@ -44,11 +61,17 @@ pub struct TcpClientConfig {
     pub target_host: String,
     pub target_port: u16,
     pub kiss_framing: bool,
+    /// Use the longer socket timeouts for a TCP connection tunneled over I2P.
+    pub i2p_tunneled: bool,
     pub connect_timeout_secs: u64,
     pub max_reconnect_tries: Option<usize>,
     pub mode: InterfaceMode,
-    /// Override HW MTU for link MTU discovery (Python `fixed_mtu`, >= 500).
+    /// Override the MTU used for link MTU discovery. Accepted values are
+    /// 500 through 262,144 bytes, inclusive.
     pub fixed_mtu: Option<u32>,
+    /// Identity used to request a signed tunnel synthesis for each non-KISS
+    /// connection. `None`, or an identity without signing material, sends none.
+    pub tunnel_identity: Option<TunnelIdentity>,
 }
 
 impl TcpClientConfig {
@@ -58,11 +81,23 @@ impl TcpClientConfig {
             target_host: host.to_string(),
             target_port: port,
             kiss_framing: false,
+            i2p_tunneled: false,
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT,
             max_reconnect_tries: None,
             mode: InterfaceMode::Full,
             fixed_mtu: None,
+            tunnel_identity: None,
         }
+    }
+
+    /// Python `str(TCPClientInterface)` (TCPInterface.py:457-461).
+    pub fn python_name(&self) -> String {
+        format!(
+            "TCPInterface[{}/{}:{}]",
+            self.name,
+            python_host(&self.target_host),
+            self.target_port
+        )
     }
 }
 
@@ -182,7 +217,7 @@ use crate::socket_tuning::set_socket_buffers;
 async fn tcp_read_loop(
     mut reader: tokio::net::tcp::OwnedReadHalf,
     interface_id: InterfaceId,
-    transport_tx: mpsc::Sender<TransportMessage>,
+    transport_tx: InterfaceTransportSender,
     state: Arc<TcpInterfaceState>,
     kiss_framing: bool,
 ) {
@@ -294,6 +329,16 @@ pub async fn spawn_tcp_client(
     id: InterfaceId,
     transport_tx: mpsc::Sender<TransportMessage>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
+    if config
+        .fixed_mtu
+        .is_some_and(|mtu| !(500..=262144).contains(&mtu))
+    {
+        return Err(crate::traits::InterfaceError::SendFailed(
+            "fixed_mtu must be between 500 and 262144 clear packet bytes".into(),
+        ));
+    }
     let online = Arc::new(AtomicBool::new(false));
     let online2 = online.clone();
     let (tx, rx) = mpsc::channel::<Bytes>(1024);
@@ -310,12 +355,16 @@ pub async fn spawn_tcp_client(
     let task_rxb = shared_rxb.clone();
     let task_txb = shared_txb.clone();
 
+    let python_name = config.python_name();
     let read_task = tokio::spawn(async move {
         let max_tries = config.max_reconnect_tries;
         let mut tries: usize = 0;
         let mut backoff = RECONNECT_WAIT_INITIAL;
+        // Every attempt after the first follows a failure or an outage.
+        let mut attempted = false;
 
         loop {
+            let after_outage = std::mem::replace(&mut attempted, true);
             let addr = format!("{}:{}", config.target_host, config.target_port);
             let stream = match tokio::time::timeout(
                 std::time::Duration::from_secs(config.connect_timeout_secs),
@@ -360,7 +409,7 @@ pub async fn spawn_tcp_client(
                 }
             };
 
-            set_tcp_keepalive_tuned(&stream);
+            set_tcp_keepalive_tuned(&stream, config.i2p_tunneled);
 
             // Nagle off for low-latency packets; larger buffers for bulk transfers.
             let _ = stream.set_nodelay(true);
@@ -368,9 +417,16 @@ pub async fn spawn_tcp_client(
 
             let state = TcpInterfaceState::with_shared_counters(task_rxb.clone(), task_txb.clone());
             state.online.store(true, Ordering::SeqCst);
-            online2.store(true, Ordering::SeqCst);
             tries = 0;
             backoff = RECONNECT_WAIT_INITIAL;
+            // Python synthesizes on every non-KISS connection
+            // (TCPInterface.py:178-179, :298-299).
+            let synthesis = config
+                .tunnel_identity
+                .as_ref()
+                .filter(|_| !kiss_framing)
+                .and_then(|identity| identity.synthesis(&python_name));
+            open_client_connection(&rx, after_outage, &transport_tx, synthesis, &online2).await;
 
             let (reader, writer) = stream.into_split();
 
@@ -424,6 +480,14 @@ pub async fn spawn_tcp_client(
     let bitrate: u64 = 10_000_000;
     Ok(InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(
+            fixed_mtu
+                .unwrap_or_else(|| crate::traits::optimise_mtu(bitrate).unwrap_or(TCP_HW_MTU))
+                .min(262144),
+            262144,
+            fixed_mtu.is_some() || crate::traits::optimise_mtu(bitrate).is_some(),
+        ),
         parent_id: None,
         name,
         mode,
@@ -461,6 +525,8 @@ async fn spawn_tcp_accepted(
     kiss_framing: bool,
     mode: InterfaceMode,
 ) -> InterfaceHandle {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     let online = Arc::new(AtomicBool::new(true));
     let online2 = online.clone();
     let (tx, conn_rx) = mpsc::channel::<Bytes>(1024);
@@ -470,7 +536,7 @@ async fn spawn_tcp_accepted(
     let state = TcpInterfaceState::with_shared_counters(shared_rxb.clone(), shared_txb.clone());
     state.online.store(true, Ordering::SeqCst);
 
-    set_tcp_keepalive_tuned(&stream);
+    set_tcp_keepalive_tuned(&stream, false);
     let _ = stream.set_nodelay(true);
     set_socket_buffers(&stream, 131072);
 
@@ -494,6 +560,14 @@ async fn spawn_tcp_accepted(
     let bitrate: u64 = 10_000_000;
     InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(
+            crate::traits::optimise_mtu(bitrate)
+                .unwrap_or(TCP_HW_MTU)
+                .min(262144),
+            262144,
+            crate::traits::optimise_mtu(bitrate).is_some(),
+        ),
         parent_id: Some(parent_id),
         name,
         mode,
@@ -523,6 +597,8 @@ pub async fn spawn_tcp_server(
     transport_tx: mpsc::Sender<TransportMessage>,
     handle_tx: mpsc::Sender<InterfaceHandle>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+    let transport_tx = InterfaceTransportSender::new(id, transport_tx);
+    let owner = transport_tx.owner();
     let addr = match config.device.as_deref() {
         Some(device) => {
             let ip = address_for_device(device, config.prefer_ipv6).ok_or_else(|| {
@@ -559,7 +635,7 @@ pub async fn spawn_tcp_server(
                         client_id,
                         id,
                         client_name,
-                        transport_tx.clone(),
+                        transport_tx.actor_sender(),
                         kiss_framing,
                         mode,
                     )
@@ -584,6 +660,14 @@ pub async fn spawn_tcp_server(
     let bitrate: u64 = 10_000_000;
     Ok(InterfaceHandle {
         id,
+        owner,
+        packet_capacity: InterfacePacketCapacity::new(
+            crate::traits::optimise_mtu(bitrate)
+                .unwrap_or(TCP_HW_MTU)
+                .min(262144),
+            262144,
+            crate::traits::optimise_mtu(bitrate).is_some(),
+        ),
         parent_id: None,
         name,
         mode,
@@ -609,6 +693,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn client_python_names_match_python() {
+        // Python 1.5.5 `str()` output for these interfaces.
+        for (host, expected) in [
+            ("127.0.0.1", "TCPInterface[Golden Uplink/127.0.0.1:4242]"),
+            ("::1", "TCPInterface[Golden Uplink/[::1]:4242]"),
+            (
+                "hub.example.org",
+                "TCPInterface[Golden Uplink/hub.example.org:4242]",
+            ),
+        ] {
+            assert_eq!(
+                TcpClientConfig::new("Golden Uplink", host, 4242).python_name(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn test_tcp_client_config() {
         let config = TcpClientConfig::new("test", "127.0.0.1", 4242);
         assert_eq!(config.target_port, 4242);
@@ -623,9 +725,8 @@ mod tests {
         assert!(!config.prefer_ipv6);
     }
 
-    /// T1-2 regression: the client/accept paths must apply the TUNED keepalive
-    /// (idle 5s + 12 probes × 2s ≈ 29s dead-peer parity with Python), not just
-    /// SO_KEEPALIVE. Reads the options back via getsockopt.
+    /// Read back Python's Linux timeout values applied by the shared Rust
+    /// socket tuner for ordinary TCP and I2P-tunneled connections.
     #[cfg(unix)]
     #[tokio::test]
     async fn tuned_keepalive_applies_python_probe_values() {
@@ -653,33 +754,35 @@ mod tests {
         let client = client.unwrap();
         let (server, _) = accepted.unwrap();
 
-        for stream in [&client, &server] {
-            set_tcp_keepalive_tuned(stream);
-            let fd = stream.as_ref().as_raw_fd();
-            // BSD getsockopt returns the option bit, not 1 — assert enabled.
-            assert_ne!(get_opt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        for (i2p_tunneled, _expected) in [(false, [5, 2, 12, 24]), (true, [10, 9, 5, 45])] {
+            for stream in [&client, &server] {
+                set_tcp_keepalive_tuned(stream, i2p_tunneled);
+                let fd = stream.as_ref().as_raw_fd();
+                // BSD getsockopt returns the option bit, not 1 — assert enabled.
+                assert_ne!(get_opt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
 
-            #[cfg(target_os = "linux")]
-            let idle = get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE);
-            #[cfg(target_os = "macos")]
-            let idle = get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                assert_eq!(idle, TCP_KEEPIDLE as i32);
+                #[cfg(target_os = "linux")]
+                let idle = get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE);
+                #[cfg(target_os = "macos")]
+                let idle = get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    assert_eq!(idle, _expected[0]);
+                    assert_eq!(
+                        get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
+                        _expected[1]
+                    );
+                    assert_eq!(
+                        get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
+                        _expected[2]
+                    );
+                }
+                #[cfg(target_os = "linux")]
                 assert_eq!(
-                    get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
-                    TCP_KEEPINTVL as i32
-                );
-                assert_eq!(
-                    get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
-                    TCP_KEEPCNT as i32
+                    get_opt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT),
+                    _expected[3] * 1000
                 );
             }
-            #[cfg(target_os = "linux")]
-            assert_eq!(
-                get_opt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT),
-                (DEFAULT_TCP_USER_TIMEOUT * 1000) as i32
-            );
         }
     }
 
@@ -700,12 +803,13 @@ mod tests {
         config.connect_timeout_secs = 2;
 
         let handle = spawn_tcp_client(config, 77, transport_tx).await.unwrap();
+        handle.owner.mark_registered();
 
         let msg = tokio::time::timeout(std::time::Duration::from_secs(10), transport_rx.recv())
             .await
             .expect("expected DeregisterInterface before timeout")
             .expect("transport channel closed");
-        match msg {
+        match crate::traits::test_event_for_handle(msg, &handle) {
             TransportMessage::DeregisterInterface { id } => assert_eq!(id, 77),
             other => panic!("expected DeregisterInterface, got {other:?}"),
         }
@@ -759,6 +863,7 @@ mod tests {
             spawn_tcp_server(server_cfg2, 99, id_gen, transport_tx.clone(), handle_tx)
                 .await
                 .unwrap();
+        server_handle.owner.mark_registered();
         assert_eq!(server_handle.id, 99);
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -768,29 +873,42 @@ mod tests {
             target_host: "127.0.0.1".into(),
             target_port: port,
             kiss_framing: false,
+            i2p_tunneled: false,
             connect_timeout_secs: 5,
             max_reconnect_tries: Some(1),
             mode: InterfaceMode::Full,
             fixed_mtu: None,
+            tunnel_identity: None,
         };
         let client_handle = spawn_tcp_client(client_cfg, 1, transport_tx.clone())
             .await
             .unwrap();
+        client_handle.owner.mark_registered();
 
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
             .await
             .expect("timeout waiting for accepted handle")
             .expect("handle channel closed");
 
+        assert_ne!(accepted.owner, server_handle.owner);
+        assert_ne!(accepted.owner, client_handle.owner);
+        assert_eq!(accepted.packet_capacity.max_wire_packet_bytes, 262144);
         let payload = Bytes::from_static(b"hello from client");
         client_handle.tx.send(payload.clone()).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), transport_rx.recv())
+                .await
+                .is_err(),
+            "the first packet waits for accepted-child registration"
+        );
+        accepted.owner.mark_registered();
 
         let msg = tokio::time::timeout(std::time::Duration::from_secs(3), transport_rx.recv())
             .await
             .expect("timeout waiting for transport message")
             .expect("transport channel closed");
 
-        match msg {
+        match crate::traits::test_event_for_handle(msg, &accepted) {
             TransportMessage::Inbound(pkt) => {
                 assert_eq!(pkt.raw, payload);
                 assert_eq!(pkt.interface_id, accepted.id);
@@ -806,7 +924,7 @@ mod tests {
             .expect("timeout waiting for reply")
             .expect("transport channel closed");
 
-        match msg2 {
+        match crate::traits::test_event_for_handle(msg2, &client_handle) {
             TransportMessage::Inbound(pkt) => {
                 assert_eq!(pkt.raw, reply);
                 assert_eq!(pkt.interface_id, 1);
@@ -853,13 +971,16 @@ mod tests {
             target_host: "127.0.0.1".into(),
             target_port: 1,
             kiss_framing: false,
+            i2p_tunneled: false,
             connect_timeout_secs: 1,
             max_reconnect_tries: Some(2),
             mode: InterfaceMode::Full,
             fixed_mtu: None,
+            tunnel_identity: None,
         };
 
         let handle = spawn_tcp_client(config, 99, transport_tx).await.unwrap();
+        handle.owner.mark_registered();
 
         // Two failed tries with 5s waits each; 20s headroom.
         let result =
@@ -887,6 +1008,7 @@ mod tests {
             spawn_tcp_server(server_cfg, 88, id_gen, transport_tx.clone(), handle_tx)
                 .await
                 .unwrap();
+        server_handle.owner.mark_registered();
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -895,19 +1017,23 @@ mod tests {
             target_host: "127.0.0.1".into(),
             target_port: port,
             kiss_framing: false,
+            i2p_tunneled: false,
             connect_timeout_secs: 5,
             max_reconnect_tries: Some(1),
             mode: InterfaceMode::Full,
             fixed_mtu: None,
+            tunnel_identity: None,
         };
         let client_handle = spawn_tcp_client(client_cfg, 321, transport_tx.clone())
             .await
             .unwrap();
+        client_handle.owner.mark_registered();
 
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
             .await
             .expect("timeout waiting for accepted handle")
             .expect("handle channel closed");
+        accepted.owner.mark_registered();
         let server_side_client_id = accepted.id;
 
         // Abort client-side tasks; server's per-client reader sees EOF and exits.
@@ -919,7 +1045,9 @@ mod tests {
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(std::time::Duration::from_millis(500), transport_rx.recv())
                 .await
-            {
+                .map(|message| {
+                    message.map(|event| crate::traits::test_event_for_handle(event, &accepted))
+                }) {
                 Ok(Some(TransportMessage::DeregisterInterface { id }))
                     if id == server_side_client_id =>
                 {

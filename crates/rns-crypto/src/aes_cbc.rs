@@ -1,12 +1,14 @@
 //! AES-CBC, no padding (callers use [`crate::pkcs7`]). Key length selects:
-//! 16 → AES-128, 32 → AES-256. Wire negotiates AES-256; AES-128 kept for
-//! legacy Token material.
+//! 16 → AES-128, 32 → AES-256. AES-128 supports legacy Token material.
+//! These primitives do not negotiate a cipher or authenticate ciphertext;
+//! [`crate::token`] supplies the authenticated Token format.
 
 use aes::{Aes128, Aes256};
 use alloc::vec::Vec;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use cbc::{Decryptor, Encryptor};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 const AES_BLOCK_SIZE: usize = 16;
 
@@ -46,7 +48,8 @@ pub fn encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, AesCb
         return Err(AesCbcError::NotBlockAligned);
     }
 
-    let mut buf = plaintext.to_vec();
+    // Wiped if an error leaves this plaintext copy unencrypted.
+    let mut buf = Zeroizing::new(plaintext.to_vec());
     match key.len() {
         16 => {
             let enc = Encryptor::<Aes128>::new_from_slices(key, iv)
@@ -68,10 +71,13 @@ pub fn encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, AesCb
         }
         n => return Err(AesCbcError::InvalidKeyLength(n)),
     }
-    Ok(buf)
+    Ok(core::mem::take(&mut *buf))
 }
 
-/// AES-CBC decrypt. Output is still PKCS7-padded; caller strips it.
+/// AES-CBC decrypt without checking authentication or removing padding.
+/// If the sender applied PKCS7 padding, the caller must validate and strip it.
+/// The key must be 16 or 32 bytes, the IV 16 bytes, and the ciphertext a
+/// non-zero multiple of 16 bytes.
 pub fn decrypt(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, AesCbcError> {
     if iv.len() != AES_BLOCK_SIZE {
         return Err(AesCbcError::InvalidIvLength(iv.len()));
@@ -172,6 +178,15 @@ mod tests {
 
         let pt = decrypt(&key, &iv, &ct).unwrap();
         assert_eq!(&pt[..], &plaintext[..]);
+    }
+
+    #[test]
+    fn cipher_state_is_wiped_on_drop() {
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<Encryptor<Aes128>>();
+        wiped_on_drop::<Encryptor<Aes256>>();
+        wiped_on_drop::<Decryptor<Aes128>>();
+        wiped_on_drop::<Decryptor<Aes256>>();
     }
 
     /// Different key sizes must produce different ciphertexts for the same input.

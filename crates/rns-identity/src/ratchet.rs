@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::identity::Identity;
-use crate::persistence;
+use crate::persistence::{self, SecretBytes};
 
 const RATCHET_FILE_MAX_BYTES: usize = 64 * 1024;
 const RATCHET_PACKED_MAX_BYTES: usize = 32 * 1024;
@@ -30,25 +30,38 @@ fn pack_ratchet_keys(keys: &[[u8; 32]]) -> std::io::Result<Zeroizing<Vec<u8>>> {
         .iter()
         .map(|key| serde_bytes::Bytes::new(key))
         .collect();
-    let packed = Zeroizing::new(
-        rmp_serde::to_vec(&byte_keys).map_err(|e| std::io::Error::other(e.to_string()))?,
-    );
+    // Sized up front: a growing buffer would free copies of the keys.
+    let mut packed = Zeroizing::new(Vec::with_capacity(RATCHET_PACKED_MAX_BYTES));
+    rmp_serde::encode::write(&mut *packed, &byte_keys)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     if packed.len() > RATCHET_PACKED_MAX_BYTES {
         return Err(invalid_data("packed ratchet ring exceeds size limit"));
     }
     Ok(packed)
 }
 
+fn encode_ring_file(signature: &[u8; 64], packed: &[u8]) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let persisted = RatchetRingPersistedWrite {
+        signature,
+        ratchets: packed,
+    };
+    // Sized up front: a growing buffer would free copies of the keys.
+    let mut buf = Zeroizing::new(Vec::with_capacity(RATCHET_FILE_MAX_BYTES));
+    rmp_serde::encode::write_named(&mut *buf, &persisted)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if buf.len() > RATCHET_FILE_MAX_BYTES {
+        return Err(invalid_data("ratchet ring file exceeds size limit"));
+    }
+    Ok(buf)
+}
+
 fn unpack_ratchet_keys(packed: &[u8]) -> std::io::Result<Vec<[u8; 32]>> {
     if packed.len() > RATCHET_PACKED_MAX_BYTES {
         return Err(invalid_data("packed ratchet ring exceeds size limit"));
     }
-    let mut encoded_keys: Vec<serde_bytes::ByteBuf> =
+    let encoded_keys: Vec<SecretBytes<'_, RATCHET_PACKED_MAX_BYTES>> =
         rmp_serde::from_slice(packed).map_err(|e| std::io::Error::other(e.to_string()))?;
     if encoded_keys.len() > RATCHET_COUNT {
-        for key in &mut encoded_keys {
-            key.as_mut().zeroize();
-        }
         return Err(invalid_data(format!(
             "ratchet ring contains {} keys; maximum is {RATCHET_COUNT}",
             encoded_keys.len()
@@ -56,18 +69,13 @@ fn unpack_ratchet_keys(packed: &[u8]) -> std::io::Result<Vec<[u8; 32]>> {
     }
 
     if encoded_keys.iter().any(|key| key.len() != 32) {
-        for key in &mut encoded_keys {
-            key.as_mut().zeroize();
-        }
         return Err(invalid_data("ratchet private key must be exactly 32 bytes"));
     }
 
     let mut keys = Vec::with_capacity(RATCHET_COUNT);
-    for encoded in &mut encoded_keys {
-        let mut key = [0u8; 32];
+    keys.resize(encoded_keys.len(), [0u8; 32]);
+    for (key, encoded) in keys.iter_mut().zip(&encoded_keys) {
         key.copy_from_slice(encoded);
-        keys.push(key);
-        encoded.as_mut().zeroize();
     }
     Ok(keys)
 }
@@ -83,7 +91,9 @@ pub enum RatchetRingFormat {
     LegacyRust,
 }
 
-/// A verified ratchet ring plus the format that was read from disk.
+/// A loaded ring and its accepted signature format. Inspect the format when
+/// requiring authentication of every retained key; legacy signatures cover
+/// only the current public key, not the whole historical ring.
 pub struct LoadedRatchetRing {
     ring: RatchetRing,
     format: RatchetRingFormat,
@@ -107,7 +117,9 @@ impl LoadedRatchetRing {
 ///
 /// Index 0 is the most recent key; older keys are retained so decryption can
 /// still succeed for in-flight ciphertexts. All key material is zeroised on
-/// drop and on truncation.
+/// drop and on truncation. Retained private keys still decrypt their historical
+/// ciphertext; forward secrecy after device compromise depends on erasing old
+/// keys and any copies, including persisted rings and backups.
 pub struct RatchetRing {
     keys: Vec<[u8; 32]>,
     last_rotation: f64,
@@ -158,7 +170,8 @@ impl RatchetRing {
         pub_key
     }
 
-    /// True when at least `rotation_interval` seconds have elapsed since the last rotate.
+    /// Whether rotation is due at the current wall time. An unknown age is
+    /// also due; see [`Self::needs_rotation_at`].
     pub fn needs_rotation(&self) -> bool {
         self.needs_rotation_at(wall_time_secs())
     }
@@ -201,7 +214,8 @@ impl RatchetRing {
         }
     }
 
-    /// Replace the live ring with a previously persisted candidate.
+    /// Replace the live ring with a candidate. The caller must persist it first
+    /// when durability is required; this method does not verify persistence.
     pub fn commit_prepared_rotation(&mut self, prepared: PreparedRatchetRotation) -> [u8; 32] {
         let PreparedRatchetRotation {
             mut candidate,
@@ -287,24 +301,29 @@ impl RatchetRing {
     /// should prefer [`Self::save_verified`], which cannot sign the wrong data.
     pub fn save(&self, path: &Path, signature: &[u8; 64]) -> std::io::Result<()> {
         let ratchets_packed = pack_ratchet_keys(&self.keys)?;
-
-        let persisted = Zeroizing::new(RatchetRingPersistedWrite {
-            signature: signature.to_vec(),
-            ratchets: ratchets_packed.to_vec(),
-        });
-        let buf = Zeroizing::new(
-            rmp_serde::to_vec_named(&*persisted)
-                .map_err(|e| std::io::Error::other(e.to_string()))?,
-        );
-        if buf.len() > RATCHET_FILE_MAX_BYTES {
-            return Err(invalid_data("ratchet ring file exceeds size limit"));
-        }
+        let buf = encode_ring_file(signature, &ratchets_packed)?;
         persistence::atomic_write(path, &buf)
     }
 
     /// Sign the packed key list with `identity`, persist it, and verify the
     /// final bytes before returning.
     pub fn save_verified(&self, path: &Path, identity: &Identity) -> std::io::Result<()> {
+        self.save_verified_impl(path, identity, false)
+    }
+
+    /// Sign and persist using [`persistence::durable_write`], with its platform
+    /// barriers and filesystem limits. An uncertain publication is an error,
+    /// never a successful checkpoint.
+    pub fn save_verified_durable(&self, path: &Path, identity: &Identity) -> std::io::Result<()> {
+        self.save_verified_impl(path, identity, true)
+    }
+
+    fn save_verified_impl(
+        &self,
+        path: &Path,
+        identity: &Identity,
+        durable: bool,
+    ) -> std::io::Result<()> {
         let ratchets_packed = pack_ratchet_keys(&self.keys)?;
         let signature = identity.sign(&ratchets_packed).ok_or_else(|| {
             std::io::Error::new(
@@ -313,22 +332,20 @@ impl RatchetRing {
             )
         })?;
 
-        let persisted = Zeroizing::new(RatchetRingPersistedWrite {
-            signature: signature.to_vec(),
-            ratchets: ratchets_packed.to_vec(),
-        });
-        let buf = Zeroizing::new(
-            rmp_serde::to_vec_named(&*persisted)
-                .map_err(|e| std::io::Error::other(e.to_string()))?,
-        );
-        if buf.len() > RATCHET_FILE_MAX_BYTES {
-            return Err(invalid_data("ratchet ring file exceeds size limit"));
+        let buf = encode_ring_file(&signature, &ratchets_packed)?;
+        if durable {
+            persistence::durable_write(path, &buf)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        } else {
+            persistence::atomic_write(path, &buf)
         }
-        persistence::atomic_write(path, &buf)
     }
 
     /// Load the ring, retrying with 1s/2s/4s backoff to ride out transient
-    /// read errors while another process is rewriting the file.
+    /// read or decode errors. Returns the ring and signature without verifying
+    /// that signature. Use [`Self::load_verified`] for authenticated loading.
+    /// This synchronous call can sleep for seven seconds across retries.
     pub fn load(path: &Path) -> std::io::Result<(Self, [u8; 64])> {
         let mut last_err = None;
         let delays_ms = [0, 1000, 2000, 4000];
@@ -338,8 +355,9 @@ impl RatchetRing {
                 std::thread::sleep(std::time::Duration::from_millis(*delay));
             }
 
-            match Self::try_load(path) {
-                Ok(decoded) => return Ok((decoded.ring, decoded.signature)),
+            let data = persistence::read_secret_file(path, RATCHET_FILE_MAX_BYTES);
+            match data.and_then(|data| Self::decode(&data).map(|d| (d.ring, d.signature))) {
+                Ok(loaded) => return Ok(loaded),
                 Err(e) => {
                     if attempt < delays_ms.len() - 1 {
                         tracing::warn!(
@@ -361,9 +379,12 @@ impl RatchetRing {
     ///
     /// Canonical files are verified over the packed key list. Historical Rust
     /// files are accepted only when their old current-public-key signature is
-    /// valid; their unsigned rotation timestamp is deliberately ignored.
+    /// valid; that legacy signature does not authenticate the other retained
+    /// keys. The unsigned rotation timestamp is deliberately ignored. Inspect
+    /// [`LoadedRatchetRing::format`] if the caller requires canonical coverage.
     pub fn load_verified(path: &Path, identity: &Identity) -> std::io::Result<LoadedRatchetRing> {
-        let decoded = Self::try_load(path)?;
+        let data = persistence::read_secret_file(path, RATCHET_FILE_MAX_BYTES)?;
+        let decoded = Self::decode(&data)?;
 
         let format = if identity.verify(&decoded.packed, &decoded.signature) {
             RatchetRingFormat::Canonical
@@ -384,14 +405,9 @@ impl RatchetRing {
         })
     }
 
-    fn try_load(path: &Path) -> std::io::Result<DecodedRatchetRing> {
-        let data = Zeroizing::new(
-            persistence::read_file_bounded(path, RATCHET_FILE_MAX_BYTES)?
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?,
-        );
-
+    fn decode(data: &[u8]) -> std::io::Result<DecodedRatchetRing<'_>> {
         let persisted: RatchetRingPersistedRead =
-            rmp_serde::from_slice(&data).map_err(|e| std::io::Error::other(e.to_string()))?;
+            rmp_serde::from_slice(data).map_err(|e| std::io::Error::other(e.to_string()))?;
 
         if persisted.signature.len() != 64 {
             return Err(std::io::Error::new(
@@ -403,7 +419,7 @@ impl RatchetRing {
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&persisted.signature);
 
-        let packed = Zeroizing::new(persisted.ratchets);
+        let packed = persisted.ratchets;
         let keys = unpack_ratchet_keys(&packed)?;
         let had_legacy_rotation = persisted.last_rotation.is_some();
 
@@ -424,12 +440,15 @@ impl RatchetRing {
     }
 }
 
-/// A verified ratchet ring bound to one crash-safe persistence path.
+/// A signature-checked ratchet ring bound to one persistence path.
 ///
 /// This is the high-level counterpart to Python's
 /// `Destination.enable_ratchets(path)`: opening loads and verifies an existing
 /// Python-compatible ring or creates a signed empty one. Rotations persist a
-/// candidate before replacing the live secret state.
+/// candidate before replacing the live secret state, using
+/// [`persistence::atomic_write`] with best-effort parent-directory fsync.
+/// Callers needing the strict durable transaction path should manage a
+/// [`RatchetRing`] candidate with [`RatchetRing::save_verified_durable`].
 pub struct PersistentRatchetRing {
     path: PathBuf,
     ring: RatchetRing,
@@ -447,6 +466,12 @@ impl std::fmt::Debug for PersistentRatchetRing {
 
 impl PersistentRatchetRing {
     /// Load and verify `path`, or initialize it with a signed empty ring.
+    ///
+    /// Legacy files are accepted even though their signature authenticates
+    /// only the current public key, and this wrapper discards the format
+    /// label. If full-ring authentication is required, first call
+    /// [`RatchetRing::load_verified`] and inspect `LoadedRatchetRing::format`;
+    /// do not treat every successful `open` as canonical-format verification.
     pub fn open(path: impl AsRef<Path>, identity: &Identity) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let ring = if path.is_file() {
@@ -494,7 +519,8 @@ impl PersistentRatchetRing {
         self.ensure_current_at(identity, wall_time_secs())
     }
 
-    /// Deterministic form of [`Self::ensure_current`] for runtime/tests.
+    /// Form of [`Self::ensure_current`] with an explicit clock value. A rotation
+    /// still generates random key material.
     pub fn ensure_current_at(
         &mut self,
         identity: &Identity,
@@ -509,12 +535,13 @@ impl PersistentRatchetRing {
         }
     }
 
-    /// Force a crash-safe rotation now.
+    /// Persist a new rotation before replacing the live ring, using the current clock.
     pub fn rotate(&mut self, identity: &Identity) -> std::io::Result<[u8; 32]> {
         self.rotate_at(identity, wall_time_secs())
     }
 
-    /// Force a crash-safe rotation at an explicit wall-clock time.
+    /// Persist a new rotation before replacing the live ring, using an explicit clock.
+    /// Uses the atomic-write semantics described on [`PersistentRatchetRing`].
     pub fn rotate_at(&mut self, identity: &Identity, now: f64) -> std::io::Result<[u8; 32]> {
         if !now.is_finite() || now < 0.0 {
             return Err(std::io::Error::new(
@@ -528,11 +555,11 @@ impl PersistentRatchetRing {
     }
 }
 
-struct DecodedRatchetRing {
+struct DecodedRatchetRing<'a> {
     ring: RatchetRing,
     signature: [u8; 64],
     had_legacy_rotation: bool,
-    packed: Zeroizing<Vec<u8>>,
+    packed: SecretBytes<'a, RATCHET_FILE_MAX_BYTES>,
 }
 
 /// A rotation candidate owns a duplicate secret ring and zeroises it on drop
@@ -552,20 +579,20 @@ impl PreparedRatchetRotation {
     }
 }
 
-#[derive(Serialize, Zeroize)]
-struct RatchetRingPersistedWrite {
+#[derive(Serialize)]
+struct RatchetRingPersistedWrite<'a> {
     #[serde(with = "serde_bytes")]
-    signature: Vec<u8>,
+    signature: &'a [u8; 64],
     #[serde(with = "serde_bytes")]
-    ratchets: Vec<u8>,
+    ratchets: &'a [u8],
 }
 
 #[derive(Deserialize)]
-struct RatchetRingPersistedRead {
-    #[serde(with = "serde_bytes")]
-    signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    ratchets: Vec<u8>,
+struct RatchetRingPersistedRead<'a> {
+    #[serde(borrow)]
+    signature: SecretBytes<'a, RATCHET_FILE_MAX_BYTES>,
+    #[serde(borrow)]
+    ratchets: SecretBytes<'a, RATCHET_FILE_MAX_BYTES>,
     #[serde(default)]
     last_rotation: Option<f64>,
 }
@@ -636,8 +663,22 @@ impl ReceivedRatchet {
         get_ratchet_id(&self.ratchet_pub)
     }
 
-    /// Persist to `{ratchetdir}/{hex(dest_hash)}` in the shared msgpack format.
+    /// Persist in the shared MessagePack format at the supplied path, creating
+    /// missing parents. Stores conventionally use `{ratchetdir}/{hex(dest_hash)}`.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.save_impl(path, false)
+    }
+
+    /// Persist a received public ratchet with strict platform barriers.
+    ///
+    /// The caller must establish the complete parent namespace with the strict
+    /// directory helpers before publishing or checkpointing cryptographic state.
+    /// Unlike the legacy cache writer, this method never creates missing parents.
+    pub fn save_durable(&self, path: &Path) -> std::io::Result<()> {
+        self.save_impl(path, true)
+    }
+
+    fn save_impl(&self, path: &Path, durable: bool) -> std::io::Result<()> {
         let persisted = ReceivedRatchetPersisted {
             ratchet: self.ratchet_pub.to_vec(),
             received: self.received_at,
@@ -645,11 +686,17 @@ impl ReceivedRatchet {
         let buf = rmp_serde::to_vec_named(&persisted)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        if let Some(parent) = path.parent() {
+        if !durable && let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        persistence::atomic_write(path, &buf)
+        if durable {
+            persistence::durable_write(path, &buf)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        } else {
+            persistence::atomic_write(path, &buf)
+        }
     }
 
     pub fn load(path: &Path) -> std::io::Result<Self> {
@@ -689,8 +736,9 @@ pub fn ratchet_public_bytes(ratchet_prv: &[u8; 32]) -> [u8; 32] {
     prv.public_key().to_bytes()
 }
 
-/// Sweep `dir`, deleting expired and unparseable ratchet files. Returns the
-/// number of files removed.
+/// Sweep `dir`, deleting expired ratchets and files that fail loading for any
+/// reason, including read errors. Returns the number successfully removed.
+/// Use only a directory dedicated to received-ratchet cache files.
 ///
 /// Only touches disk; pair with [`purge_expired_ratchets_in_memory`] when an
 /// in-memory cache is also kept.
@@ -732,6 +780,8 @@ pub fn purge_expired_ratchets_in_memory<K: Eq + std::hash::Hash>(
 }
 
 /// Per-destination cache of remote ratchet public keys, with optional disk backing.
+/// Callers validate announces before insertion. Disk writes are best-effort;
+/// errors are logged while the in-memory entry is still updated.
 pub struct ReceivedRatchetStore {
     entries: HashMap<[u8; 16], ReceivedRatchet>,
     storage_dir: Option<PathBuf>,
@@ -754,14 +804,16 @@ impl ReceivedRatchetStore {
         }
     }
 
-    /// Record `ratchet_pub` for `dest_hash`. Re-inserting the identical key is a no-op;
-    /// any other value replaces the entry and is written to disk when backed.
+    /// Record `ratchet_pub` for `dest_hash`. Re-inserting the identical key
+    /// already in memory is a no-op. Other values replace the entry and attempt
+    /// a disk write when backed; write errors are logged, not returned.
     pub fn remember(&mut self, dest_hash: [u8; 16], ratchet_pub: [u8; 32]) {
         self.remember_at(dest_hash, ratchet_pub, wall_time_secs());
     }
 
     /// Record a ratchet with an explicit local receive time. Re-inserting the
-    /// same key remains a no-op and therefore cannot extend its lifetime.
+    /// same key already in memory remains a no-op and cannot extend its lifetime.
+    /// This does not load an existing disk entry before comparing keys.
     pub fn remember_at(&mut self, dest_hash: [u8; 16], ratchet_pub: [u8; 32], received_at: f64) {
         if let Some(existing) = self.entries.get(&dest_hash)
             && existing.ratchet_pub == ratchet_pub
@@ -787,7 +839,8 @@ impl ReceivedRatchetStore {
     }
 
     /// Return the current ratchet public key for `dest_hash`, loading from
-    /// disk on miss. Yields `None` if the entry is expired or absent.
+    /// disk on miss. Yields `None` if the entry is expired, absent, or cannot be
+    /// loaded. Disk load failures are logged.
     pub fn get(&mut self, dest_hash: &[u8; 16]) -> Option<[u8; 32]> {
         self.get_at(dest_hash, wall_time_secs())
     }
@@ -1122,8 +1175,8 @@ mod tests {
         let keys = vec![[0x44; 32]; RATCHET_COUNT + 1];
         let packed = rmp_serde::to_vec(&keys).unwrap();
         let envelope = RatchetRingPersistedWrite {
-            signature: vec![0u8; 64],
-            ratchets: packed,
+            signature: &[0u8; 64],
+            ratchets: &packed,
         };
         std::fs::write(&path, rmp_serde::to_vec_named(&envelope).unwrap()).unwrap();
         assert_eq!(
@@ -1194,6 +1247,26 @@ mod tests {
 
         assert!(!ring.set_ratchet_interval(0));
         assert_eq!(ring.ratchet_interval(), 60);
+    }
+
+    #[test]
+    fn strict_received_ratchet_refuses_missing_namespace_without_creating_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "reticulum-received-strict-{}",
+            hex::encode(rns_crypto::random::random_32())
+        ));
+        let path = dir.join("identity/ratchets/received/peer");
+        let received = ReceivedRatchet::new_at([7; 32], 100.);
+        assert!(received.save_durable(&path).is_err());
+        assert!(
+            !dir.exists(),
+            "strict writes must not create weak parent entries"
+        );
+
+        // The legacy, non-acknowledged cache API keeps its historical behavior.
+        received.save(&path).unwrap();
+        assert_eq!(ReceivedRatchet::load(&path).unwrap().ratchet_pub, [7; 32]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
