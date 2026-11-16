@@ -1,130 +1,154 @@
-//! rnpath-rs — path and routing management.
+//! rnpath-rs — path and routing management, following `RNS/Utilities/rnpath.py`.
 //!
-//! Local mode supports the full table/rate/blackhole surface via HMAC RPC
-//! (TCP or shared Unix socket).
-//! Remote mode (`-R <hash> -i <identity>`) is read-only (`--table` / `--rates`);
-//! `-p <hash>` fetches a remote transport's published blackhole list.
+//! Local actions query the shared instance over its RPC control port. `-R`
+//! manages a remote transport through `rnstransport.remote.management`, and
+//! `-p` fetches a remote transport's published blackhole list.
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 
+use rns_identity::destination::Destination;
+use rns_identity::identity::Identity;
 use rns_runtime::config::Config;
 use rns_runtime::lifecycle::ShutdownSignal;
-use rns_runtime::link_client::{LinkClient, LinkClientError};
+use rns_runtime::link_client::{LinkClient, LinkClientError, RequestFailure};
 use rns_runtime::platform::resolve_config_dir;
-use rns_runtime::reticulum::{ReticulumConfig, SharedInstanceRpcEndpoint, init};
+use rns_runtime::reticulum::{
+    InitOptions, InstanceMode, ReticulumConfig, ReticulumHandle, SharedInstanceRpcEndpoint, init,
+    init_with_options,
+};
 use rns_runtime::rpc::{self, RpcRequest, RpcResponse};
-use rns_tools::{format, hash};
+use rns_tools::RS_RETICULUM_VERSION;
+use rns_tools::format::{PyNum, pretty_cost, pretty_hex_rep, prettytime, py_float_repr, py_round};
+use rns_transport::constants::PATH_REQUEST_TIMEOUT;
+use rns_transport::messages::PathRequestOptions;
 
-const DEFAULT_TIMEOUT_SECS: u64 = 5;
-const REMOTE_TIMEOUT_SECS: u64 = 30;
+const LOCAL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Budget for link establishment and the request once a remote path is known.
+const REMOTE_LINK_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_HOPS: u8 = 8;
 const MGMT_APP: &str = "rnstransport.remote.management";
 const BLACKHOLE_APP: &str = "rnstransport.info.blackhole";
-use rns_tools::RS_RETICULUM_VERSION;
+const SPINNER: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
+/// rnpath.py.
+const OUTPUT_RST: &str = "\r                                                          \r";
+/// rnpath.py.
+const LOOKUP_RST: &str = "\r                                                       \r";
+const DEST_LENGTH_INVALID: &str =
+    "Destination length is invalid, must be 32 hexadecimal characters (16 bytes).";
+const DEST_INVALID: &str = "Invalid destination entered. Check your input.";
+const HASH_LENGTH_INVALID: &str =
+    "Hash length is invalid, must be 32 hexadecimal characters (16 bytes).";
+const HASH_INVALID: &str = "Invalid hash entered. Check your input.";
+/// Python's `len(None)` error, printed when a flag needs the missing destination.
+const NO_DESTINATION: &str = "object of type 'NoneType' has no len()";
+
+/// Rust-only spelling the 1.3 and 1.4 releases accepted, kept for existing
+/// scripts (upstream has `--config` only).
+const DEPRECATED_SPELLINGS: &[(&str, &str)] = &[("-c", "--config")];
 
 #[derive(Parser)]
 #[command(
     name = "rnpath-rs",
-    about = "Reticulum path management",
+    about = "Reticulum Path Management Utility",
     disable_version_flag = true
 )]
 struct Args {
-    /// Destination hash for a path request or table/rate filter; with -p, the remote transport hash.
-    destination: Option<String>,
-
-    /// Show the full path table.
-    #[arg(short, long)]
-    table: bool,
-
-    /// Show announce rate-limiting table.
-    #[arg(short, long)]
-    rates: bool,
-
-    /// Drop the path to a specific destination.
-    #[arg(short, long)]
-    drop: Option<String>,
-
-    /// Drop all queued announces on all interfaces.
-    #[arg(short = 'D', long)]
-    drop_announces: bool,
-
-    /// Drop all paths routed via a specific transport identity.
-    #[arg(short = 'x', long)]
-    drop_via: Option<String>,
-
-    /// Filter path table by maximum hops.
-    #[arg(short, long)]
-    max: Option<u8>,
-
-    /// List blackholed identities.
-    #[arg(short, long)]
-    blackholed: bool,
-
-    /// View a remote transport's published blackhole list; supply its hash as DESTINATION or with -R.
-    #[arg(short = 'p', long = "blackholed-list")]
-    blackholed_list: bool,
-
-    /// Blackhole an identity (pass its hash).
-    #[arg(short = 'B', long)]
-    blackhole: Option<String>,
-
-    /// Remove the blackhole on an identity.
-    #[arg(short = 'U', long)]
-    unblackhole: Option<String>,
-
-    /// Blackhole duration (hours, float).
-    #[arg(long)]
-    duration: Option<f64>,
-
-    /// Reason to record on the blackhole entry.
-    #[arg(long)]
-    reason: Option<String>,
-
-    /// Print table and list results as JSON.
-    /// Known limitation: interface names and blackhole reasons are not fully JSON-escaped.
-    #[arg(short, long)]
-    json: bool,
-
-    /// Alternative config directory.
-    #[arg(short = 'c', long)]
+    /// Path to alternative Reticulum config directory
+    #[arg(long, short_alias = 'c')]
     config: Option<String>,
 
-    /// Remote transport hash (32 hex chars). Query that node over Reticulum.
-    /// Remote management supports --table and --rates; -p queries the published
-    /// blackhole list instead. Mutations are local-only.
-    #[arg(short = 'R', long = "remote")]
-    remote: Option<String>,
-
-    /// Identity for remote authentication (required for -R management; optional with -p).
-    #[arg(short = 'i', long)]
-    identity: Option<PathBuf>,
-
-    /// Local RPC wait in seconds; also sets path-request wait and the remote-query fallback.
-    /// Defaults without this option: 5 seconds for local RPC, 15 for path requests, 30 remote.
-    #[arg(short = 'w', long)]
-    timeout: Option<u64>,
-
-    /// Remote query protocol budget in seconds; overrides -w. Transport work can add time.
-    #[arg(short = 'W', long = "remote-timeout")]
-    remote_timeout: Option<u64>,
-
-    /// Print version and exit.
+    /// Show program's version number and exit
     #[arg(long)]
     version: bool,
 
-    /// Increase verbosity.
-    #[arg(short, action = clap::ArgAction::Count)]
-    verbose: u8,
+    /// Show all known paths
+    #[arg(short, long)]
+    table: bool,
 
-    /// Case-sensitive substring in identity, reason or source for the remote blackhole list.
+    /// Sort the path table by last use, most recent first
+    #[arg(short = 'u', long)]
+    usage: bool,
+
+    /// Maximum hops to filter path table by
+    #[arg(short = 'm', long, value_name = "hops", allow_negative_numbers = true)]
+    max: Option<i64>,
+
+    /// Show announce rate info
+    #[arg(short, long)]
+    rates: bool,
+
+    /// Remove the path to a destination
+    #[arg(short, long)]
+    drop: bool,
+
+    /// Drop all queued announces
+    #[arg(short = 'D', long)]
+    drop_announces: bool,
+
+    /// Drop all paths via specified transport instance
+    #[arg(short = 'x', long)]
+    drop_via: bool,
+
+    /// Timeout before giving up
+    #[arg(short = 'w', long = "timeout", value_name = "seconds", default_value_t = PATH_REQUEST_TIMEOUT)]
+    timeout: f64,
+
+    /// Transport identity hash of remote instance to manage
+    #[arg(short = 'R', long = "remote", value_name = "hash")]
+    remote: Option<String>,
+
+    /// Path to identity used for remote management
+    #[arg(short = 'i', long = "identity", value_name = "path")]
+    identity: Option<PathBuf>,
+
+    /// Timeout before giving up on remote queries
+    #[arg(short = 'W', long = "remote-timeout", value_name = "seconds", default_value_t = PATH_REQUEST_TIMEOUT)]
+    remote_timeout: f64,
+
+    /// List blackholed identities
+    #[arg(short, long)]
+    blackholed: bool,
+
+    /// Blackhole identity
+    #[arg(short = 'B', long)]
+    blackhole: bool,
+
+    /// Unblackhole identity
+    #[arg(short = 'U', long)]
+    unblackhole: bool,
+
+    /// Duration of blackhole enforcement in hours
+    #[arg(long)]
+    duration: Option<f64>,
+
+    /// Reason for blackholing identity
+    #[arg(long)]
+    reason: Option<String>,
+
+    /// View published blackhole list for remote transport instance
+    #[arg(short = 'p', long = "blackholed-list")]
+    blackholed_list: bool,
+
+    /// Output in JSON format
+    #[arg(short, long)]
+    json: bool,
+
+    /// Hexadecimal hash of the destination
+    destination: Option<String>,
+
+    /// Filter for remote blackhole list view
     list_filter: Option<String>,
+
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    verbose: u8,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -132,16 +156,16 @@ pub(crate) async fn main() -> ExitCode {
     let args = Args::parse();
 
     if args.version {
-        println!("rnpath-rs {RS_RETICULUM_VERSION}");
+        println!(
+            "{}",
+            rns_tools::version_line("rnpath-rs", RS_RETICULUM_VERSION, &[])
+        );
         return ExitCode::SUCCESS;
     }
+    rns_tools::warn_deprecated_spellings("rnpath-rs", DEPRECATED_SPELLINGS);
 
-    let level = match args.verbose {
-        0 => tracing::Level::WARN,
-        1 => tracing::Level::INFO,
-        _ => tracing::Level::DEBUG,
-    };
-    let config_dir = rns_runtime::platform::resolve_config_dir(args.config.as_deref());
+    let level = rns_tools::Utility::Rnpath.loglevel(None, args.verbose, 0, false);
+    let config_dir = resolve_config_dir(args.config.as_deref());
     rns_tools::init_tracing(
         level,
         rns_tools::config_log_timestamps(&config_dir),
@@ -149,152 +173,170 @@ pub(crate) async fn main() -> ExitCode {
         std::io::stdout,
     );
 
-    if args.blackholed_list {
-        return run_remote_blackhole_list(args).await;
-    }
-
-    if args.remote.is_some() {
-        return run_remote(args).await;
-    }
-
-    if !local_action_requested(&args) {
-        eprintln!("rnpath-rs: no action specified (use --help)");
-        return ExitCode::from(2);
-    }
-    if let Err(e) = validate_local_hash_args(&args) {
-        eprintln!("rnpath-rs: {e}");
-        return ExitCode::from(2);
-    }
-
-    let config_dir = resolve_config_dir(args.config.as_deref());
-    let config_path = config_dir.join("config");
-    let config = match Config::from_file(&config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "rnpath-rs: could not read config at {}: {e}",
-                config_path.display()
-            );
-            return ExitCode::from(1);
+    let destination = args.destination.as_deref().filter(|d| !d.is_empty());
+    // rnpath.py.
+    if !(args.drop_announces
+        || args.table
+        || args.rates
+        || destination.is_some()
+        || args.drop_via
+        || args.blackholed)
+    {
+        let help = <Args as clap::CommandFactory>::command()
+            .render_help()
+            .to_string();
+        println!();
+        print!("{help}");
+        if !help.ends_with('\n') {
+            println!();
         }
-    };
-    let rc = ReticulumConfig::from_config(&config);
+        println!();
+        return ExitCode::SUCCESS;
+    }
 
-    let rpc_key = match local_rpc_key(&config_dir, &rc) {
-        Some(k) => k,
-        None => {
-            eprintln!(
-                "rnpath-rs: no rpc_key configured and no transport identity at {} — cannot query rnsd.",
-                config_path.display()
-            );
-            return ExitCode::from(1);
-        }
-    };
+    if args.blackholed_list && !args.blackholed {
+        return run_remote_blackhole_list(&args).await;
+    }
+    if let Some(remote) = args.remote.as_deref() {
+        return run_remote(&args, remote).await;
+    }
 
-    let ctx = ClientCtx {
-        endpoint: rc.shared_rpc_endpoint(&std::env::temp_dir()),
-        config_dir,
-        rpc_key,
-        timeout: std::time::Duration::from_secs(args.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS)),
-        explicit_timeout: args.timeout.map(std::time::Duration::from_secs),
+    let ctx = match ClientCtx::load(&config_dir) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
     };
+    // rnpath.py
+    let registration = rns_tools::RpcRegistration::want(
+        ctx.endpoint.clone(),
+        ctx.rpc_key.clone(),
+        &[MGMT_APP, BLACKHOLE_APP],
+        LOCAL_RPC_TIMEOUT,
+    )
+    .await;
+    let code = dispatch_local(&args, &ctx, destination).await;
+    registration.release().await;
+    code
+}
 
-    // First matching branch wins when multiple action flags are passed.
+async fn dispatch_local(args: &Args, ctx: &ClientCtx, destination: Option<&str>) -> ExitCode {
+    // Dispatch order of rnpath.py.
+    if args.blackholed {
+        return show_blackholed(ctx, destination).await;
+    }
+    if args.blackhole {
+        return do_blackhole(ctx, destination, args.duration, args.reason.clone()).await;
+    }
+    if args.unblackhole {
+        return do_unblackhole(ctx, destination).await;
+    }
     if args.table {
-        return show_path_table(&ctx, args.max, args.json, args.destination.as_deref()).await;
+        return show_path_table(ctx, destination, args.max, args.json, args.usage).await;
     }
     if args.rates {
-        return show_rate_table(&ctx, args.json, args.destination.as_deref()).await;
-    }
-    if args.blackholed {
-        return show_blackholed(&ctx, args.json).await;
-    }
-    if let Some(dest_hex) = args.drop.as_deref() {
-        return drop_path(&ctx, dest_hex).await;
+        return show_rate_table(ctx, destination, args.json).await;
     }
     if args.drop_announces {
-        return drop_announces(&ctx).await;
+        return drop_announces(ctx).await;
     }
-    if let Some(via_hex) = args.drop_via.as_deref() {
-        return drop_all_via(&ctx, via_hex).await;
+    if args.drop {
+        return drop_path(ctx, destination).await;
     }
-    if let Some(h) = args.blackhole.as_deref() {
-        return do_blackhole(&ctx, h, args.duration, args.reason).await;
+    if args.drop_via {
+        return drop_all_via(ctx, destination).await;
     }
-    if let Some(h) = args.unblackhole.as_deref() {
-        return do_unblackhole(&ctx, h).await;
-    }
-    if let Some(dest) = args.destination.as_deref() {
-        return query_path(&ctx, dest).await;
-    }
-
-    unreachable!("local action was validated before config load")
+    query_path(ctx, destination, args.timeout).await
 }
 
-fn local_action_requested(args: &Args) -> bool {
-    args.table
-        || args.rates
-        || args.blackholed
-        || args.drop.is_some()
-        || args.drop_announces
-        || args.drop_via.is_some()
-        || args.blackhole.is_some()
-        || args.unblackhole.is_some()
-        || args.destination.is_some()
+/// rnpath.py and its copies: a 32-character hex destination.
+fn parse_destination(input: Option<&str>) -> Result<[u8; 16], &'static str> {
+    parse_hex16(input, DEST_LENGTH_INVALID, DEST_INVALID)
 }
 
-fn validate_hash_arg(value: Option<&str>) -> Result<(), String> {
-    if let Some(value) = value {
-        hash::parse_dest_hash(value)?;
+/// rnpath.py.
+fn parse_hash(input: Option<&str>) -> Result<[u8; 16], &'static str> {
+    parse_hex16(input, HASH_LENGTH_INVALID, HASH_INVALID)
+}
+
+fn parse_hex16(
+    input: Option<&str>,
+    length_msg: &'static str,
+    invalid_msg: &'static str,
+) -> Result<[u8; 16], &'static str> {
+    let input = input.ok_or(NO_DESTINATION)?;
+    if input.chars().count() != 32 {
+        return Err(length_msg);
     }
-    Ok(())
-}
-
-fn validate_local_hash_args(args: &Args) -> Result<(), String> {
-    validate_hash_arg(args.destination.as_deref())?;
-    validate_hash_arg(args.drop.as_deref())?;
-    validate_hash_arg(args.drop_via.as_deref())?;
-    validate_hash_arg(args.blackhole.as_deref())?;
-    validate_hash_arg(args.unblackhole.as_deref())?;
-    Ok(())
+    let bytes = hex::decode(input).map_err(|_| invalid_msg)?;
+    bytes.try_into().map_err(|_| invalid_msg)
 }
 
 fn local_rpc_key(config_dir: &Path, rc: &ReticulumConfig) -> Option<Vec<u8>> {
     if let Some(key) = rc.rpc_key.as_ref() {
         return Some(key.clone());
     }
-    let paths = rns_runtime::platform::StoragePaths::from_config_dir(config_dir);
-    let identity =
-        rns_identity::identity::Identity::from_file(&paths.storage_dir.join("transport_identity"))
-            .ok()?;
+    let identity = Identity::from_file(&transport_identity_path(config_dir)).ok()?;
     let private_key = identity.get_private_key()?;
     Some(rpc::derive_rpc_key(&*private_key).to_vec())
+}
+
+fn transport_identity_path(config_dir: &Path) -> PathBuf {
+    rns_runtime::platform::StoragePaths::from_config_dir(config_dir)
+        .storage_dir
+        .join("transport_identity")
 }
 
 struct ClientCtx {
     endpoint: SharedInstanceRpcEndpoint,
     config_dir: PathBuf,
     rpc_key: Vec<u8>,
-    timeout: std::time::Duration,
-    /// `-w` as given; `None` means path requests wait `PATH_REQUEST_TIMEOUT`.
-    explicit_timeout: Option<std::time::Duration>,
+    static_transport_identity: bool,
+}
+
+impl ClientCtx {
+    fn load(config_dir: &Path) -> Result<Self, ExitCode> {
+        let config_path = config_dir.join("config");
+        let config = Config::from_file(&config_path).map_err(|e| {
+            eprintln!(
+                "rnpath-rs: could not read config at {}: {e}",
+                config_path.display()
+            );
+            ExitCode::from(1)
+        })?;
+        let rc = ReticulumConfig::from_config(&config);
+        let Some(rpc_key) = local_rpc_key(config_dir, &rc) else {
+            eprintln!(
+                "rnpath-rs: no rpc_key configured and no transport identity at {} — cannot query rnsd.",
+                config_path.display()
+            );
+            return Err(ExitCode::from(1));
+        };
+        Ok(Self {
+            endpoint: rc.shared_rpc_endpoint(&std::env::temp_dir()),
+            config_dir: config_dir.to_path_buf(),
+            rpc_key,
+            static_transport_identity: rc.static_transport_identity,
+        })
+    }
+
+    /// `RNS.Transport.identity` of a shared-instance client: ephemeral unless
+    /// `static_transport_identity` is set (Transport.py).
+    fn local_transport_identity(&self) -> Option<[u8; 16]> {
+        if !self.static_transport_identity {
+            return None;
+        }
+        Identity::from_file(&transport_identity_path(&self.config_dir))
+            .ok()
+            .map(|identity| identity.hash)
+    }
 }
 
 async fn request(ctx: &ClientCtx, req: &RpcRequest) -> Result<RpcResponse, LocalRpcFailure> {
-    request_with_timeout(ctx, req, ctx.timeout).await
-}
-
-async fn request_with_timeout(
-    ctx: &ClientCtx,
-    req: &RpcRequest,
-    timeout: std::time::Duration,
-) -> Result<RpcResponse, LocalRpcFailure> {
     let result = match &ctx.endpoint {
         SharedInstanceRpcEndpoint::Tcp(port) => {
-            rpc::connect_and_request(*port, &ctx.rpc_key, req, timeout).await
+            rpc::connect_and_request(*port, &ctx.rpc_key, req, LOCAL_RPC_TIMEOUT).await
         }
         SharedInstanceRpcEndpoint::Unix(socket_path) => {
-            rpc::connect_unix_and_request(socket_path, &ctx.rpc_key, req, timeout).await
+            rpc::connect_unix_and_request(socket_path, &ctx.rpc_key, req, LOCAL_RPC_TIMEOUT).await
         }
     };
     result.map_err(|source| LocalRpcFailure {
@@ -302,6 +344,16 @@ async fn request_with_timeout(
         config_dir: ctx.config_dir.clone(),
         source,
     })
+}
+
+fn rpc_failed(e: LocalRpcFailure) -> ExitCode {
+    eprintln!("rnpath-rs: {e}");
+    ExitCode::from(1)
+}
+
+fn unexpected(response: RpcResponse) -> ExitCode {
+    eprintln!("rnpath-rs: unexpected response: {response:?}");
+    ExitCode::from(1)
 }
 
 #[derive(Debug)]
@@ -376,374 +428,530 @@ fn local_rpc_failure_message(
     }
 }
 
-fn optional_dest_filter(value: Option<&str>) -> Result<Option<[u8; 16]>, String> {
-    value.map(hash::parse_dest_hash).transpose()
+/// rnpath.py: `-b` lists the shared instance's blackhole list.
+async fn show_blackholed(ctx: &ClientCtx, filter: Option<&str>) -> ExitCode {
+    let entries = match request(ctx, &RpcRequest::GetBlackholedIdentities).await {
+        Ok(RpcResponse::BlackholeList(entries)) => entries,
+        Ok(RpcResponse::Error(e)) => {
+            println!("Could not get blackholed identities from RNS instance: {e}");
+            return ExitCode::from(20);
+        }
+        Ok(other) => return unexpected(other),
+        Err(e) => {
+            println!("Could not get blackholed identities from RNS instance: {e}");
+            return ExitCode::from(20);
+        }
+    };
+    let entries: Vec<BlackholeLine> = entries
+        .into_iter()
+        .map(|e| BlackholeLine {
+            identity: e.identity_hash,
+            until: e.until,
+            reason: e.reason.unwrap_or_default(),
+            source: e.source,
+        })
+        .collect();
+    print_blackhole_list(
+        &entries,
+        filter,
+        ctx.local_transport_identity(),
+        now_epoch(),
+    )
 }
 
-async fn show_path_table(
-    ctx: &ClientCtx,
-    max_hops: Option<u8>,
-    json: bool,
-    destination_filter: Option<&str>,
+struct BlackholeLine {
+    identity: Vec<u8>,
+    until: Option<f64>,
+    reason: String,
+    source: Option<Vec<u8>>,
+}
+
+/// rnpath.py, shared by `-b` and `-p`.
+fn print_blackhole_list(
+    entries: &[BlackholeLine],
+    filter: Option<&str>,
+    own_transport_id: Option<[u8; 16]>,
+    now: f64,
 ) -> ExitCode {
-    let destination_filter = match optional_dest_filter(destination_filter) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    let mut resp = match request(ctx, &RpcRequest::GetPathTable { max_hops }).await {
-        Ok(RpcResponse::PathTable(v)) => v,
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            return ExitCode::from(1);
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Some(dest) = destination_filter {
-        resp.retain(|entry| entry.hash.as_slice() == dest);
+    if entries.is_empty() {
+        println!("No blackholed identity data available");
+        return ExitCode::from(20);
     }
-
-    if json {
-        println!("{}", path_table_json(&resp));
-        return ExitCode::SUCCESS;
-    }
-
-    if resp.is_empty() {
-        println!("Path table is empty.");
-        return ExitCode::SUCCESS;
-    }
-    println!(
-        "{:<36} {:>5} {:<36} Interface",
-        "Destination", "Hops", "Via"
-    );
-    for e in &resp {
-        let via = e
-            .via
-            .as_ref()
-            .map(hex::encode)
-            .unwrap_or_else(|| "-".to_string());
-        println!(
-            "{:<36} {:>5} {:<36} {}",
-            hex::encode(&e.hash),
-            e.hops,
-            via,
-            e.interface
-        );
+    for line in blackhole_lines(entries, filter, own_transport_id, now) {
+        println!("{line}");
     }
     ExitCode::SUCCESS
 }
 
-async fn show_rate_table(
-    ctx: &ClientCtx,
-    json: bool,
-    destination_filter: Option<&str>,
-) -> ExitCode {
-    let destination_filter = match optional_dest_filter(destination_filter) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    let mut resp = match request(ctx, &RpcRequest::GetRateTable).await {
-        Ok(RpcResponse::RateTable(v)) => v,
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            return ExitCode::from(1);
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Some(dest) = destination_filter {
-        resp.retain(|entry| entry.hash.as_slice() == dest);
-    }
-    print_rate_table(&resp, json)
-}
-
-fn print_rate_table(resp: &[rpc::RateTableEntry], json: bool) -> ExitCode {
-    if json {
-        print!("[");
-        for (i, e) in resp.iter().enumerate() {
-            if i > 0 {
-                print!(",");
+fn blackhole_lines(
+    entries: &[BlackholeLine],
+    filter: Option<&str>,
+    own_transport_id: Option<[u8; 16]>,
+    now: f64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for entry in entries {
+        let identity = pretty_hex_rep(&entry.identity);
+        let until = match entry.until {
+            Some(until) if until != 0.0 => {
+                format!(
+                    "for {}",
+                    prettytime(PyNum::Float((until - now).max(0.0)), false)
+                )
             }
-            print!(
-                "{{\"hash\":\"{}\",\"violations\":{},\"blocked_until\":{}}}",
-                hex::encode(&e.hash),
-                e.rate_violations,
-                e.blocked_until
-            );
-        }
-        println!("]");
-        return ExitCode::SUCCESS;
-    }
-
-    if resp.is_empty() {
-        println!("Rate table is empty.");
-        return ExitCode::SUCCESS;
-    }
-    println!(
-        "{:<36} {:>10} {:>12}",
-        "Destination", "Violations", "Blocked"
-    );
-    for e in resp {
-        let blocked = if e.blocked_until > 0.0 {
-            format::pretty_time(e.blocked_until - now_epoch())
+            _ => "indefinitely".to_string(),
+        };
+        let reason = if entry.reason.is_empty() {
+            String::new()
         } else {
-            "-".to_string()
+            format!(" ({})", truncate_reason(&entry.reason))
         };
-        println!(
-            "{:<36} {:>10} {:>12}",
-            hex::encode(&e.hash),
-            e.rate_violations,
-            blocked
-        );
-    }
-    ExitCode::SUCCESS
-}
-
-async fn show_blackholed(ctx: &ClientCtx, json: bool) -> ExitCode {
-    let resp = match request(ctx, &RpcRequest::GetBlackholedIdentities).await {
-        Ok(RpcResponse::BlackholeList(v)) => v,
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            return ExitCode::from(1);
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    if json {
-        print!("[");
-        for (i, e) in resp.iter().enumerate() {
-            if i > 0 {
-                print!(",");
+        let by = match entry.source.as_deref() {
+            Some(source) if Some(source) != own_transport_id.as_ref().map(|id| &id[..]) => {
+                format!(" by {}", pretty_hex_rep(source))
             }
-            let reason = e.reason.as_deref().unwrap_or("manual");
-            let until = e
-                .until
-                .map(|u| format!("{u}"))
-                .unwrap_or_else(|| "null".to_string());
-            print!(
-                "{{\"identity\":\"{}\",\"reason\":\"{}\",\"until\":{}}}",
-                hex::encode(&e.identity_hash),
-                reason,
-                until
-            );
-        }
-        println!("]");
-        return ExitCode::SUCCESS;
-    }
-
-    if resp.is_empty() {
-        println!("No identities are blackholed.");
-        return ExitCode::SUCCESS;
-    }
-    println!("Blackholed identities:");
-    println!("  {:<32}  {:<18}  {:<10}", "identity", "reason", "expires");
-    for e in &resp {
-        let reason = e.reason.as_deref().unwrap_or("manual");
-        let expires = match e.until {
-            Some(u) => {
-                let now = now_epoch();
-                let secs = (u - now) as i64;
-                if secs <= 0 {
-                    "expired".to_string()
-                } else if secs >= 3600 {
-                    format!("{}h", secs / 3600)
-                } else if secs >= 60 {
-                    format!("{}m", secs / 60)
-                } else {
-                    format!("{}s", secs)
-                }
-            }
-            None => "never".to_string(),
+            _ => String::new(),
         };
-        println!(
-            "  {:<32}  {:<18}  {:<10}",
-            hex::encode(&e.identity_hash),
-            reason,
-            expires
-        );
+        let filter_str = format!("{identity} {until} {reason} {by}");
+        if filter.is_some_and(|needle| !filter_str.contains(needle)) {
+            continue;
+        }
+        lines.push(format!("{identity} blackholed {until}{reason}{by}"));
     }
-    ExitCode::SUCCESS
+    lines
 }
 
-async fn drop_path(ctx: &ClientCtx, dest_hex: &str) -> ExitCode {
-    let dest = match hash::parse_dest_hash(dest_hex) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    match request(
-        ctx,
-        &RpcRequest::DropPath {
-            destination_hash: dest.to_vec(),
-        },
-    )
-    .await
-    {
-        Ok(RpcResponse::Ok) => {
-            println!("Dropped path to {}", hex::encode(dest));
-            ExitCode::SUCCESS
-        }
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            ExitCode::from(1)
-        }
+/// rnpath.py: at most 64 characters, the last one an ellipsis.
+fn truncate_reason(reason: &str) -> String {
+    const RMLEN: usize = 64;
+    if reason.chars().count() <= RMLEN {
+        reason.to_string()
+    } else {
+        let mut out: String = reason.chars().take(RMLEN - 1).collect();
+        out.push('…');
+        out
     }
 }
 
-async fn drop_announces(ctx: &ClientCtx) -> ExitCode {
-    match request(ctx, &RpcRequest::DropAnnounceQueues).await {
-        Ok(RpcResponse::Ok) => {
-            println!("All announce queues cleared.");
-            ExitCode::SUCCESS
-        }
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-async fn drop_all_via(ctx: &ClientCtx, via_hex: &str) -> ExitCode {
-    let via = match hash::parse_dest_hash(via_hex) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    match request(
-        ctx,
-        &RpcRequest::DropAllVia {
-            transport_hash: via.to_vec(),
-        },
-    )
-    .await
-    {
-        Ok(RpcResponse::IntResult(n)) => {
-            println!(
-                "Dropped {n} path{} via {}",
-                if n == 1 { "" } else { "s" },
-                hex::encode(via)
-            );
-            ExitCode::SUCCESS
-        }
-        Ok(RpcResponse::Ok) => {
-            println!("Dropped all paths via {}", hex::encode(via));
-            ExitCode::SUCCESS
-        }
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
+/// rnpath.py.
 async fn do_blackhole(
     ctx: &ClientCtx,
-    identity_hex: &str,
+    destination: Option<&str>,
     duration_hours: Option<f64>,
     reason: Option<String>,
 ) -> ExitCode {
-    let id = match hash::parse_dest_hash(identity_hex) {
-        Ok(h) => h,
+    let id = match parse_hash(destination) {
+        Ok(id) => id,
         Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(2);
+            println!("Could not blackhole identity: {e}");
+            return ExitCode::from(20);
         }
     };
-    let until = duration_hours.map(|h| now_epoch() + h * 3600.0);
-    match request(
-        ctx,
-        &RpcRequest::BlackholeIdentity {
-            identity_hash: id.to_vec(),
-            until,
-            reason,
-        },
-    )
-    .await
-    {
-        Ok(RpcResponse::Ok) => {
-            println!("Blackholed {}", hex::encode(id));
-            ExitCode::SUCCESS
+    let typed = destination.unwrap_or_default();
+    let until = duration_hours
+        .filter(|h| *h != 0.0)
+        .map(|h| now_epoch() + h * 3600.0);
+    let req = RpcRequest::BlackholeIdentity {
+        identity_hash: id.to_vec(),
+        until,
+        reason,
+    };
+    match request(ctx, &req).await {
+        Ok(RpcResponse::OptBoolResult(Some(true))) => println!("Blackholed identity {typed}"),
+        Ok(RpcResponse::OptBoolResult(None)) => println!("Identity {typed} already blackholed"),
+        Ok(RpcResponse::OptBoolResult(Some(false))) => {
+            println!("Could not blackhole identity {typed}")
         }
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            ExitCode::from(1)
+        Ok(RpcResponse::Error(e)) => {
+            println!("Could not blackhole identity: {e}");
+            return ExitCode::from(20);
         }
+        Ok(other) => return unexpected(other),
         Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            ExitCode::from(1)
+            println!("Could not blackhole identity: {e}");
+            return ExitCode::from(20);
         }
+    }
+    ExitCode::SUCCESS
+}
+
+/// rnpath.py.
+async fn do_unblackhole(ctx: &ClientCtx, destination: Option<&str>) -> ExitCode {
+    let id = match parse_hash(destination) {
+        Ok(id) => id,
+        Err(e) => {
+            println!("Could not unblackhole identity: {e}");
+            return ExitCode::from(20);
+        }
+    };
+    let typed = destination.unwrap_or_default();
+    let req = RpcRequest::UnblackholeIdentity {
+        identity_hash: id.to_vec(),
+    };
+    match request(ctx, &req).await {
+        Ok(RpcResponse::OptBoolResult(Some(true))) => {
+            println!("Lifted blackhole for identity {typed}")
+        }
+        Ok(RpcResponse::OptBoolResult(None)) => println!("Identity {typed} not blackholed"),
+        Ok(RpcResponse::OptBoolResult(Some(false))) => {
+            println!("Could not unblackhole identity {typed}")
+        }
+        Ok(RpcResponse::Error(e)) => {
+            println!("Could not unblackhole identity: {e}");
+            return ExitCode::from(20);
+        }
+        Ok(other) => return unexpected(other),
+        Err(e) => {
+            println!("Could not unblackhole identity: {e}");
+            return ExitCode::from(20);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// The `-t`/`-r` destination filter; an invalid one prints and exits 1.
+fn table_filter(destination: Option<&str>) -> Result<Option<[u8; 16]>, ExitCode> {
+    match destination {
+        None => Ok(None),
+        Some(_) => parse_destination(destination).map(Some).map_err(|e| {
+            println!("{e}");
+            ExitCode::from(1)
+        }),
     }
 }
 
-async fn do_unblackhole(ctx: &ClientCtx, identity_hex: &str) -> ExitCode {
-    let id = match hash::parse_dest_hash(identity_hex) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(2);
-        }
+/// rnpath.py, local shared instance.
+async fn show_path_table(
+    ctx: &ClientCtx,
+    destination: Option<&str>,
+    max_hops: Option<i64>,
+    json: bool,
+    usage: bool,
+) -> ExitCode {
+    let filter = match table_filter(destination) {
+        Ok(filter) => filter,
+        Err(code) => return code,
     };
-    match request(
-        ctx,
-        &RpcRequest::UnblackholeIdentity {
-            identity_hash: id.to_vec(),
-        },
+    let mut table = match request(ctx, &RpcRequest::GetPathTable { max_hops: None }).await {
+        Ok(RpcResponse::PathTable(table)) => table,
+        Ok(other) => return unexpected(other),
+        Err(e) => return rpc_failed(e),
+    };
+    if let Some(max) = max_hops {
+        table.retain(|e| i64::from(e.hops) <= max);
+    }
+    table.sort_by(|a, b| (&a.interface, a.hops).cmp(&(&b.interface, b.hops)));
+    print_path_table(table, filter, json, usage, now_epoch())
+}
+
+fn print_path_table(
+    mut table: Vec<rpc::PathTableEntry>,
+    filter: Option<[u8; 16]>,
+    json: bool,
+    usage: bool,
+    now: f64,
+) -> ExitCode {
+    // rnpath.py dumps the whole table, filter or not.
+    if json {
+        println!("{}", path_table_json(&table));
+        return ExitCode::SUCCESS;
+    }
+    if usage {
+        sort_by_usage(&mut table);
+    }
+    let mut displayed = 0;
+    for entry in &table {
+        if filter.is_none_or(|f| entry.hash == f) {
+            displayed += 1;
+            println!("{}", path_table_line(entry, now));
+        }
+    }
+    if filter.is_some() && displayed == 0 {
+        println!("No path known");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+/// rnpath.py.
+fn path_table_line(entry: &rpc::PathTableEntry, now: f64) -> String {
+    format!(
+        "{} {:>3}h via {} on {} expires in {} {}",
+        pretty_hex_rep(&entry.hash),
+        entry.hops,
+        pretty_hex_rep(entry.via.as_deref().unwrap_or_default()),
+        entry.interface,
+        prettytime(PyNum::Float(entry.expires - now), true),
+        cost_suffix(entry.value, entry.lr_cost)
     )
-    .await
-    {
-        Ok(RpcResponse::Ok) => {
-            println!("Removed blackhole on {}", hex::encode(id));
-            ExitCode::SUCCESS
-        }
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            ExitCode::from(1)
-        }
+}
+
+/// rnpath.py: most recently used first.
+fn sort_by_usage(entries: &mut [rpc::PathTableEntry]) {
+    entries.sort_by(|a, b| b.used.total_cmp(&a.used));
+}
+
+/// The `(dv:<value>/lc:<lr_cost>)` tail of an rnpath 1.6.0 table line (rnpath.py).
+fn cost_suffix(value: Option<f64>, lr_cost: Option<f64>) -> String {
+    format!("(dv:{}/lc:{})", pretty_cost(value), pretty_cost(lr_cost))
+}
+
+/// `json.dumps` of the path table rows with bytes as hex (rnpath.py).
+/// Upstream sends `value` and `used` as int 0 when unset, and floats otherwise.
+fn path_table_json(entries: &[rpc::PathTableEntry]) -> String {
+    let rows: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            let via = e
+                .via
+                .as_ref()
+                .map(|v| py_json_str(&hex::encode(v)))
+                .unwrap_or_else(|| "null".to_string());
+            format!(
+                "{{\"hash\": {}, \"timestamp\": {}, \"via\": {via}, \"hops\": {}, \"expires\": {}, \"value\": {}, \"used\": {}, \"lr_cost\": {}, \"interface\": {}}}",
+                py_json_str(&hex::encode(&e.hash)),
+                py_float_repr(e.timestamp),
+                e.hops,
+                py_float_repr(e.expires),
+                e.value.map(py_int_or_float).unwrap_or_else(|| "null".to_string()),
+                py_int_or_float(e.used),
+                e.lr_cost.map(py_float_repr).unwrap_or_else(|| "null".to_string()),
+                py_json_str(&e.interface)
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(", "))
+}
+
+fn py_int_or_float(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        py_float_repr(value)
     }
 }
 
-async fn query_path(ctx: &ClientCtx, dest_hex: &str) -> ExitCode {
-    let dest = match hash::parse_dest_hash(dest_hex) {
-        Ok(h) => h,
-        Err(e) => {
+/// rnpath.py, local shared instance.
+async fn show_rate_table(ctx: &ClientCtx, destination: Option<&str>, json: bool) -> ExitCode {
+    let filter = match table_filter(destination) {
+        Ok(filter) => filter,
+        Err(code) => return code,
+    };
+    let table = match request(ctx, &RpcRequest::GetRateTable).await {
+        Ok(RpcResponse::RateTable(table)) => table,
+        Ok(other) => return unexpected(other),
+        Err(e) => return rpc_failed(e),
+    };
+    print_rate_table(table, filter, json, now_epoch())
+}
+
+fn print_rate_table(
+    mut table: Vec<rpc::RateTableEntry>,
+    filter: Option<[u8; 16]>,
+    json: bool,
+    now: f64,
+) -> ExitCode {
+    table.sort_by(|a, b| a.last.total_cmp(&b.last));
+    if json {
+        println!("{}", rate_table_json(&table));
+        return ExitCode::SUCCESS;
+    }
+    if table.is_empty() {
+        println!("No information available");
+        return ExitCode::SUCCESS;
+    }
+    let mut displayed = 0;
+    for entry in &table {
+        if filter.is_none_or(|f| entry.hash == f) {
+            displayed += 1;
+            for line in rate_table_lines(entry, now) {
+                println!("{line}");
+            }
+        }
+    }
+    if filter.is_some() && displayed == 0 {
+        println!("No information available");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+/// rnpath.py.
+fn rate_table_lines(entry: &rpc::RateTableEntry, now: f64) -> Vec<String> {
+    let hash = pretty_hex_rep(&entry.hash);
+    let Some(&start_ts) = entry.timestamps.first() else {
+        return vec![
+            format!("Error while processing entry for {hash}"),
+            "list index out of range".to_string(),
+        ];
+    };
+    let last_str = pretty_date(entry.last.trunc(), now);
+    let span_hours = (now - start_ts).max(3600.0) / 3600.0;
+    let span_str = pretty_date(start_ts.trunc(), now);
+    let hour_rate = py_round(entry.timestamps.len() as f64 / span_hours, 3);
+    let hour_rate = if hour_rate.fract() == 0.0 {
+        format!("{}", hour_rate as i64)
+    } else {
+        py_float_repr(hour_rate)
+    };
+    let rv_str = match entry.rate_violations {
+        0 => String::new(),
+        1 => ", 1 active rate violation".to_string(),
+        n => format!(", {n} active rate violations"),
+    };
+    let bl_str = if entry.blocked_until > now {
+        let bli = now - (entry.blocked_until.trunc() - now);
+        format!(
+            ", new announces allowed in {}",
+            pretty_date(bli.trunc(), now)
+        )
+    } else {
+        String::new()
+    };
+    vec![format!(
+        "{hash} last heard {last_str} ago, {hour_rate} announces/hour in the last {span_str}{rv_str}{bl_str}"
+    )]
+}
+
+/// `json.dumps` of the rate table rows, in upstream key order (Storage.py,
+/// Reticulum.py).
+fn rate_table_json(entries: &[rpc::RateTableEntry]) -> String {
+    let rows: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            let timestamps: Vec<String> = e.timestamps.iter().copied().map(py_float_repr).collect();
+            format!(
+                "{{\"last\": {}, \"rate_violations\": {}, \"blocked_until\": {}, \"timestamps\": [{}], \"hash\": {}}}",
+                py_float_repr(e.last),
+                e.rate_violations,
+                py_float_repr(e.blocked_until),
+                timestamps.join(", "),
+                py_json_str(&hex::encode(&e.hash))
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(", "))
+}
+
+/// rnpath.py.
+async fn drop_announces(ctx: &ClientCtx) -> ExitCode {
+    println!("Dropping announce queues on all interfaces...");
+    match request(ctx, &RpcRequest::DropAnnounceQueues).await {
+        Ok(RpcResponse::Error(e)) => {
             eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(2);
+            ExitCode::from(1)
+        }
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => rpc_failed(e),
+    }
+}
+
+/// rnpath.py.
+async fn drop_path(ctx: &ClientCtx, destination: Option<&str>) -> ExitCode {
+    let dest = match parse_destination(destination) {
+        Ok(dest) => dest,
+        Err(e) => {
+            println!("{e}");
+            return ExitCode::from(1);
         }
     };
+    let req = RpcRequest::DropPath {
+        destination_hash: dest.to_vec(),
+    };
+    match request(ctx, &req).await {
+        Ok(RpcResponse::BoolResult(true)) => {
+            println!("Dropped path to {}", pretty_hex_rep(&dest));
+            ExitCode::SUCCESS
+        }
+        Ok(RpcResponse::BoolResult(false)) => {
+            println!(
+                "Unable to drop path to {}. Does it exist?",
+                pretty_hex_rep(&dest)
+            );
+            ExitCode::from(1)
+        }
+        Ok(other) => unexpected(other),
+        Err(e) => rpc_failed(e),
+    }
+}
 
+/// rnpath.py.
+async fn drop_all_via(ctx: &ClientCtx, destination: Option<&str>) -> ExitCode {
+    let via = match parse_destination(destination) {
+        Ok(via) => via,
+        Err(e) => {
+            println!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let req = RpcRequest::DropAllVia {
+        transport_hash: via.to_vec(),
+    };
+    match request(ctx, &req).await {
+        Ok(RpcResponse::IntResult(n)) if n != 0 => {
+            println!("Dropped all paths via {}", pretty_hex_rep(&via));
+            ExitCode::SUCCESS
+        }
+        Ok(RpcResponse::IntResult(_)) => {
+            println!(
+                "Unable to drop paths via {}. Does the transport instance exist?",
+                pretty_hex_rep(&via)
+            );
+            ExitCode::from(1)
+        }
+        Ok(other) => unexpected(other),
+        Err(e) => rpc_failed(e),
+    }
+}
+
+/// rnpath.py: request a path through the shared instance and wait
+/// `max(-w, medium_path_timeout)` with the spinner.
+async fn query_path(ctx: &ClientCtx, destination: Option<&str>, timeout: f64) -> ExitCode {
+    let dest = match parse_destination(destination) {
+        Ok(dest) => dest,
+        Err(e) => {
+            println!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let handle = match attach_client(ctx).await {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("rnpath-rs: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let code = query_path_attached(ctx, &handle, dest, timeout).await;
+    handle.shutdown.trigger();
+    handle.shutdown_and_wait().await;
+    code
+}
+
+async fn query_path_attached(
+    ctx: &ClientCtx,
+    handle: &ReticulumHandle,
+    dest: [u8; 16],
+    timeout: f64,
+) -> ExitCode {
+    // A client's own path table starts empty, so upstream always requests.
+    if let Err(e) = handle
+        .request_path(dest, PathRequestOptions::default())
+        .await
+    {
+        eprintln!("rnpath-rs: path request failed: {e}");
+        return ExitCode::from(1);
+    }
+    print!("Path to {} requested   ", pretty_hex_rep(&dest));
+    flush();
+    let medium = medium_path_timeout(ctx).await;
+    let deadline = deadline_after(timeout.max(medium));
+    let found = spin_until(deadline, || async { has_path(ctx, dest).await }).await;
+
+    if !found {
+        println!("{LOOKUP_RST}Path not found");
+        return ExitCode::from(1);
+    }
+    let hops = path_hops(ctx, dest).await;
     let next_hop = match request(
         ctx,
         &RpcRequest::GetNextHop {
@@ -752,19 +960,15 @@ async fn query_path(ctx: &ClientCtx, dest_hex: &str) -> ExitCode {
     )
     .await
     {
-        Ok(RpcResponse::HashResult(Some(h))) => Some(h),
-        Ok(RpcResponse::HashResult(None)) => None,
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            return ExitCode::from(1);
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: {e}");
-            return ExitCode::from(1);
-        }
+        Ok(RpcResponse::HashResult(next_hop)) => next_hop,
+        Ok(other) => return unexpected(other),
+        Err(e) => return rpc_failed(e),
     };
-
-    let iface = match request(
+    let Some(next_hop) = next_hop else {
+        println!("{LOOKUP_RST}Error: Invalid path data returned");
+        return ExitCode::from(1);
+    };
+    let interface = match request(
         ctx,
         &RpcRequest::GetNextHopIfName {
             destination_hash: dest.to_vec(),
@@ -772,126 +976,100 @@ async fn query_path(ctx: &ClientCtx, dest_hex: &str) -> ExitCode {
     )
     .await
     {
-        Ok(RpcResponse::StringResult(s)) => s,
-        _ => None,
+        Ok(RpcResponse::StringResult(name)) => name.unwrap_or_else(|| "None".to_string()),
+        Ok(other) => return unexpected(other),
+        Err(e) => return rpc_failed(e),
     };
+    println!(
+        "\rPath found, destination {} is {hops} hop{} away via {} on {interface}",
+        pretty_hex_rep(&dest),
+        if hops == 1 { "" } else { "s" },
+        pretty_hex_rep(&next_hop)
+    );
+    ExitCode::SUCCESS
+}
 
-    let mut path_entry = match request(ctx, &RpcRequest::GetPathTable { max_hops: None }).await {
-        Ok(RpcResponse::PathTable(entries)) => entries
-            .into_iter()
-            .find(|entry| entry.hash.as_slice() == dest),
-        _ => None,
-    };
-
-    let mut next_hop = next_hop;
-    let mut iface = iface;
-    if next_hop.is_none() && path_entry.is_none() {
-        // Python rnpath defaults -w to Transport.PATH_REQUEST_TIMEOUT.
-        let timeout_secs = ctx
-            .explicit_timeout
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(rns_transport::constants::PATH_REQUEST_TIMEOUT)
-            .max(0.1);
-        let req = RpcRequest::RequestPath {
-            destination_hash: dest.to_vec(),
-            timeout_secs: Some(timeout_secs),
-        };
-        let rpc_timeout = std::time::Duration::from_secs_f64(timeout_secs + 1.0);
-        let found = match request_with_timeout(ctx, &req, rpc_timeout).await {
-            Ok(RpcResponse::BoolResult(found)) => found,
-            Ok(other) => {
-                eprintln!("rnpath-rs: unexpected response: {other:?}");
-                return ExitCode::from(1);
-            }
-            Err(e) => {
-                eprintln!("rnpath-rs: {e}");
-                return ExitCode::from(1);
-            }
-        };
-
-        if found {
-            next_hop = match request(
-                ctx,
-                &RpcRequest::GetNextHop {
-                    destination_hash: dest.to_vec(),
-                },
-            )
-            .await
-            {
-                Ok(RpcResponse::HashResult(h)) => h,
-                Ok(other) => {
-                    eprintln!("rnpath-rs: unexpected response: {other:?}");
-                    return ExitCode::from(1);
-                }
-                Err(e) => {
-                    eprintln!("rnpath-rs: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            iface = match request(
-                ctx,
-                &RpcRequest::GetNextHopIfName {
-                    destination_hash: dest.to_vec(),
-                },
-            )
-            .await
-            {
-                Ok(RpcResponse::StringResult(s)) => s,
-                _ => None,
-            };
-            path_entry = match request(ctx, &RpcRequest::GetPathTable { max_hops: None }).await {
-                Ok(RpcResponse::PathTable(entries)) => entries
-                    .into_iter()
-                    .find(|entry| entry.hash.as_slice() == dest),
-                _ => None,
-            };
+/// Print one spinner frame every 100 ms until `done` or the deadline
+/// (rnpath.py, rnprobe.py). Returns whether `done` held.
+async fn spin_until<F, Fut>(deadline: Option<Instant>, mut done: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut i = 0;
+    loop {
+        if done().await {
+            return true;
         }
-    }
-
-    println!("Destination: {}", hex::encode(dest));
-    match next_hop.as_ref() {
-        Some(h) => println!("  Next hop : {}", hex::encode(h)),
-        None if path_entry.is_some() => println!("  Next hop : (direct)"),
-        None => println!("  Next hop : (no known path)"),
-    }
-    if let Some(entry) = path_entry.as_ref() {
-        println!("  Hops     : {}", entry.hops);
-    }
-    if let Some(i) = iface {
-        println!("  Interface: {i}");
-    }
-
-    if next_hop.is_none() && path_entry.is_none() {
-        println!("  Note     : path request timed out or no path was found");
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        print!("\u{8}\u{8}{} ", SPINNER[i]);
+        flush();
+        i = (i + 1) % SPINNER.len();
     }
 }
 
-fn path_table_json(entries: &[rpc::PathTableEntry]) -> String {
-    let mut out = String::from("[");
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let via = e
-            .via
-            .as_ref()
-            .map(|v| format!("\"{}\"", hex::encode(v)))
-            .unwrap_or_else(|| "null".to_string());
-        out.push_str(&format!(
-            "{{\"hash\":\"{}\",\"hops\":{},\"via\":{},\"timestamp\":{},\"expires\":{},\"interface\":{:?}}}",
-            hex::encode(&e.hash),
-            e.hops,
-            via,
-            e.timestamp,
-            e.expires,
-            e.interface
-        ));
+/// `None` when the wait cannot end (Python's `time.time() + inf`).
+fn deadline_after(secs: f64) -> Option<Instant> {
+    if secs.is_nan() || secs <= 0.0 {
+        return Some(Instant::now());
     }
-    out.push(']');
-    out
+    Duration::try_from_secs_f64(secs)
+        .ok()
+        .and_then(|d| Instant::now().checked_add(d))
+}
+
+fn flush() {
+    let _ = std::io::stdout().flush();
+}
+
+async fn has_path(ctx: &ClientCtx, dest: [u8; 16]) -> bool {
+    path_entry(ctx, dest).await.is_some()
+}
+
+async fn path_hops(ctx: &ClientCtx, dest: [u8; 16]) -> u8 {
+    path_entry(ctx, dest)
+        .await
+        .map(|e| e.hops)
+        .unwrap_or(rns_transport::constants::PATHFINDER_M)
+}
+
+async fn path_entry(ctx: &ClientCtx, dest: [u8; 16]) -> Option<rpc::PathTableEntry> {
+    match request(ctx, &RpcRequest::GetPathTable { max_hops: None }).await {
+        Ok(RpcResponse::PathTable(entries)) => entries.into_iter().find(|e| e.hash == dest),
+        _ => None,
+    }
+}
+
+async fn medium_path_timeout(ctx: &ClientCtx) -> f64 {
+    match request(ctx, &RpcRequest::GetMediumPathTimeout).await {
+        Ok(RpcResponse::FloatResult(Some(v))) if v.is_finite() => v,
+        _ => 0.0,
+    }
+}
+
+/// Attach to the shared instance as a client, as `RNS.Reticulum()` does in rnpath.
+async fn attach_client(ctx: &ClientCtx) -> Result<ReticulumHandle, String> {
+    let config_dir = ctx.config_dir.to_string_lossy().into_owned();
+    let mut options = InitOptions::default();
+    options.require_shared_instance = true;
+    let handle = init_with_options(
+        Some(&config_dir),
+        None,
+        ShutdownSignal::new(),
+        Arc::new(AtomicBool::new(true)),
+        options,
+    )
+    .await
+    .map_err(|e| format!("could not attach to the shared instance: {e}"))?;
+    if handle.instance_mode != InstanceMode::Client {
+        handle.shutdown.trigger();
+        handle.shutdown_and_wait().await;
+        return Err("could not attach to the shared instance".to_string());
+    }
+    Ok(handle)
 }
 
 fn now_epoch() -> f64 {
@@ -901,454 +1079,498 @@ fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn run_remote_blackhole_list(args: Args) -> ExitCode {
-    let remote_hex = args.remote.as_deref().or(args.destination.as_deref());
-    let Some(remote_hex) = remote_hex else {
-        eprintln!("rnpath-rs: -p requires a remote transport identity hash.");
-        return ExitCode::from(2);
-    };
-    let remote_hash = match hash::parse_dest_hash(remote_hex) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("rnpath-rs: remote blackhole source: {e}");
-            return ExitCode::from(2);
-        }
-    };
+/// Start the runtime used for `-R` and `-p`, as rnpath.py does.
+async fn start_runtime(args: &Args) -> Result<ReticulumHandle, ExitCode> {
+    let handle = init(
+        args.config.as_deref(),
+        None,
+        ShutdownSignal::new(),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await
+    .map_err(|e| {
+        eprintln!("rnpath-rs: failed to initialize Reticulum runtime: {e:?}");
+        ExitCode::from(1)
+    })?;
+    // rnpath.py
+    handle.wants_destination_type(MGMT_APP).await;
+    handle.wants_destination_type(BLACKHOLE_APP).await;
+    Ok(handle)
+}
 
-    let identity = match args.identity.as_ref() {
-        Some(path) => match rns_identity::identity::Identity::from_file(path) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "rnpath-rs: could not load identity from {}: {e:?}",
-                    path.display()
-                );
-                return ExitCode::from(1);
-            }
-        },
-        None => rns_identity::identity::Identity::new(),
-    };
+async fn stop_runtime(handle: ReticulumHandle, code: ExitCode) -> ExitCode {
+    handle.shutdown.trigger();
+    handle.shutdown_and_wait().await;
+    code
+}
 
-    let shutdown = ShutdownSignal::new();
-    let foreground = Arc::new(AtomicBool::new(true));
-    let handle = match init(args.config.as_deref(), None, shutdown.clone(), foreground).await {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("rnpath-rs: failed to initialize Reticulum runtime: {e:?}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let timeout = Duration::from_secs(
-        args.remote_timeout
-            .or(args.timeout)
-            .unwrap_or(REMOTE_TIMEOUT_SECS),
-    );
-    let client = LinkClient::new(handle.transport_tx.clone(), identity);
-    let response_bytes = match client
-        .query(
-            remote_hash,
-            BLACKHOLE_APP,
-            "/list",
-            Vec::new(),
-            REMOTE_HOPS,
-            timeout,
-        )
+/// rnpath.py: wait for a path to the remote destination, printing the
+/// request line when one is needed. Exit 12 on timeout.
+async fn await_remote_path(
+    handle: &ReticulumHandle,
+    dest: [u8; 16],
+    timeout: f64,
+) -> Result<(), ExitCode> {
+    let medium = match handle
+        .query_control(rns_transport::messages::TransportQuery::GetInterfaceStats)
         .await
     {
-        Ok(b) => b.data,
-        Err(e) => {
-            eprintln!(
-                "rnpath-rs: remote blackhole query failed: {}",
-                remote_err(&e)
-            );
-            shutdown.trigger();
-            return match e {
-                LinkClientError::Timeout(_) => ExitCode::from(124),
-                _ => ExitCode::from(1),
-            };
-        }
+        Some(rns_transport::messages::TransportQueryResponse::InterfaceStats(ifs)) => ifs
+            .iter()
+            .filter(|i| i.online && i.bitrate > 0)
+            .map(|i| i.bitrate)
+            .min()
+            .map(medium_path_timeout_for_bitrate)
+            .unwrap_or(0.0),
+        _ => 0.0,
     };
-
-    let list_filter = args.list_filter.as_deref().or_else(|| {
-        if args.remote.is_some() {
-            args.destination.as_deref()
-        } else {
-            None
-        }
-    });
-    let exit = print_remote_blackhole_list(&response_bytes, args.json, list_filter, remote_hash);
-    shutdown.trigger();
-    exit
-}
-
-fn print_remote_blackhole_list(
-    bytes: &[u8],
-    json: bool,
-    filter: Option<&str>,
-    publisher: [u8; 16],
-) -> ExitCode {
-    let entries = match rns_transport::discovery::decode_manifest(bytes) {
-        Ok(entries) => entries,
-        Err(e) => {
-            eprintln!("rnpath-rs: malformed blackhole manifest: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let filter_match = |identity: &[u8; 16], reason: &str, source: &[u8; 16]| {
-        filter.is_none_or(|needle| {
-            let haystack = format!(
-                "{} {} {}",
-                hex::encode(identity),
-                reason,
-                hex::encode(source)
-            );
-            haystack.contains(needle)
-        })
-    };
-    let entries: Vec<_> = entries
-        .into_iter()
-        .filter(|(identity, entry)| filter_match(identity, &entry.reason, entry.source.as_bytes()))
-        .collect();
-
-    if json {
-        print!("[");
-        for (i, (identity, entry)) in entries.iter().enumerate() {
-            if i > 0 {
-                print!(",");
-            }
-            let until = entry
-                .until
-                .map(|u| u.to_string())
-                .unwrap_or_else(|| "null".to_string());
-            print!(
-                "{{\"identity\":\"{}\",\"until\":{},\"reason\":{:?},\"source\":\"{}\"}}",
-                hex::encode(identity),
-                until,
-                entry.reason,
-                hex::encode(entry.source.as_bytes())
-            );
-        }
-        println!("]");
-        return ExitCode::SUCCESS;
+    if handle.has_path(dest).await.unwrap_or(false) {
+        return Ok(());
     }
-
-    if entries.is_empty() {
-        println!("No blackholed identity data available.");
-        return ExitCode::SUCCESS;
-    }
-
-    let now = now_epoch();
-    for (identity, entry) in entries {
-        let until = match entry.until {
-            Some(u) => format!("for {}", format::pretty_time((u - now).max(0.0))),
-            None => "indefinitely".to_string(),
-        };
-        let reason = if entry.reason.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", entry.reason)
-        };
-        let by = if entry.source.as_bytes() == &publisher {
-            String::new()
-        } else {
-            format!(" by {}", hex::encode(entry.source.as_bytes()))
-        };
-        println!("{} blackholed {until}{reason}{by}", hex::encode(identity));
-    }
-    ExitCode::SUCCESS
-}
-
-fn remote_mutation_flag(args: &Args) -> Option<&'static str> {
-    if args.drop.is_some() {
-        Some("--drop")
-    } else if args.drop_announces {
-        Some("--drop-announces")
-    } else if args.drop_via.is_some() {
-        Some("--drop-via")
-    } else if args.blackhole.is_some() {
-        Some("--blackhole")
-    } else if args.unblackhole.is_some() {
-        Some("--unblackhole")
-    } else {
-        None
+    print!("Path to {} requested ", pretty_hex_rep(&dest));
+    flush();
+    let _ = handle
+        .request_path(dest, PathRequestOptions::default())
+        .await;
+    let deadline = deadline_after(timeout.max(medium));
+    loop {
+        if handle.has_path(dest).await.unwrap_or(false) {
+            return Ok(());
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            println!("{OUTPUT_RST}Path request timed out");
+            return Err(ExitCode::from(12));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-async fn run_remote(args: Args) -> ExitCode {
-    let remote_hex = args.remote.as_deref().expect("checked in main");
-    let remote_hash = match hash::parse_dest_hash(remote_hex) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("rnpath-rs: --remote: {e}");
-            return ExitCode::from(2);
-        }
-    };
+/// `Transport.medium_path_timeout()` (Transport.py).
+fn medium_path_timeout_for_bitrate(lowest_bitrate: u64) -> f64 {
+    let bits = (rns_wire::constants::MTU * 8) as f64;
+    2.0 * (bits / lowest_bitrate.max(rns_runtime::constants::MINIMUM_BITRATE) as f64)
+        + rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT
+}
 
-    // Remote management protocol is read-only — reject any mutation flag.
-    if let Some(flag) = remote_mutation_flag(&args) {
-        eprintln!("rnpath-rs: {flag} is local-only in remote mode.");
-        eprintln!(
-            "        Remote mode supports read-only --table and --rates queries; \
-             path mutations and blackhole management are local-only \
-             (no remote endpoint exists in the Reticulum management protocol)."
-        );
-        return ExitCode::from(2);
-    }
-    if args.blackholed {
-        eprintln!("rnpath-rs: --blackholed is local-only (no remote endpoint).");
-        return ExitCode::from(2);
-    }
-    if !args.table && !args.rates {
-        if args.destination.is_some() {
-            eprintln!(
-                "rnpath-rs: remote destination path requests are not implemented; use --table or --rates with the destination as a filter, or run the path request locally."
-            );
-        } else {
-            eprintln!("rnpath-rs: remote mode requires --table or --rates.");
-        }
-        return ExitCode::from(2);
-    }
-
-    let identity_path = match args.identity.as_ref() {
-        Some(p) => p.clone(),
-        None => {
-            eprintln!("rnpath-rs: --remote requires --identity <path>.");
-            return ExitCode::from(2);
-        }
-    };
-    let identity = match rns_identity::identity::Identity::from_file(&identity_path) {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!(
-                "rnpath-rs: could not load identity from {}: {e:?}",
-                identity_path.display()
-            );
-            return ExitCode::from(1);
-        }
-    };
-
-    let shutdown = ShutdownSignal::new();
-    let foreground = Arc::new(AtomicBool::new(true));
-    let handle = match init(args.config.as_deref(), None, shutdown.clone(), foreground).await {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("rnpath-rs: failed to initialize Reticulum runtime: {e:?}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let timeout = Duration::from_secs(
-        args.remote_timeout
-            .or(args.timeout)
-            .unwrap_or(REMOTE_TIMEOUT_SECS),
-    );
-
-    // Wire payload: [command, destination, max_hops]. Destination filter not
-    // exposed by all older peers; max_hops is table-only.
-    let command = if args.table { "table" } else { "rates" };
-    let mut req_args: Vec<rmpv::Value> = vec![rmpv::Value::from(command)];
-    if let Some(dest_hex) = args.destination.as_deref() {
-        let dest = match hash::parse_dest_hash(dest_hex) {
-            Ok(dest) => dest,
-            Err(e) => {
-                eprintln!("rnpath-rs: destination filter: {e}");
-                shutdown.trigger();
-                return ExitCode::from(2);
-            }
-        };
-        req_args.push(rmpv::Value::Binary(dest.to_vec()));
-    }
-    if args.table
-        && let Some(m) = args.max
-    {
-        if args.destination.is_none() {
-            req_args.push(rmpv::Value::Nil);
-        }
-        req_args.push(rmpv::Value::from(m));
-    }
-    let req_value = rmpv::Value::Array(req_args);
-    let mut payload = Vec::new();
-    if let Err(e) = rmpv::encode::write_value(&mut payload, &req_value) {
-        eprintln!("rnpath-rs: msgpack encode failed: {e}");
-        shutdown.trigger();
-        return ExitCode::from(1);
-    }
-
+/// rnpath.py and the request: one link query, with upstream's
+/// progress lines and link failure messages (exit 10).
+async fn remote_query(
+    handle: &ReticulumHandle,
+    identity: Identity,
+    transport_hash: [u8; 16],
+    app: &str,
+    path: &str,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, ExitCode> {
+    print!("{OUTPUT_RST}Establishing link with remote transport instance... ");
+    flush();
+    print!("{OUTPUT_RST}Sending request... ");
+    flush();
     let client = LinkClient::new(handle.transport_tx.clone(), identity);
-    let response_bytes = match client
+    match client
         .query(
-            remote_hash,
-            MGMT_APP,
-            "/path",
+            transport_hash,
+            app,
+            path,
             payload,
             REMOTE_HOPS,
-            timeout,
+            REMOTE_LINK_TIMEOUT,
         )
         .await
     {
-        Ok(b) => b.data,
-        Err(e) => {
-            eprintln!("rnpath-rs: remote query failed: {}", remote_err(&e));
-            shutdown.trigger();
-            return match e {
-                LinkClientError::Timeout(_) => ExitCode::from(124),
-                _ => ExitCode::from(1),
-            };
+        // A timed-out receipt has no response; callers report it as a failed request.
+        Err(LinkClientError::RequestFailed(RequestFailure::TimedOut)) => Ok(Vec::new()),
+        // Upstream's link-closed callback prints, but its exit() runs off the
+        // main thread, so the pending request still fails (rnpath.py).
+        Err(LinkClientError::RequestFailed(RequestFailure::LinkClosed(reason))) => {
+            if let Some(text) = rns_tools::link_closed_text(reason) {
+                println!("{OUTPUT_RST}{text}");
+            }
+            Ok(Vec::new())
         }
-    };
-
-    let exit = if args.table {
-        print_remote_path_table(&response_bytes, args.json)
-    } else {
-        print_remote_rate_table(&response_bytes, args.json)
-    };
-    shutdown.trigger();
-    exit
+        result => result.map_err(|e| {
+            print!("{OUTPUT_RST}");
+            match e {
+                LinkClientError::Timeout(_) => println!("The link timed out, exiting now"),
+                _ => println!("Link closed unexpectedly, exiting now"),
+            }
+            ExitCode::from(10)
+        }),
+    }
 }
 
-fn print_remote_path_table(bytes: &[u8], json: bool) -> ExitCode {
-    let value: rmpv::Value = match rmp_serde::from_slice(bytes) {
-        Ok(v) => v,
+/// rnpath.py: `-p` fetches `/list` from the transport whose identity
+/// hash is the destination argument, filtered by `list_filter`.
+async fn run_remote_blackhole_list(args: &Args) -> ExitCode {
+    let identity_hash = match parse_hash(args.destination.as_deref()) {
+        Ok(h) => h,
         Err(e) => {
-            eprintln!("rnpath-rs: malformed response: {e}");
-            return ExitCode::from(1);
+            println!("{e}");
+            return ExitCode::from(20);
         }
     };
-    let arr = match value.as_array() {
-        Some(a) => a,
+    let handle = match start_runtime(args).await {
+        Ok(handle) => handle,
+        Err(code) => return code,
+    };
+    let code = remote_blackhole_list(args, &handle, identity_hash).await;
+    stop_runtime(handle, code).await
+}
+
+async fn remote_blackhole_list(
+    args: &Args,
+    handle: &ReticulumHandle,
+    identity_hash: [u8; 16],
+) -> ExitCode {
+    let dest = Destination::hash_from_name_and_identity(BLACKHOLE_APP, Some(&identity_hash));
+    if let Err(code) = await_remote_path(handle, dest, args.remote_timeout).await {
+        return code;
+    }
+    let bytes = match remote_query(
+        handle,
+        Identity::new(),
+        identity_hash,
+        BLACKHOLE_APP,
+        "/list",
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let Ok(entries) = rns_transport::discovery::decode_manifest(&bytes) else {
+        println!("{OUTPUT_RST}The remote request failed.");
+        return ExitCode::from(10);
+    };
+    print!("{OUTPUT_RST}");
+    let entries: Vec<BlackholeLine> = entries
+        .into_iter()
+        .map(|(identity, entry)| BlackholeLine {
+            identity: identity.to_vec(),
+            until: entry.until,
+            reason: entry.reason,
+            source: Some(entry.source.as_bytes().to_vec()),
+        })
+        .collect();
+    print_blackhole_list(
+        &entries,
+        args.list_filter.as_deref(),
+        Some(handle.transport_identity.hash),
+        now_epoch(),
+    )
+}
+
+/// rnpath.py and the remote branches: `-t` and `-r` over
+/// `rnstransport.remote.management`; other actions are not implemented upstream.
+async fn run_remote(args: &Args, remote: &str) -> ExitCode {
+    let remote_hash = match parse_destination(Some(remote)) {
+        Ok(h) => h,
+        Err(e) => {
+            println!("{e}");
+            return ExitCode::from(20);
+        }
+    };
+    let identity = match args.identity.as_ref() {
         None => {
-            eprintln!("rnpath-rs: response is not an array");
-            return ExitCode::from(1);
+            println!("expected str, bytes or os.PathLike object, not NoneType");
+            return ExitCode::from(20);
         }
+        Some(path) => match Identity::from_file(path) {
+            Ok(identity) => identity,
+            Err(_) => {
+                println!("Could not load management identity from {}", path.display());
+                return ExitCode::from(20);
+            }
+        },
     };
+    let handle = match start_runtime(args).await {
+        Ok(handle) => handle,
+        Err(code) => return code,
+    };
+    let dest = Destination::hash_from_name_and_identity(MGMT_APP, Some(&remote_hash));
+    if let Err(code) = await_remote_path(&handle, dest, args.remote_timeout).await {
+        return stop_runtime(handle, code).await;
+    }
+    if let Some(message) = remote_unimplemented(args) {
+        println!("{OUTPUT_RST}{message}");
+        return stop_runtime(handle, ExitCode::from(255)).await;
+    }
+    let destination = args.destination.as_deref().filter(|d| !d.is_empty());
+    let filter = match table_filter(destination) {
+        Ok(filter) => filter,
+        Err(code) => return stop_runtime(handle, code).await,
+    };
+    let code = remote_management(args, &handle, identity, remote_hash, filter).await;
+    stop_runtime(handle, code).await
+}
 
-    if json {
-        print!("[");
-        for (i, entry) in arr.iter().enumerate() {
-            if i > 0 {
-                print!(",");
+/// The remote branches that print "not implemented" and exit 255 (rnpath.py).
+fn remote_unimplemented(args: &Args) -> Option<&'static str> {
+    if args.blackholed {
+        Some("Listing blackholed identities on remote instances not yet implemented")
+    } else if args.blackhole || args.unblackhole {
+        Some("Blackholing identity on remote instances not yet implemented")
+    } else if args.table || args.rates {
+        None
+    } else if args.drop_announces {
+        Some("Dropping announce queues on remote instances not yet implemented")
+    } else if args.drop {
+        Some("Dropping path on remote instances not yet implemented")
+    } else if args.drop_via {
+        Some(
+            "Dropping all paths via specific transport instance on remote instances yet not implemented",
+        )
+    } else {
+        Some("Requesting paths on remote instances not implemented")
+    }
+}
+
+async fn remote_management(
+    args: &Args,
+    handle: &ReticulumHandle,
+    identity: Identity,
+    remote_hash: [u8; 16],
+    filter: Option<[u8; 16]>,
+) -> ExitCode {
+    let dest_value = filter
+        .map(|f| rmpv::Value::Binary(f.to_vec()))
+        .unwrap_or(rmpv::Value::Nil);
+    // rnpath.py.
+    let request = if args.table {
+        let max = args.max.map(rmpv::Value::from).unwrap_or(rmpv::Value::Nil);
+        vec![rmpv::Value::from("table"), dest_value, max]
+    } else {
+        vec![rmpv::Value::from("rates"), dest_value]
+    };
+    let mut payload = Vec::new();
+    if let Err(e) = rmpv::encode::write_value(&mut payload, &rmpv::Value::Array(request)) {
+        eprintln!("rnpath-rs: msgpack encode failed: {e}");
+        return ExitCode::from(1);
+    }
+    let bytes = match remote_query(handle, identity, remote_hash, MGMT_APP, "/path", payload).await
+    {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let now = now_epoch();
+    // A falsy reply, including an empty table, is reported as a failure (rnpath.py).
+    if args.table {
+        match rpc::decode_response_for_request(&bytes, &RpcRequest::GetPathTable { max_hops: None })
+        {
+            Ok(RpcResponse::PathTable(table)) if !table.is_empty() => {
+                print!("{OUTPUT_RST}");
+                print_path_table(table, filter, args.json, args.usage, now)
             }
-            if let Some(m) = entry.as_map() {
-                let h = map_bin(m, "hash").unwrap_or_default();
-                let via = map_bin(m, "via");
-                let hops = map_u64(m, "hops").unwrap_or(0);
-                let iface = map_str(m, "interface").unwrap_or_default();
-                let via_str = via
-                    .map(|v| format!("\"{}\"", hex::encode(v)))
-                    .unwrap_or_else(|| "null".to_string());
-                print!(
-                    "{{\"hash\":\"{}\",\"hops\":{hops},\"via\":{via_str},\"interface\":{:?}}}",
-                    hex::encode(&h),
-                    iface
-                );
+            _ => remote_request_failed(),
+        }
+    } else {
+        match rpc::decode_response_for_request(&bytes, &RpcRequest::GetRateTable) {
+            Ok(RpcResponse::RateTable(table)) if !table.is_empty() => {
+                print!("{OUTPUT_RST}");
+                print_rate_table(table, filter, args.json, now)
+            }
+            _ => remote_request_failed(),
+        }
+    }
+}
+
+fn remote_request_failed() -> ExitCode {
+    println!("{OUTPUT_RST}The remote request failed. Likely authentication failure.");
+    ExitCode::from(10)
+}
+
+/// rnpath.py for an integer timestamp, from `datetime` differences.
+fn pretty_date(time: f64, now: f64) -> String {
+    let diff = now - time;
+    let day_diff = (diff / 86400.0).floor() as i64;
+    let second_diff = (diff - day_diff as f64 * 86400.0).floor() as i64;
+    if day_diff < 0 {
+        return String::new();
+    }
+    if day_diff == 0 {
+        if second_diff < 60 {
+            return format!("{second_diff} seconds");
+        }
+        if second_diff < 70 {
+            return "1 minute".to_string();
+        }
+        if second_diff < 7200 {
+            return format!("{} minutes", second_diff / 60);
+        }
+        return format!("{} hours", second_diff / 3600);
+    }
+    if day_diff == 1 {
+        return "1 day".to_string();
+    }
+    if day_diff < 7 {
+        return format!("{day_diff} days");
+    }
+    if day_diff < 31 {
+        return format!("{} weeks", day_diff / 7);
+    }
+    if day_diff < 365 {
+        return format!("{} months", day_diff / 30);
+    }
+    format!("{} years", day_diff / 365)
+}
+
+/// A `json.dumps` string with the default `ensure_ascii`.
+fn py_json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            c => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
             }
         }
-        println!("]");
-        return ExitCode::SUCCESS;
     }
-
-    if arr.is_empty() {
-        println!("Remote path table is empty.");
-        return ExitCode::SUCCESS;
-    }
-    println!(
-        "{:<36} {:>5} {:<36} Interface",
-        "Destination", "Hops", "Via"
-    );
-    for entry in arr {
-        if let Some(m) = entry.as_map() {
-            let h = map_bin(m, "hash").unwrap_or_default();
-            let via = map_bin(m, "via")
-                .map(hex::encode)
-                .unwrap_or_else(|| "-".to_string());
-            let hops = map_u64(m, "hops").unwrap_or(0);
-            let iface = map_str(m, "interface").unwrap_or_default();
-            println!("{:<36} {:>5} {:<36} {iface}", hex::encode(&h), hops, via);
-        }
-    }
-    ExitCode::SUCCESS
-}
-
-/// Remote rates are the control port's rate table entries (Transport.py:3364-3369).
-fn print_remote_rate_table(bytes: &[u8], json: bool) -> ExitCode {
-    match rpc::decode_response_for_request(bytes, &RpcRequest::GetRateTable) {
-        Ok(RpcResponse::RateTable(entries)) => print_rate_table(&entries, json),
-        Ok(other) => {
-            eprintln!("rnpath-rs: unexpected response: {other:?}");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("rnpath-rs: malformed response: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn remote_err(e: &LinkClientError) -> String {
-    match e {
-        LinkClientError::PubkeyNotDiscovered => {
-            "remote node not discovered (no announce received). \
-             Verify the transport hash and that the local rnsd has connectivity."
-                .to_string()
-        }
-        LinkClientError::Timeout(stage) => format!("timeout while waiting for {stage}"),
-        other => other.to_string(),
-    }
-}
-
-fn map_str(map: &[(rmpv::Value, rmpv::Value)], key: &str) -> Option<String> {
-    map.iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .and_then(|(_, v)| v.as_str().map(|s| s.to_string()))
-}
-
-fn map_u64(map: &[(rmpv::Value, rmpv::Value)], key: &str) -> Option<u64> {
-    map.iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .and_then(|(_, v)| v.as_u64())
-}
-
-fn map_bin(map: &[(rmpv::Value, rmpv::Value)], key: &str) -> Option<Vec<u8>> {
-    map.iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .and_then(|(_, v)| v.as_slice().map(|s| s.to_vec()))
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
-    /// Python's remote rates carry no `rate` key (Reticulum.py:1757-1763).
+    fn fixture() -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/python_formatting/python_formatting.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn cases(name: &str) -> Vec<Value> {
+        fixture()[name].as_array().unwrap().clone()
+    }
+
     #[test]
-    fn remote_rates_read_python_rate_entries() {
-        let entry = rmpv::Value::Map(vec![
-            (
-                rmpv::Value::from("hash"),
-                rmpv::Value::Binary(vec![0x44; 16]),
-            ),
-            (rmpv::Value::from("last"), rmpv::Value::F64(1_700_000_000.0)),
-            (
-                rmpv::Value::from("rate_violations"),
-                rmpv::Value::from(2u64),
-            ),
-            (rmpv::Value::from("blocked_until"), rmpv::Value::F64(0.0)),
-            (
-                rmpv::Value::from("timestamps"),
-                rmpv::Value::Array(vec![rmpv::Value::F64(1_700_000_000.0)]),
-            ),
-        ]);
-        let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Array(vec![entry])).unwrap();
-        let Ok(RpcResponse::RateTable(entries)) =
-            rpc::decode_response_for_request(&bytes, &RpcRequest::GetRateTable)
-        else {
-            panic!("remote rates decode as a rate table");
+    fn formatting_matches_upstream_helpers() {
+        for case in cases("prettytime_compact") {
+            let t = case[0].as_f64().unwrap();
+            assert_eq!(
+                prettytime(PyNum::Float(t), true),
+                case[1].as_str().unwrap(),
+                "{t}"
+            );
+        }
+        for case in cases("prettytime") {
+            let t = case[0].as_f64().unwrap();
+            assert_eq!(
+                prettytime(PyNum::Float(t), false),
+                case[1].as_str().unwrap(),
+                "{t}"
+            );
+        }
+        let now = fixture()["pretty_date_now"].as_f64().unwrap();
+        for case in cases("pretty_date") {
+            let t = case[0].as_f64().unwrap();
+            assert_eq!(pretty_date(t, now), case[1].as_str().unwrap(), "{t}");
+        }
+        for case in cases("float_repr") {
+            let x = case[0].as_f64().unwrap();
+            assert_eq!(py_float_repr(x), case[1].as_str().unwrap(), "{x}");
+        }
+        for case in cases("round_repr") {
+            let (x, n) = (case[0].as_f64().unwrap(), case[1].as_u64().unwrap());
+            assert_eq!(
+                py_float_repr(py_round(x, n as usize)),
+                case[2].as_str().unwrap(),
+                "round({x}, {n})"
+            );
+        }
+    }
+
+    // Expected strings are RNS 1.6.0 `prettycost` output for the same values.
+    #[test]
+    fn cost_suffix_formats_costs_as_upstream_prettycost() {
+        for (value, expected) in [
+            (None, "n"),
+            (Some(0.0), "0.000"),
+            (Some(0.0625), "0.062"),
+            (Some(0.1875), "0.188"),
+            (Some(0.3125), "0.312"),
+            (Some(0.002), "0.004"),
+            (Some(6.078125), "6.078"),
+            (Some(8.78515625), "8.785"),
+            (Some(255.5), "100.000"),
+            (Some(-3.0), "0.000"),
+        ] {
+            assert_eq!(pretty_cost(value), expected, "{value:?}");
+        }
+        assert_eq!(cost_suffix(Some(23.5), None), "(dv:23.500/lc:n)");
+        assert_eq!(cost_suffix(Some(0.0), Some(3.25)), "(dv:0.000/lc:3.250)");
+    }
+
+    #[test]
+    fn usage_sort_lists_most_recently_used_first_and_keeps_ties_in_order() {
+        let entry = |tag: u8, used: f64| rpc::PathTableEntry {
+            hash: vec![tag; 16],
+            timestamp: 0.0,
+            via: None,
+            hops: 1,
+            expires: 0.0,
+            value: None,
+            used,
+            lr_cost: None,
+            interface: String::new(),
         };
-        assert_eq!(entries[0].hash, vec![0x44; 16]);
-        assert_eq!(entries[0].rate_violations, 2);
-        assert_eq!(print_remote_rate_table(&bytes, true), ExitCode::SUCCESS);
+        let mut entries = vec![entry(1, 0.0), entry(2, 20.0), entry(3, 0.0), entry(4, 30.0)];
+        sort_by_usage(&mut entries);
+        let order: Vec<u8> = entries.iter().map(|e| e.hash[0]).collect();
+        assert_eq!(order, [4, 2, 1, 3]);
+    }
+
+    /// rnpath.py: reason truncation, the `by` suffix and the filter string.
+    #[test]
+    fn blackhole_lines_truncate_reason_and_filter_on_rendered_text() {
+        let own = [0xdd; 16];
+        let entries = [
+            BlackholeLine {
+                identity: vec![0xee; 16],
+                until: None,
+                reason: format!("spam source {}", "x".repeat(80)),
+                source: Some(own.to_vec()),
+            },
+            BlackholeLine {
+                identity: vec![0xff; 16],
+                until: Some(1000.0 + 3.0 * 3600.0 + 900.0),
+                reason: String::new(),
+                source: Some(vec![0x11; 16]),
+            },
+        ];
+        let lines = blackhole_lines(&entries, None, Some(own), 1000.0);
+        assert_eq!(
+            lines[0],
+            format!(
+                "<{}> blackholed indefinitely (spam source {}…)",
+                "ee".repeat(16),
+                "x".repeat(51)
+            )
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "<{}> blackholed for 3h and 15m by <{}>",
+                "ff".repeat(16),
+                "11".repeat(16)
+            )
+        );
+        assert_eq!(
+            blackhole_lines(&entries, Some("for 3h"), Some(own), 1000.0).len(),
+            1
+        );
     }
 
     #[test]

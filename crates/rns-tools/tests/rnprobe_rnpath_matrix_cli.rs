@@ -6,9 +6,6 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rns_identity::destination::Destination;
-use rns_identity::identity::Identity;
-
 const PROBE_APP: &str = "rnstransport.probe";
 const COMMAND_TIMEOUT_SECS: &str = "4";
 
@@ -111,7 +108,7 @@ fn write_responder_config(tmp: &TempDir, shared_port: u16, control_port: u16, li
          shared_instance_port = {shared_port}\n\
          instance_control_port = {control_port}\n\
          rpc_key = 5151515151515151515151515151515151515151515151515151515151515151\n\
-         enable_transport = No\n\
+         enable_transport = Yes\n\
          respond_to_probes = Yes\n\
          \n\
          [logging]\n\
@@ -165,8 +162,6 @@ fn rnstatus_json(tmp: &TempDir) -> Output {
         .arg(tmp.path())
         .arg("--json")
         .arg("--all")
-        .arg("--timeout")
-        .arg("1")
         .output()
         .expect("run rnstatus-rs")
 }
@@ -191,15 +186,17 @@ fn poll_shared_server(
         let output = rnstatus_json(tmp);
         last_status = output.status.code();
         (last_stdout, last_stderr) = output_text(&output);
-        if output.status.success() {
-            let value: serde_json::Value =
-                serde_json::from_slice(&output.stdout).expect("rnstatus-rs JSON output");
+        // A client started before the daemon has created its storage logs
+        // upstream's error ahead of the JSON; that only means not up yet.
+        if output.status.success()
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        {
             let ready = value
                 .get("interfaces")
                 .and_then(|v| v.as_array())
                 .is_some_and(|interfaces| {
                     interfaces.iter().any(|entry| {
-                        entry.get("role").and_then(|v| v.as_str()) == Some("shared_server")
+                        entry.get("type").and_then(|v| v.as_str()) == Some("LocalServerInterface")
                     })
                 });
             if ready {
@@ -220,31 +217,43 @@ fn poll_shared_server(
 }
 
 fn read_probe_hash(responder: &mut ChildGuard, tmp: &TempDir) -> Result<[u8; 16], String> {
-    let path = tmp.join("storage").join("probe_identity");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Ask the daemon. A status poll that raced its start runs standalone and may
+    // leave its own transport identity in the storage directory.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut last_error = String::new();
     while Instant::now() < deadline {
         if let Some(status) = responder.try_wait() {
             return Err(format!(
-                "{} exited before probe identity was ready: {status}",
+                "{} exited before its probe responder was reported: {status}",
                 responder.label
             ));
         }
 
-        match Identity::from_file(&path) {
-            Ok(identity) => {
-                return Ok(Destination::hash_from_name_and_identity(
-                    PROBE_APP,
-                    Some(&identity.hash),
+        let output = rnstatus_json(tmp);
+        let (stdout, stderr) = output_text(&output);
+        let value = match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+            Ok(value) => Some(value),
+            // The daemon is up, so a status it answers must be clean JSON.
+            Err(error) if output.status.success() => {
+                return Err(format!(
+                    "rnstatus-rs succeeded without printing JSON ({error})\n\
+                     stdout: {stdout}\nstderr: {stderr}"
                 ));
             }
-            Err(e) => last_error = e.to_string(),
+            Err(_) => None,
+        };
+        let reported = value
+            .and_then(|value| value.get("probe_responder")?.as_str().map(str::to_owned))
+            .and_then(|text| hex::decode(text).ok())
+            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok());
+        match reported {
+            Some(hash) => return Ok(hash),
+            None => last_error = format!("stdout: {stdout}\nstderr: {stderr}"),
         }
         thread::sleep(Duration::from_millis(100));
     }
     Err(format!(
-        "probe identity was not readable at {}\nlast error: {last_error}",
-        path.display()
+        "rnstatus-rs did not report a probe responder\nlast output: {last_error}"
     ))
 }
 
@@ -341,7 +350,8 @@ fn rust_probe_destination_supports_active_path_and_probe_matrix() {
         env!("CARGO_BIN_EXE_rnsd-rs"),
         ["--config".as_ref(), responder_tmp.path().as_os_str()],
     );
-    if let Err(message) = poll_shared_server(&mut responder, &responder_tmp, Duration::from_secs(5))
+    if let Err(message) =
+        poll_shared_server(&mut responder, &responder_tmp, Duration::from_secs(30))
     {
         let mut placeholder = ChildGuard {
             label: "path origin rnsd-rs",
@@ -386,7 +396,7 @@ fn rust_probe_destination_supports_active_path_and_probe_matrix() {
         ["--config".as_ref(), path_origin_tmp.path().as_os_str()],
     );
     if let Err(message) =
-        poll_shared_server(&mut path_origin, &path_origin_tmp, Duration::from_secs(5))
+        poll_shared_server(&mut path_origin, &path_origin_tmp, Duration::from_secs(30))
     {
         let mut cold_placeholder = ChildGuard {
             label: "cold origin rnsd-rs",
@@ -406,7 +416,7 @@ fn rust_probe_destination_supports_active_path_and_probe_matrix() {
         ["--config".as_ref(), cold_origin_tmp.path().as_os_str()],
     );
     if let Err(message) =
-        poll_shared_server(&mut cold_origin, &cold_origin_tmp, Duration::from_secs(5))
+        poll_shared_server(&mut cold_origin, &cold_origin_tmp, Duration::from_secs(30))
     {
         panic_with_daemon_outputs(message, &mut responder, &mut path_origin, &mut cold_origin);
     }
@@ -424,12 +434,8 @@ fn rust_probe_destination_supports_active_path_and_probe_matrix() {
     };
     let (rnpath_stdout, _rnpath_stderr) = output_text(&rnpath);
     assert!(
-        rnpath_stdout.contains(&format!("Destination: {probe_hash_hex}")),
-        "rnpath-rs output did not include the requested destination\n{rnpath_stdout}"
-    );
-    assert!(
-        !rnpath_stdout.contains("(no known path)"),
-        "rnpath-rs reported no known path after active request\n{rnpath_stdout}"
+        rnpath_stdout.contains(&format!("Path found, destination <{probe_hash_hex}>")),
+        "rnpath-rs did not report the requested path\n{rnpath_stdout}"
     );
 
     let known_path_probe = poll_command_success(

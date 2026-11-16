@@ -24,15 +24,65 @@ pub use crate::interface_ownership::{
     InterfaceTransportSender,
 };
 
-/// Optional aggregate counts supplied by an interface driver.
-///
-/// This record contains no endpoint, address, name or free-form field. That
-/// restriction applies to this record, not to the surrounding interface stats,
-/// which include names and other configuration metadata.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A driver-reported interface stat value, as Python puts it in the dict.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum InterfaceStatValue {
+    None,
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+/// Optional live state supplied by an interface driver for interface stats.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct InterfaceInspectionSnapshot {
+    /// Radio keys Python emits only for interfaces that have them
+    /// (Reticulum.py), e.g. `frequency` or `noise_floor`.
+    pub radio: Vec<(&'static str, InterfaceStatValue)>,
     pub active_clients: Option<u64>,
     pub blocked_ips: Option<u64>,
+    /// Python `len(interface.peers)` (AutoInterface).
+    pub peers: Option<u64>,
+    /// Set for an I2P listener: Python `i2p_connectable` and the b32 address.
+    pub i2p_connectable: Option<bool>,
+    pub i2p_b32: Option<String>,
+    /// Python `I2PInterfacePeer.i2p_tunnel_state`.
+    pub i2p_tunnel_state: Option<u8>,
+    /// Python `tx_stalled` and `len(transmit_buffer)` in bytes.
+    pub tx_stalled: bool,
+    pub tx_buffered: u64,
+}
+
+/// How Python names an interface: `str(interface)`, `interface.name` and
+/// `type(interface).__name__`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterfaceIdentity {
+    pub name: String,
+    pub short_name: String,
+    pub class_name: String,
+}
+
+impl InterfaceIdentity {
+    pub fn new(
+        name: impl Into<String>,
+        short_name: impl Into<String>,
+        class_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            short_name: short_name.into(),
+            class_name: class_name.into(),
+        }
+    }
+
+    /// The common `Class[name]` form.
+    pub fn bracketed(class_name: &str, short_name: &str) -> Self {
+        Self::new(
+            format!("{class_name}[{short_name}]"),
+            short_name,
+            class_name,
+        )
+    }
 }
 
 /// A driver-owned callback for live aggregate interface counts.
@@ -42,7 +92,8 @@ pub struct InterfaceInspectionSnapshot {
 /// I/O: the callback executes on the actor task.
 #[derive(Clone)]
 pub struct InterfaceInspectionSource {
-    snapshot: Arc<dyn Fn() -> InterfaceInspectionSnapshot + Send + Sync>,
+    snapshot: Option<Arc<dyn Fn() -> InterfaceInspectionSnapshot + Send + Sync>>,
+    identity: Option<InterfaceIdentity>,
 }
 
 impl InterfaceInspectionSource {
@@ -52,20 +103,42 @@ impl InterfaceInspectionSource {
         F: Fn() -> InterfaceInspectionSnapshot + Send + Sync + 'static,
     {
         Self {
-            snapshot: Arc::new(snapshot),
+            snapshot: Some(Arc::new(snapshot)),
+            identity: None,
         }
+    }
+
+    /// A source that only names the interface the way Python does.
+    pub fn identified(identity: InterfaceIdentity) -> Self {
+        Self {
+            snapshot: None,
+            identity: Some(identity),
+        }
+    }
+
+    pub fn with_identity(mut self, identity: InterfaceIdentity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    pub fn identity(&self) -> Option<&InterfaceIdentity> {
+        self.identity.as_ref()
     }
 
     /// Call the callback synchronously. Unlike `GetInterfaceStats`, this method
     /// does not catch callback panics.
     pub fn snapshot(&self) -> InterfaceInspectionSnapshot {
-        (self.snapshot)()
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default()
     }
 }
 
 impl std::fmt::Debug for InterfaceInspectionSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InterfaceInspectionSource")
+            .field("identity", &self.identity)
             .finish_non_exhaustive()
     }
 }
@@ -124,10 +197,16 @@ pub struct OutboundRequest {
 
 /// Latest state of one explicitly tracked outbound packet. A watch channel
 /// retains the latest state, not an event history; a slow reader may skip updates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ReceiptUpdate {
     Sent,
-    Delivered { rtt: std::time::Duration },
+    /// A valid proof concluded the receipt. `proof_hash` and `metrics` describe
+    /// the proof packet (Python `PacketReceipt.proof_packet`), when one was seen.
+    Delivered {
+        rtt: std::time::Duration,
+        proof_hash: Option<[u8; 32]>,
+        metrics: crate::link_messages::PacketMetrics,
+    },
     TimedOut,
     Failed,
     Culled,
@@ -256,24 +335,26 @@ pub enum LinkEndpointUnbindResult {
     RoleMismatch,
 }
 
-/// Explicit maintenance trigger. The actor ignores `timestamp` and reads its
-/// own current time. `TransportActor::run` also schedules maintenance internally.
+/// Explicit maintenance trigger; the actor reads its own current time.
+/// `TransportActor::run` also schedules maintenance internally.
 #[derive(Debug)]
-pub struct TimerTick {
-    pub timestamp: f64,
-}
+pub struct TimerTick;
 
 /// Registration metadata, capacity policy and TX sender for one interface.
 /// Public fields and builder methods store caller values; they do not start a
 /// driver. Registration and dispatch apply ownership/capacity checks separately.
+#[non_exhaustive]
 pub struct InterfaceEntry {
     pub owner: InterfaceOwner,
     pub packet_capacity: InterfacePacketCapacity,
     pub name: String,
     pub mode: InterfaceMode,
     pub role: InterfaceRole,
-    /// The listener that accepted this interface; `None` for configured ones.
+    /// The interface this one belongs to: a listener, or a multi-radio device.
     pub parent_id: Option<InterfaceId>,
+    /// Accepted by a listener at runtime, so its name can recur for another
+    /// peer after a restart and is not used to rebind persisted state.
+    pub accepted: bool,
     pub direction: InterfaceDirection,
     /// Declared bitrate in bits per second, used for timing estimates.
     pub bitrate: u64,
@@ -283,6 +364,14 @@ pub struct InterfaceEntry {
     pub ifac_key: Option<rns_identity::ifac::IfacKey>,
     /// Configured IFAC size in bytes; inactive when no key is set.
     pub ifac_size: usize,
+    /// The network name the key was derived from, if one was given. Interface
+    /// stats report it with the key.
+    pub ifac_netname: Option<String>,
+    /// The key `ifac_signature` was last computed for, with the signature.
+    pub(crate) ifac_signed: Option<(rns_identity::ifac::IfacKey, [u8; 64])>,
+    /// The network identity, in hex, that announced an auto-connected
+    /// interface (Python `autoconnect_source`, Discovery.py).
+    pub autoconnect_source: Option<String>,
     /// Announce bitrate fraction: 0.02 represents 2%.
     pub announce_cap: f64,
     /// Earliest Unix time at which the next announce may be sent — enforces
@@ -324,9 +413,31 @@ pub struct InterfaceEntry {
     /// Whether to rebroadcast announces whose next-hop interface uses
     /// `InterfaceMode::Internal`.
     pub announces_from_internal: bool,
+    /// Relay non-local announces learned here onto Internal-mode interfaces,
+    /// even from a Boundary interface, when `Some(true)`.
+    pub announces_to_internal: Option<bool>,
+    /// Path preference among equal announces; a copy of the same emission
+    /// heard on a higher-gravity interface replaces the path.
+    pub gravity: i64,
+    /// Configured announce stamp requirement; `None` follows
+    /// `StampPolicy::destination_cost`. Resolve with `StampPolicy::interface_destination_cost`.
+    pub destination_cost: Option<f64>,
+    /// Configured path request stamp requirement; `None` follows
+    /// `StampPolicy::pr_cost`. Resolve with `StampPolicy::interface_pr_cost`.
+    pub pr_cost: Option<f64>,
 }
 
 impl InterfaceEntry {
+    /// Upstream's `str(interface)` where the driver supplies it, else the
+    /// registered name. Persisted tables name an interface by its hash
+    /// (`Interface.get_hash`).
+    pub(crate) fn upstream_name(&self) -> &str {
+        self.inspection
+            .as_ref()
+            .and_then(InterfaceInspectionSource::identity)
+            .map_or(self.name.as_str(), |identity| identity.name.as_str())
+    }
+
     /// Minimal entry with defaults for everything optional. Use the
     /// chainable `with_*` methods to fill in IFAC, rate limits, and
     /// driver-shared counters.
@@ -345,12 +456,16 @@ impl InterfaceEntry {
             mode,
             role: InterfaceRole::Normal,
             parent_id: None,
+            accepted: false,
             direction,
             bitrate,
             mtu,
             tx,
             ifac_key: None,
             ifac_size: 0,
+            ifac_netname: None,
+            ifac_signed: None,
+            autoconnect_source: None,
             announce_cap: crate::constants::ANNOUNCE_CAP,
             announce_allowed_at: 0.0,
             announce_rate_target: None,
@@ -370,6 +485,10 @@ impl InterfaceEntry {
             multipoint: false,
             recursive_prs: false,
             announces_from_internal: true,
+            announces_to_internal: None,
+            gravity: 0,
+            destination_cost: None,
+            pr_cost: None,
         }
     }
 
@@ -390,6 +509,20 @@ impl InterfaceEntry {
         } else {
             0
         }
+    }
+
+    /// Python's `ifac_signature` for the current key, signed once per key.
+    pub(crate) fn ifac_signature(&mut self) -> Option<[u8; 64]> {
+        use subtle::ConstantTimeEq;
+        let key = self.ifac_key.as_ref()?;
+        if let Some((signed, signature)) = &self.ifac_signed
+            && bool::from(signed[..].ct_eq(&key[..]))
+        {
+            return Some(*signature);
+        }
+        let signature = rns_identity::ifac::ifac_signature(key)?;
+        self.ifac_signed = Some((key.clone(), signature));
+        Some(signature)
     }
     /// Check current ownership and clear/wire byte capacity before allocation.
     /// This does not parse a header or check direction or driver online state.
@@ -473,6 +606,7 @@ impl std::fmt::Debug for InterfaceEntry {
             .field("mode", &self.mode)
             .field("role", &self.role)
             .field("parent_id", &self.parent_id)
+            .field("accepted", &self.accepted)
             .field("direction", &self.direction)
             .field("bitrate", &self.bitrate)
             .field("mtu", &self.mtu)
@@ -524,6 +658,7 @@ pub struct PathRequestOptions {
 // This is the transport actor's public message surface. Boxing individual
 // variants would churn all senders/receivers for little runtime benefit.
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum TransportMessage {
     /// Producer-bound event. A stale registration cannot act on a replacement.
     InterfaceEvent {
@@ -626,6 +761,12 @@ pub enum TransportMessage {
         app_name: String,
         delivery_tx: Option<mpsc::Sender<crate::link_messages::DestinationEvent>>,
     },
+    /// Public key of a registered local destination, so recall answers for it
+    /// as `Identity.recall` does from `Transport.destinations`.
+    SetLocalDestinationKey {
+        hash: [u8; 16],
+        public_key: [u8; 64],
+    },
     /// Remove the local destination registration and its delivery channel.
     DeregisterDestination {
         hash: [u8; 16],
@@ -645,6 +786,8 @@ pub enum TransportMessage {
         receive_path_responses: bool,
         callback_tx: mpsc::Sender<AnnounceHandlerEvent>,
         dropped_events: Arc<AtomicU64>,
+        /// While set, matching announces are skipped for this subscription.
+        paused: Arc<std::sync::atomic::AtomicBool>,
         result_tx: tokio::sync::oneshot::Sender<AnnounceHandlerId>,
     },
     /// Remove matching legacy handlers; `None` selects all legacy handlers.
@@ -659,9 +802,9 @@ pub enum TransportMessage {
         id: AnnounceHandlerId,
         result_tx: Option<tokio::sync::oneshot::Sender<bool>>,
     },
-    /// Replay a matching packet from the local on-disk announce cache when
-    /// available. On a miss, a network CacheRequest is emitted only when transport
-    /// is enabled. This command has no success reply.
+    /// Python `Transport.cache_request`: replay a locally cached resource proof,
+    /// otherwise send a CACHE_REQUEST on the bound Link `destination_hash`.
+    /// This command has no success reply.
     CacheRequest {
         packet_hash: [u8; 32],
         destination_hash: [u8; 16],
@@ -687,10 +830,14 @@ pub enum TransportMessage {
     DeregisterInterface {
         id: InterfaceId,
     },
-    /// Set trusted local storage and synchronously load saved state. File errors
-    /// are logged, not returned; initialization may also migrate legacy cache data.
+    /// Set trusted local storage and synchronously load saved state, once the
+    /// sender knows whether this process owns the directory. File errors are
+    /// logged, not returned; an owner also imports legacy files. `done` is
+    /// signalled when the load has finished.
     SetStoragePaths {
         storage_dir: std::path::PathBuf,
+        role: crate::actor::StorageRole,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
     },
     /// Change forwarding mode and identity/persistence policy. Disabling transport
     /// also cancels pending background announce and recursive-discovery work.
@@ -706,6 +853,16 @@ pub enum TransportMessage {
     /// This does not purge entries already loaded from other sources.
     SetBlackholeSources {
         sources: Vec<[u8; 16]>,
+    },
+    /// Replace the network stamp policy. The runtime sends it before any
+    /// interface is registered.
+    SetStampPolicy {
+        policy: crate::stamps::StampPolicy,
+    },
+    /// Apply the `[filter]` configuration: required-only mode, ignored and
+    /// allowed destination types and the hop limiter.
+    SetFilterPolicy {
+        policy: crate::destination_filter::FilterPolicy,
     },
     /// Handle loss of the current shared-instance peer: invalidate routing state
     /// and terminate peer-bound Link endpoints. This is not a blanket pause of
@@ -751,10 +908,10 @@ pub enum TransportMessage {
         timeout: Option<std::time::Duration>,
         proof_tx: mpsc::UnboundedSender<crate::link_messages::DestinationEvent>,
     },
-    /// Record local Link bookkeeping after ownership/capacity checks. Initiators
-    /// remain pending until `ActivateLink`; responder entries start validated.
-    /// This command trusts the caller to have performed the corresponding protocol
-    /// checks and does not itself prove a handshake.
+    /// Route a local Link's packets by `link_id` after ownership/capacity checks.
+    /// Local Links never enter the transit link table, so `next_hop`,
+    /// `remaining_hops` and `initiator` are not used for routing. This command
+    /// trusts the caller to have performed the protocol checks.
     RegisterLink {
         interface_owner: Option<InterfaceOwnerId>,
         link_id: [u8; 16],
@@ -764,8 +921,7 @@ pub enum TransportMessage {
         remaining_hops: u8,
         initiator: bool,
     },
-    /// Mark an existing Link entry validated and established. This command
-    /// performs no cryptographic handshake verification itself.
+    /// No-op kept for callers: local Links have no transit link-table state.
     ActivateLink {
         link_id: [u8; 16],
     },
@@ -803,6 +959,7 @@ pub fn msg_variant_name(msg: &TransportMessage) -> &'static str {
         TransportMessage::Tick(_) => "Tick",
         TransportMessage::Rpc { .. } => "Rpc",
         TransportMessage::RegisterDestination { .. } => "RegisterDestination",
+        TransportMessage::SetLocalDestinationKey { .. } => "SetLocalDestinationKey",
         TransportMessage::DeregisterDestination { .. } => "DeregisterDestination",
         TransportMessage::RegisterAnnounceHandler { .. } => "RegisterAnnounceHandler",
         TransportMessage::RegisterAnnounceSubscription { .. } => "RegisterAnnounceSubscription",
@@ -817,6 +974,8 @@ pub fn msg_variant_name(msg: &TransportMessage) -> &'static str {
         TransportMessage::SetTransportEnabled { .. } => "SetTransportEnabled",
         TransportMessage::SetTransportIdentity { .. } => "SetTransportIdentity",
         TransportMessage::SetBlackholeSources { .. } => "SetBlackholeSources",
+        TransportMessage::SetStampPolicy { .. } => "SetStampPolicy",
+        TransportMessage::SetFilterPolicy { .. } => "SetFilterPolicy",
         TransportMessage::SharedConnectionLost => "SharedConnectionLost",
         TransportMessage::SharedConnectionRestored { .. } => "SharedConnectionRestored",
         TransportMessage::SynthesizeTunnel { .. } => "SynthesizeTunnel",
@@ -833,6 +992,7 @@ pub fn msg_variant_name(msg: &TransportMessage) -> &'static str {
 /// These variants are not an access-control boundary. Responses describe local
 /// state and command results, not remote presence or persistence guarantees.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum TransportQuery {
     /// Return currently non-expired paths; presence is not proof of reachability.
     GetPathTable,
@@ -842,11 +1002,24 @@ pub enum TransportQuery {
     GetInterfaceStats,
     GetRateTable,
     GetLinkCount,
+    /// Python's `Transport.active_link_count()`, answered as `IntResult`.
+    GetActiveLinkCount,
+    /// The top-level traffic, packet, link and path counts of Python's
+    /// `get_interface_stats()`, answered as `TrafficTotals`.
+    GetTrafficTotals,
     GetRecentAnnounces,
     /// Return cached identity metadata without updating `last_used`. Locally
     /// restored cache metadata is trusted; this query performs no fresh signature
     /// verification, age check or network presence check.
     RecallDestination {
+        dest: [u8; 16],
+    },
+    /// Identity.recall_stamp_value: `None` when unknown, 0 when known but unstamped.
+    RecallStampValue {
+        dest: [u8; 16],
+    },
+    /// Identity.recall_link_cost: the announced link-request cost, if any.
+    RecallLinkCost {
         dest: [u8; 16],
     },
     /// Whether a non-expired path currently exists for `dest`.
@@ -929,16 +1102,18 @@ pub enum TransportQuery {
     /// Separate from unblackhole-by-hash so operators can flush auto-populated
     /// entries without losing their explicit blocks.
     ClearSystemBlackholes,
-    /// Build a MessagePack manifest from local entries whose identity public keys
-    /// are present in the announce cache. `publisher` is caller-supplied. This
-    /// operation neither signs the manifest nor freshly verifies cached identities.
+    /// Build the `/list` reply: the whole blackhole table, with `publisher` as
+    /// the source of local entries (Transport.py).
     BuildBlackholeManifest {
         publisher: [u8; 16],
     },
-    /// Decode and merge a MessagePack manifest. Caller must authenticate its source
-    /// and apply authorization policy first: this query does not verify a publisher
-    /// or bind inner source fields to a trusted peer. Returns operation count or error.
+    /// Merge a `/list` reply fetched from `publisher`, adding only identities
+    /// not yet present, and store the reply as the publisher's blackhole file
+    /// when anything was added (Discovery.py). The caller must have
+    /// authenticated the publisher. Returns the number added, or an error when
+    /// the reply is not a map.
     ApplyBlackholeManifest {
+        publisher: [u8; 16],
         payload: Vec<u8>,
     },
     /// Set a registered interface's shared online flag false if present. This does
@@ -1024,14 +1199,36 @@ pub enum TransportQuery {
     /// public key. The returned count reflects cache presence, not identity validity;
     /// a legitimate but unseen or pruned identity can be removed.
     PurgeUnverifiedBlackholes,
+    /// Python `Transport.required_destinations_only`; answered `BoolResult(true)`.
+    SetRequiredOnly {
+        enabled: bool,
+    },
+    /// Python `Transport._wants_destination_type`: `BoolResult(false)` for a
+    /// blocked type.
+    WantsDestinationType {
+        full_name: String,
+        requester: Vec<u8>,
+    },
+    /// Python `Transport._unwants_destination_type`: whether the requester
+    /// was registered.
+    UnwantsDestinationType {
+        full_name: String,
+        requester: Vec<u8>,
+    },
+    /// Python `Transport._unwants_all_destination_types`; always `BoolResult(true)`.
+    UnwantsAllDestinationTypes {
+        requester: Vec<u8>,
+    },
 }
 
 /// Local actor results. `Ok` confirms handling only; individual operations
 /// define their own admission, cache and persistence limits.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransportQueryResponse {
     PathTable(Vec<PathTableRpcEntry>),
     InterfaceStats(Vec<InterfaceStatRpcEntry>),
+    TrafficTotals(TrafficTotalsRpcEntry),
     RateTable(Vec<RateTableRpcEntry>),
     Announces(Vec<AnnounceRpcEntry>),
     RecalledDestination(Option<RecalledDestinationRpcEntry>),
@@ -1040,6 +1237,8 @@ pub enum TransportQueryResponse {
     StringResult(Option<String>),
     HashResult(Option<[u8; 16]>),
     BoolResult(bool),
+    /// Upstream's True/False/None mutation results (blackhole, unblackhole).
+    OptBoolResult(Option<bool>),
     PathStateResult(crate::constants::PathState),
     BlackholeList(Vec<BlackholeRpcEntry>),
     /// Subset of dest hashes supplied to `FilterBlackholedDests` whose
@@ -1054,25 +1253,37 @@ pub enum TransportQueryResponse {
 /// Snapshot of a cached route. Times are Unix seconds; returned interface
 /// metadata can use fallback values if the interface is no longer registered.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PathTableRpcEntry {
     pub hash: [u8; 16],
     pub timestamp: f64,
+    /// Next hop; for a direct path this is the destination hash itself, as
+    /// upstream stores it (Transport.py).
     pub via: Option<[u8; 16]>,
     pub hops: u8,
     pub expires: f64,
+    /// Destination stamp value: `None` for an unknown destination, 0 when
+    /// known but unstamped (Reticulum.py).
+    pub value: Option<f64>,
+    /// Last path use in Unix seconds; 0 when never used.
+    pub used: f64,
+    /// Announced link-request cost, if any.
+    pub lr_cost: Option<f64>,
     pub interface: String,
     pub interface_id: InterfaceId,
     pub interface_mode: InterfaceMode,
     pub interface_role: InterfaceRole,
 }
 
-/// Interface metadata and sampled counters. Driver counters use independent
-/// atomic reads, so this is not a coherent instant across all fields. Missing
-/// counters become zero and missing online state becomes true; current
-/// `rx_rate`/`tx_rate` values are zero placeholders. `bitrate` is declared bits
-/// per second, `mtu` is reported bytes, `ifac_size` is configured bytes, and
+/// Interface metadata and sampled counters, as the transport actor reports
+/// them and as a shared instance's `interface_stats` RPC carries them. Driver
+/// counters use independent atomic reads, so this is not a coherent instant
+/// across all fields. Missing counters become zero and missing online state
+/// becomes true; current `rx_rate`/`tx_rate` values are zero placeholders.
+/// `bitrate` is declared bits per second, `mtu` is reported bytes, and
 /// `announce_cap` is a fraction. Names can contain caller-supplied text.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct InterfaceStatRpcEntry {
     pub id: InterfaceId,
     pub name: String,
@@ -1101,7 +1312,13 @@ pub struct InterfaceStatRpcEntry {
     pub announce_rate_grace: Option<u32>,
     pub announce_rate_penalty: Option<f64>,
     pub announce_cap: f64,
-    pub ifac_size: usize,
+    /// IFAC tag bytes, signature, and network name, as Python's
+    /// `get_interface_stats()` reports them: all `None` for an interface
+    /// without IFAC, and the name also `None` when the key came from a
+    /// passphrase alone (Reticulum.py).
+    pub ifac_size: Option<usize>,
+    pub ifac_signature: Option<Vec<u8>>,
+    pub ifac_netname: Option<String>,
     pub tx_drops: u64,
     pub tx_dropped_bytes: u64,
     /// Announces counted by the interface ingress controller.
@@ -1112,13 +1329,86 @@ pub struct InterfaceStatRpcEntry {
     pub protocol_violations: u64,
     pub ifac_violations: u64,
     pub packet_filter_hits: u64,
-    /// The listener that accepted this interface.
+    pub gravity: i64,
+    pub announces_to_internal: Option<bool>,
+    /// The listener that accepted this interface. The id is known only to
+    /// the instance that owns the interface; the name also crosses the wire.
     pub parent_id: Option<InterfaceId>,
+    pub parent_interface_name: Option<String>,
+    /// The network identity, in hex, that announced an auto-connected
+    /// interface (Python `autoconnect_source`).
+    pub autoconnect_source: Option<String>,
+    /// How Python names the interface, when the driver or the wire says.
+    pub identity: Option<InterfaceIdentity>,
+    /// Python `current_rx/tx/arx/atx/prx/ptx_speed` in bits per second, set by
+    /// the traffic count on top-level interfaces after their first second.
+    pub speeds: Option<[f64; 6]>,
+    /// Python `arxb`, `atxb`, `prxb` and `ptxb`.
+    pub announce_rx_bytes: u64,
+    pub announce_tx_bytes: u64,
+    pub path_request_rx_bytes: u64,
+    pub path_request_tx_bytes: u64,
+    /// Children of a Backbone listener in an announce or path request burst.
+    pub burst_count: Option<u64>,
+    pub pr_burst_count: Option<u64>,
+    /// Python `r_stat_rssi`, `r_stat_snr` and `r_stat_q`: the last reported.
+    pub rssi: Option<f64>,
+    pub snr: Option<f64>,
+    pub signal_quality: Option<f64>,
+    pub peers: Option<u64>,
+    pub i2p_connectable: Option<bool>,
+    pub i2p_b32: Option<String>,
+    pub i2p_tunnel_state: Option<u8>,
+    pub tx_stalled: bool,
+    pub tx_buffered: u64,
+    /// Driver radio keys; these replace the generic `rssi`/`snr`/`signal_quality`.
+    pub radio: Vec<(&'static str, InterfaceStatValue)>,
+}
+
+/// Python's top-level `get_interface_stats()` counters (Reticulum.py,
+/// Transport.py). Byte totals are cumulative over top-level,
+/// non-shared-instance interfaces; speeds are bits per second and frequencies
+/// per second over the last second.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct TrafficTotalsRpcEntry {
+    /// False until a traffic count has measured an interface; Python then
+    /// still reports its integer zero speeds.
+    pub measured: bool,
+    pub rxb: u64,
+    pub txb: u64,
+    pub rxs: f64,
+    pub txs: f64,
+    pub arxb: u64,
+    pub atxb: u64,
+    pub arxs: f64,
+    pub atxs: f64,
+    pub arxf: f64,
+    pub atxf: f64,
+    pub prxb: u64,
+    pub ptxb: u64,
+    pub prxs: f64,
+    pub ptxs: f64,
+    pub prxf: f64,
+    pub ptxf: f64,
+    pub rxpps: u64,
+    pub txpps: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub announce_rx_packets: u64,
+    pub announce_tx_packets: u64,
+    pub pr_rx_packets: u64,
+    pub pr_tx_packets: u64,
+    pub link_count: u64,
+    pub active_link_count: u64,
+    pub path_count: u64,
+    pub unused_path_count: u64,
 }
 
 /// Announce-rate state: rate is announces per second; timestamps, `last` and
 /// `blocked_until` are Unix seconds. A zero deadline means no active penalty.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RateTableRpcEntry {
     pub hash: [u8; 16],
     pub rate: f64,
@@ -1130,7 +1420,8 @@ pub struct RateTableRpcEntry {
 
 /// Cached announce metadata, possibly restored from trusted local storage.
 /// This snapshot does not freshly verify a signature or establish a live path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct AnnounceRpcEntry {
     pub dest_hash: [u8; 16],
     pub hops: u8,
@@ -1147,23 +1438,33 @@ pub struct AnnounceRpcEntry {
     /// Pinned via `RetainDestination`; the maintenance sweep skips the
     /// entry regardless of age while this is `true`.
     pub retained: bool,
+    /// False for an entry restored from storage that does not carry them:
+    /// `hops`, `name_hash`, and `is_path_response` are then unknown, and hold
+    /// zero and `false` only as placeholders.
+    pub facts_known: bool,
 }
 
 /// Identity-bearing metadata returned by [`TransportQuery::RecallDestination`].
 /// It is trusted cache content, not a fresh signature or reachability result.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RecalledDestinationRpcEntry {
     pub dest_hash: [u8; 16],
     pub public_key: [u8; 64],
     pub app_data: Option<Vec<u8>>,
     pub ratchet: Option<[u8; 32]>,
+    /// Hops of the last announce; zero as a placeholder when `hops_known` is
+    /// false. The hops of the current path are `TransportQuery::HopsTo`.
     pub hops: u8,
     pub timestamp: f64,
+    /// False for an entry restored from storage that does not carry `hops`.
+    pub hops_known: bool,
 }
 
 /// Blackhole-table snapshot. Times and TTL are seconds; source attribution
 /// can come from stored metadata or the local transport identity fallback.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct BlackholeRpcEntry {
     pub identity_hash: [u8; 16],
     pub source: Option<[u8; 16]>,
@@ -1280,6 +1581,10 @@ impl std::fmt::Debug for TransportMessage {
                 .field("hash", hash)
                 .field("app_name", app_name)
                 .finish(),
+            Self::SetLocalDestinationKey { hash, .. } => f
+                .debug_struct("SetLocalDestinationKey")
+                .field("hash", hash)
+                .finish_non_exhaustive(),
             Self::DeregisterDestination { hash } => f
                 .debug_struct("DeregisterDestination")
                 .field("hash", hash)
@@ -1329,9 +1634,12 @@ impl std::fmt::Debug for TransportMessage {
                 .debug_struct("DeregisterInterface")
                 .field("id", id)
                 .finish(),
-            Self::SetStoragePaths { storage_dir } => f
+            Self::SetStoragePaths {
+                storage_dir, role, ..
+            } => f
                 .debug_struct("SetStoragePaths")
                 .field("storage_dir", storage_dir)
+                .field("role", role)
                 .finish(),
             Self::SetTransportEnabled { enabled } => f
                 .debug_struct("SetTransportEnabled")
@@ -1344,6 +1652,14 @@ impl std::fmt::Debug for TransportMessage {
             Self::SetBlackholeSources { sources } => f
                 .debug_struct("SetBlackholeSources")
                 .field("sources", sources)
+                .finish(),
+            Self::SetStampPolicy { policy } => f
+                .debug_struct("SetStampPolicy")
+                .field("policy", policy)
+                .finish(),
+            Self::SetFilterPolicy { policy } => f
+                .debug_struct("SetFilterPolicy")
+                .field("policy", policy)
                 .finish(),
             Self::SharedConnectionLost => f.debug_struct("SharedConnectionLost").finish(),
             Self::SharedConnectionRestored { interface_id } => f
@@ -1391,6 +1707,39 @@ impl std::fmt::Debug for TransportMessage {
                 f.debug_struct("AwaitPath").field("dest", dest).finish()
             }
             Self::Shutdown => write!(f, "Shutdown"),
+        }
+    }
+}
+
+impl Default for PathTableRpcEntry {
+    fn default() -> Self {
+        Self {
+            hash: [0; 16],
+            timestamp: 0.0,
+            via: None,
+            hops: 0,
+            expires: 0.0,
+            value: None,
+            used: 0.0,
+            lr_cost: None,
+            interface: String::new(),
+            interface_id: 0,
+            interface_mode: InterfaceMode::Full,
+            interface_role: InterfaceRole::Normal,
+        }
+    }
+}
+
+impl Default for RecalledDestinationRpcEntry {
+    fn default() -> Self {
+        Self {
+            dest_hash: [0; 16],
+            public_key: [0; 64],
+            app_data: None,
+            ratchet: None,
+            hops: 0,
+            timestamp: 0.0,
+            hops_known: false,
         }
     }
 }

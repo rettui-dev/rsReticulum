@@ -4,16 +4,18 @@
 //! when the caller's required admission condition is met. This module neither
 //! sends a packet nor verifies driver admission. The caller supplies the timer,
 //! outer signed announce and egress handling. Preparation may synchronously
-//! generate proof of work; unchanged info bytes reuse a cached stamp.
+//! generate proof of work; unchanged info bytes reuse a cached stamp. Run it
+//! off async workers, and cancel a search through [`Announcer::stamp_control`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use rns_identity::stamps::{STAMP_COST_CAP, StampControl};
 use tracing::{debug, trace};
 
 use crate::messages::InterfaceId;
 
-use super::app_data::{self, DiscoveryInfo, Encoded};
+use super::app_data::{self, DiscoveryInfo, DiscoveryModulation, Encoded};
 use super::constants::{
     ANNOUNCE_JOB_INTERVAL_SECS, DEFAULT_STAMP_VALUE, DISCOVERABLE_INTERFACE_TYPES,
     IMPLEMENTATION_NAME, IMPLEMENTATION_VERSION, STAMP_SIZE,
@@ -27,17 +29,23 @@ pub struct DiscoveryInterfaceConfig {
     pub interface_type: String,
     /// Whether preparation may publish this interface's metadata.
     pub discoverable: bool,
-    /// Name advertised in the announce.
-    pub name: String,
+    /// Name advertised in the announce; `None` sends nil, as upstream does
+    /// without `discovery_name`.
+    pub name: Option<String>,
     /// Advertised routing state; this does not enable transport itself.
     pub transport_enabled: bool,
     /// Minimum seconds after the last successful commit. The backbone helper
     /// uses [`ANNOUNCE_JOB_INTERVAL_SECS`]; zero permits immediate preparation.
     pub announce_interval_secs: u64,
-    /// Sender's generation target; receivers choose their own requirement.
-    /// The backbone helper uses [`DEFAULT_STAMP_VALUE`]. Raising this through
-    /// `reconfigure` alone does not invalidate an unchanged info map's stamp.
-    pub stamp_value: u8,
+    /// Sender's generation target (`discovery_stamp_value`); 0 means
+    /// [`DEFAULT_STAMP_VALUE`] (Discovery.py). A value outside `0..=100`
+    /// cannot be generated and the interface is not announced. Raising this
+    /// through `reconfigure` alone does not invalidate an unchanged stamp.
+    pub stamp_value: f64,
+    /// Announce and path-request costs required on this interface, advertised
+    /// as `DST_COST` / `PR_COST` (Discovery.py).
+    pub dst_cost: Option<f64>,
+    pub pr_cost: Option<f64>,
     /// Endpoint address (IP / host / I2P b32) — optional.
     pub reachable_on: Option<String>,
     /// Advertised TCP/Backbone port, if applicable.
@@ -52,8 +60,10 @@ pub struct DiscoveryInterfaceConfig {
     pub bandwidth: Option<u64>,
     pub spreading_factor: Option<u8>,
     pub coding_rate: Option<u8>,
-    pub modulation: Option<String>,
+    pub modulation: Option<DiscoveryModulation>,
     pub channel: Option<u16>,
+    /// Operator LXMF delivery address, advertised as `OP_ADDR`.
+    pub operator_lxmf_address: Option<[u8; 16]>,
     /// Independent optional geolocation (unknown by default).
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
@@ -71,7 +81,7 @@ impl DiscoveryInterfaceConfig {
     /// 60-second interval, stamp target 16, signed flag set and no body
     /// encryption. Optional IFAC, radio and location fields start absent.
     /// This does not open an interface or validate the endpoint.
-    pub fn backbone(name: String, reachable_on: String, port: u16) -> Self {
+    pub fn backbone(name: Option<String>, reachable_on: String, port: u16) -> Self {
         Self {
             interface_type: "BackboneInterface".into(),
             discoverable: true,
@@ -79,6 +89,8 @@ impl DiscoveryInterfaceConfig {
             transport_enabled: true,
             announce_interval_secs: ANNOUNCE_JOB_INTERVAL_SECS,
             stamp_value: DEFAULT_STAMP_VALUE,
+            dst_cost: None,
+            pr_cost: None,
             reachable_on: Some(reachable_on),
             port: Some(port),
             ifac_netname: None,
@@ -89,6 +101,7 @@ impl DiscoveryInterfaceConfig {
             coding_rate: None,
             modulation: None,
             channel: None,
+            operator_lxmf_address: None,
             latitude: None,
             longitude: None,
             height: None,
@@ -103,6 +116,15 @@ impl DiscoveryInterfaceConfig {
         DISCOVERABLE_INTERFACE_TYPES
             .iter()
             .any(|t| *t == self.interface_type)
+    }
+
+    /// The value stamps are generated at (Discovery.py).
+    pub fn effective_stamp_value(&self) -> f64 {
+        if self.stamp_value == 0.0 {
+            DEFAULT_STAMP_VALUE
+        } else {
+            self.stamp_value
+        }
     }
 }
 
@@ -129,7 +151,7 @@ pub struct AnnounceRequest {
     /// encrypted body).
     pub app_data: Vec<u8>,
     /// Stamp value actually achieved — useful for logging.
-    pub stamp_value: u8,
+    pub stamp_value: f64,
 }
 
 /// One cached publication tied to its announcer instance and configuration
@@ -159,9 +181,12 @@ pub enum SkipReason {
     /// Too soon after the last successful commit; remaining seconds truncate
     /// the fractional part of the computed interval.
     RateLimited { remaining_secs: u64 },
-    /// Encoding failed, the stamper returned no result, or its stamp had
-    /// the wrong length. This variant does not identify a specific cause.
+    /// Encoding failed, the stamper returned no result (including a cancelled
+    /// search), or its stamp had the wrong length.
     StampGenerationFailed,
+    /// The effective stamp value is outside `0..=100` or not a number, which
+    /// upstream refuses to generate (Stamps.py).
+    StampValueOutOfRange,
     /// Encryption requested but no encryptor supplied to preparation.
     EncryptorMissing,
     /// Encryptor returned `None` for this payload.
@@ -178,6 +203,7 @@ pub type EncryptFn<'a> = &'a dyn Fn(&[u8]) -> Option<Vec<u8>>;
 pub struct Announcer {
     owner: Arc<()>,
     stamper: Arc<dyn DiscoveryStamper>,
+    stamp_control: StampControl,
     interfaces: HashMap<InterfaceId, InterfaceAnnounceState>,
     next_generation: u64,
 }
@@ -188,9 +214,16 @@ impl Announcer {
         Self {
             owner: Arc::new(()),
             stamper,
+            stamp_control: StampControl::default(),
             interfaces: HashMap::new(),
             next_generation: 0,
         }
+    }
+
+    /// Stop conditions passed to every stamp search. Setting its cancel flag
+    /// makes a running and every later search return no stamp.
+    pub fn stamp_control(&self) -> &StampControl {
+        &self.stamp_control
     }
 
     /// Register or replace an interface's metadata. `transport_id` is copied
@@ -320,6 +353,20 @@ impl Announcer {
                 continue;
             }
 
+            let target_value = state.config.effective_stamp_value();
+            if !(0.0..=STAMP_COST_CAP).contains(&target_value) {
+                // Upstream consumes the interval before generating, so this is
+                // reported once per interval (Discovery.py).
+                state.last_announce_at = Some(now);
+                tracing::error!(
+                    interface_id = id,
+                    target_value,
+                    "discovery stamp value cannot be generated, not announcing"
+                );
+                skips.push((*id, SkipReason::StampValueOutOfRange));
+                continue;
+            }
+
             let info = config_to_info(&state.config, state.transport_id);
             let Ok(Encoded { packed, infohash }) = app_data::encode_info(&info) else {
                 skips.push((*id, SkipReason::StampGenerationFailed));
@@ -329,7 +376,10 @@ impl Announcer {
             // Reuse cached stamp if the infohash is unchanged.
             let stamp = match &state.stamp_cache {
                 Some((cached_ih, cached_stamp)) if cached_ih == &infohash => cached_stamp.clone(),
-                _ => match self.stamper.generate(&infohash, state.config.stamp_value) {
+                _ => match self
+                    .stamper
+                    .generate(&infohash, target_value, &self.stamp_control)
+                {
                     Some(s) if s.len() == STAMP_SIZE => s,
                     _ => {
                         skips.push((*id, SkipReason::StampGenerationFailed));
@@ -372,7 +422,7 @@ impl Announcer {
             let stamp_value = self.stamper.value(&infohash, &stamp);
             trace!(
                 interface_id = id,
-                name = %state.config.name,
+                name = ?state.config.name,
                 stamp_value,
                 "discovery announce prepared"
             );
@@ -430,10 +480,12 @@ impl Announcer {
 
 fn config_to_info(cfg: &DiscoveryInterfaceConfig, transport_id: [u8; 16]) -> DiscoveryInfo {
     DiscoveryInfo {
-        name: cfg.name.clone(),
+        name: cfg.name.clone().unwrap_or_default(),
         transport_id,
         impl_name: Some(IMPLEMENTATION_NAME.to_string()),
         impl_version: Some(IMPLEMENTATION_VERSION.to_string()),
+        dst_cost: cfg.dst_cost,
+        pr_cost: cfg.pr_cost,
         interface_type: cfg.interface_type.clone(),
         transport_enabled: cfg.transport_enabled,
         reachable_on: cfg.reachable_on.clone(),
@@ -449,6 +501,7 @@ fn config_to_info(cfg: &DiscoveryInterfaceConfig, transport_id: [u8; 16]) -> Dis
         coding_rate: cfg.coding_rate,
         modulation: cfg.modulation.clone(),
         channel: cfg.channel,
+        operator_lxmf_address: cfg.operator_lxmf_address,
     }
 }
 
@@ -456,46 +509,107 @@ fn config_to_info(cfg: &DiscoveryInterfaceConfig, transport_id: [u8; 16]) -> Dis
 mod tests {
     use super::*;
     use crate::discovery::constants::{FLAG_ENCRYPTED, FLAG_SIGNED};
+    use rns_identity::stamps::StampControl;
 
     struct StaticStamper {
         stamp: Vec<u8>,
-        value: u8,
+        value: f64,
     }
 
     impl DiscoveryStamper for StaticStamper {
-        fn generate(&self, _: &[u8; 32], _: u8) -> Option<Vec<u8>> {
+        fn generate(&self, _: &[u8; 32], _: f64, _: &StampControl) -> Option<Vec<u8>> {
             Some(self.stamp.clone())
         }
-        fn value(&self, _: &[u8; 32], _: &[u8]) -> u8 {
+        fn value(&self, _: &[u8; 32], _: &[u8]) -> f64 {
             self.value
         }
-        fn valid(&self, _: &[u8; 32], _: &[u8], required: u8) -> bool {
+        fn valid(&self, _: &[u8; 32], _: &[u8], required: f64) -> bool {
             self.value >= required
         }
     }
 
     struct RefusingStamper;
     impl DiscoveryStamper for RefusingStamper {
-        fn generate(&self, _: &[u8; 32], _: u8) -> Option<Vec<u8>> {
+        fn generate(&self, _: &[u8; 32], _: f64, _: &StampControl) -> Option<Vec<u8>> {
             None
         }
-        fn value(&self, _: &[u8; 32], _: &[u8]) -> u8 {
-            0
+        fn value(&self, _: &[u8; 32], _: &[u8]) -> f64 {
+            0.0
         }
-        fn valid(&self, _: &[u8; 32], _: &[u8], _: u8) -> bool {
+        fn valid(&self, _: &[u8; 32], _: &[u8], _: f64) -> bool {
             false
         }
     }
 
     fn sample_backbone() -> DiscoveryInterfaceConfig {
-        DiscoveryInterfaceConfig::backbone("relay-a".into(), "10.0.0.1".into(), 4965)
+        DiscoveryInterfaceConfig::backbone(Some("relay-a".into()), "10.0.0.1".into(), 4965)
     }
 
     fn static_stamper() -> Arc<dyn DiscoveryStamper> {
         Arc::new(StaticStamper {
             stamp: vec![0xBB; STAMP_SIZE],
-            value: 16,
+            value: 16.0,
         })
+    }
+
+    struct TargetRecorder(std::sync::Mutex<Vec<f64>>);
+    impl DiscoveryStamper for TargetRecorder {
+        fn generate(&self, _: &[u8; 32], target: f64, _: &StampControl) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().push(target);
+            Some(vec![0; STAMP_SIZE])
+        }
+        fn value(&self, _: &[u8; 32], _: &[u8]) -> f64 {
+            0.0
+        }
+        fn valid(&self, _: &[u8; 32], _: &[u8], _: f64) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn zero_value_generates_at_default_and_fractional_value_is_kept() {
+        let recorder = Arc::new(TargetRecorder(Default::default()));
+        let mut a = Announcer::new(recorder.clone());
+        for (id, value) in [(1, 0.0), (2, 16.5)] {
+            let mut cfg = sample_backbone();
+            cfg.name = Some(format!("relay-{id}"));
+            cfg.stamp_value = value;
+            a.register(id, [0x11; 16], cfg);
+        }
+        a.prepare(0.0, None);
+        let mut targets = recorder.0.lock().unwrap().clone();
+        targets.sort_by(f64::total_cmp);
+        assert_eq!(targets, vec![16.0, 16.5]);
+    }
+
+    #[test]
+    fn value_above_the_cap_skips_the_interface_without_generating() {
+        let recorder = Arc::new(TargetRecorder(Default::default()));
+        let mut a = Announcer::new(recorder.clone());
+        let mut cfg = sample_backbone();
+        cfg.stamp_value = 150.0;
+        a.register(1, [0x11; 16], cfg);
+        let (prepared, skips) = a.prepare(0.0, None);
+        assert!(prepared.is_empty());
+        assert_eq!(skips, vec![(1, SkipReason::StampValueOutOfRange)]);
+        assert!(recorder.0.lock().unwrap().is_empty());
+        // Reported once per announce interval, as upstream does.
+        let (_, skips) = a.prepare(1.0, None);
+        assert!(matches!(skips[..], [(1, SkipReason::RateLimited { .. })]));
+    }
+
+    #[test]
+    fn cancelled_control_skips_generation() {
+        let mut a = Announcer::new(Arc::new(crate::discovery::stamper::RnsDiscoveryStamper));
+        a.stamp_control()
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut cfg = sample_backbone();
+        cfg.stamp_value = 60.0;
+        a.register(1, [0x11; 16], cfg);
+        let (prepared, skips) = a.prepare(0.0, None);
+        assert!(prepared.is_empty());
+        assert_eq!(skips, vec![(1, SkipReason::StampGenerationFailed)]);
     }
 
     #[test]
@@ -555,7 +669,7 @@ mod tests {
         let (requests, skips) = a.tick(1000.0, None);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].interface_id, 1);
-        assert_eq!(requests[0].stamp_value, 16);
+        assert_eq!(requests[0].stamp_value, 16.0);
         assert!(skips.is_empty());
 
         // Verify the blob round-trips.
@@ -571,7 +685,7 @@ mod tests {
     }
 
     /// The announcer names its own stack and version, as Python names "RNS"
-    /// and its `__version__` (Discovery.py:46-47, :173-174).
+    /// and its `__version__` (Discovery.py).
     #[test]
     fn announces_name_the_rust_implementation_and_its_version() {
         let mut a = Announcer::new(static_stamper());
@@ -671,14 +785,14 @@ mod tests {
             stamp: Vec<u8>,
         }
         impl DiscoveryStamper for CountingStamper {
-            fn generate(&self, _: &[u8; 32], _: u8) -> Option<Vec<u8>> {
+            fn generate(&self, _: &[u8; 32], _: f64, _: &StampControl) -> Option<Vec<u8>> {
                 *self.count.lock().unwrap() += 1;
                 Some(self.stamp.clone())
             }
-            fn value(&self, _: &[u8; 32], _: &[u8]) -> u8 {
-                16
+            fn value(&self, _: &[u8; 32], _: &[u8]) -> f64 {
+                16.0
             }
-            fn valid(&self, _: &[u8; 32], _: &[u8], _: u8) -> bool {
+            fn valid(&self, _: &[u8; 32], _: &[u8], _: f64) -> bool {
                 true
             }
         }
@@ -716,14 +830,14 @@ mod tests {
             stamp: Vec<u8>,
         }
         impl DiscoveryStamper for CountingStamper {
-            fn generate(&self, _: &[u8; 32], _: u8) -> Option<Vec<u8>> {
+            fn generate(&self, _: &[u8; 32], _: f64, _: &StampControl) -> Option<Vec<u8>> {
                 *self.count.lock().unwrap() += 1;
                 Some(self.stamp.clone())
             }
-            fn value(&self, _: &[u8; 32], _: &[u8]) -> u8 {
-                16
+            fn value(&self, _: &[u8; 32], _: &[u8]) -> f64 {
+                16.0
             }
-            fn valid(&self, _: &[u8; 32], _: &[u8], _: u8) -> bool {
+            fn valid(&self, _: &[u8; 32], _: &[u8], _: f64) -> bool {
                 true
             }
         }
@@ -739,7 +853,7 @@ mod tests {
 
         // Re-register with a new name — different infohash.
         let mut cfg = sample_backbone();
-        cfg.name = "relay-a-renamed".into();
+        cfg.name = Some("relay-a-renamed".into());
         a.register(1, [0x11; 16], cfg);
         let _ = a.tick(2000.0 + ANNOUNCE_JOB_INTERVAL_SECS as f64, None);
         assert_eq!(*count_probe.count.lock().unwrap(), 2);
@@ -787,9 +901,9 @@ mod tests {
     fn multiple_interfaces_each_tick_independently() {
         let mut a = Announcer::new(static_stamper());
         let mut cfg1 = sample_backbone();
-        cfg1.name = "a".into();
+        cfg1.name = Some("a".into());
         let mut cfg2 = sample_backbone();
-        cfg2.name = "b".into();
+        cfg2.name = Some("b".into());
         cfg2.announce_interval_secs = 30; // shorter interval
         a.register(1, [0x11; 16], cfg1);
         a.register(2, [0x22; 16], cfg2);

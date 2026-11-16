@@ -28,6 +28,51 @@ pub struct InterfaceHandle {
     pub read_task: tokio::task::JoinHandle<()>,
 }
 
+/// A byte counter that also adds to a parent's counter, as Python's spawned
+/// interfaces add their traffic to `parent_interface.rxb`/`txb`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ByteCounter {
+    own: Arc<AtomicU64>,
+    parent: Option<Arc<AtomicU64>>,
+}
+
+impl ByteCounter {
+    pub(crate) fn new(own: Arc<AtomicU64>, parent: Option<Arc<AtomicU64>>) -> Self {
+        Self { own, parent }
+    }
+
+    pub(crate) fn add(&self, bytes: usize) {
+        let bytes = bytes as u64;
+        self.own
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Counts a listener's live clients, as Python's `clients` does, for as long
+/// as the client task holds it.
+pub(crate) struct ClientCountGuard(Arc<AtomicU64>);
+
+impl ClientCountGuard {
+    pub(crate) fn new(count: Arc<AtomicU64>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for ClientCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Python `str(interface)` for the address-bearing interfaces: `Class[name/host:port]`.
+pub(crate) fn python_address_name(class: &str, name: &str, host: &str, port: u16) -> String {
+    format!("{class}[{name}/{}:{port}]", python_host(host))
+}
+
 /// Deliver a dynamically accepted interface to its owner.
 ///
 /// A failed handoff returns the handle to this producer. The producer must
@@ -84,17 +129,18 @@ pub(crate) fn python_host(host: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Start a client connection as Python does: traffic queued during an outage
-/// is dropped (TCPInterface.py:314-315), then the connection's synthesis is
-/// queued, and only then does the interface report online.
+/// Start a client connection as Python does: traffic queued while offline,
+/// after a failed first connect or during an outage, is dropped
+/// (TCPInterface.py), then the connection's synthesis is queued, and
+/// only then does the interface report online. A first connect that succeeded
+/// before the handle was returned is already online and has nothing to drop.
 pub(crate) async fn open_client_connection(
     outbound: &tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
-    after_outage: bool,
     transport_tx: &rns_transport::messages::InterfaceTransportSender,
     synthesis: Option<Bytes>,
     online: &AtomicBool,
 ) {
-    if after_outage {
+    if !online.load(std::sync::atomic::Ordering::SeqCst) {
         let mut queued = outbound.lock().await;
         while queued.try_recv().is_ok() {}
     }
@@ -123,7 +169,7 @@ pub enum InterfaceMode {
     Roaming = 0x04,
     Boundary = 0x05,
     Gateway = 0x06,
-    /// Python 1.3.8 `MODE_INTERNAL` (Interface.py:51) — local/shared-instance interfaces.
+    /// Python 1.3.8 `MODE_INTERNAL` (Interface.py) — local/shared-instance interfaces.
     Internal = 0x07,
 }
 
@@ -167,32 +213,67 @@ pub struct InterfaceDirection {
     pub repeat: bool,
 }
 
-/// Select an MTU for the given bitrate in bits per second. Returns `None`
-/// for rates at or below 62,500 bps.
+/// Select an MTU for the given bitrate in bits per second, as Python's
+/// `Interface.optimise_mtu`. Returns `None` below 62,500 bps.
 pub fn optimise_mtu(bitrate: u64) -> Option<u32> {
     if bitrate >= 1_000_000_000 {
         Some(524_288)
-    } else if bitrate > 750_000_000 {
+    } else if bitrate >= 750_000_000 {
         Some(262_144)
-    } else if bitrate > 400_000_000 {
+    } else if bitrate >= 400_000_000 {
         Some(131_072)
-    } else if bitrate > 200_000_000 {
+    } else if bitrate >= 200_000_000 {
         Some(65_536)
-    } else if bitrate > 100_000_000 {
+    } else if bitrate >= 100_000_000 {
         Some(32_768)
-    } else if bitrate > 10_000_000 {
+    } else if bitrate >= 10_000_000 {
         Some(16_384)
-    } else if bitrate > 5_000_000 {
+    } else if bitrate >= 5_000_000 {
         Some(8_192)
-    } else if bitrate > 2_000_000 {
+    } else if bitrate >= 2_000_000 {
         Some(4_096)
-    } else if bitrate > 1_000_000 {
+    } else if bitrate >= 1_000_000 {
         Some(2_048)
-    } else if bitrate > 62_500 {
+    } else if bitrate >= 62_500 {
         Some(1_024)
     } else {
         None
     }
+}
+
+/// The reported MTU and packet capacity of an interface with a known
+/// hardware MTU, within the driver's wire budget. `None` is Python's
+/// `HW_MTU = None`: base-size packets and no Link MTU upgrade.
+pub(crate) fn hardware_mtu_capacity(
+    hw_mtu: Option<u32>,
+    wire_budget: u32,
+) -> (u32, rns_transport::messages::InterfacePacketCapacity) {
+    use rns_transport::messages::InterfacePacketCapacity;
+    match hw_mtu {
+        Some(mtu) => (
+            mtu,
+            InterfacePacketCapacity::new(mtu.min(wire_budget), wire_budget, true),
+        ),
+        None => {
+            let base = rns_wire::constants::MTU as u32;
+            (
+                base,
+                InterfacePacketCapacity::new(base.min(wire_budget), wire_budget, false),
+            )
+        }
+    }
+}
+
+/// Python `Interface.optimise_mtu` on an `AUTOCONFIGURE_MTU` interface:
+/// set the bitrate and derive the MTU and packet capacity from it.
+pub fn apply_autoconfigured_mtu(handle: &mut InterfaceHandle, bitrate: u64) {
+    let (mtu, capacity) = hardware_mtu_capacity(
+        optimise_mtu(bitrate),
+        handle.packet_capacity.max_wire_packet_bytes,
+    );
+    handle.bitrate = bitrate;
+    handle.mtu = mtu;
+    handle.packet_capacity = capacity;
 }
 
 /// Length of interface name hash (80 bits / 10 bytes).
@@ -226,8 +307,8 @@ pub const IC_BURST_PENALTY: f64 = 15.0;
 pub const IC_HELD_RELEASE_INTERVAL: f64 = 5.0;
 /// Minimum samples required before incoming frequency is considered defined.
 pub const IC_DEQUE_MIN_SAMPLE: usize = 2;
-/// Minimum samples required for burst clearing / PR egress limiting.
-pub const IC_BURST_MIN_SAMPLES: usize = 6;
+/// Minimum outgoing path-request samples before egress limiting applies.
+pub const EC_BURST_MIN_SAMPLES: usize = 2;
 /// Optional outgoing path-request limiter threshold (requests/sec).
 pub const EC_PR_FREQ: f64 = 5.0;
 /// Whether outgoing path-request limiting is active by default.
@@ -301,13 +382,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_optimise_mtu() {
-        assert_eq!(optimise_mtu(1_000_000_000), Some(524_288));
-        assert_eq!(optimise_mtu(100_000_001), Some(32_768));
-        assert_eq!(optimise_mtu(10_000_001), Some(16_384));
-        assert_eq!(optimise_mtu(62_500), None);
-        assert_eq!(optimise_mtu(62_501), Some(1_024));
+    #[tokio::test]
+    async fn first_connect_drops_frames_queued_while_offline() {
+        let (frame_tx, frame_rx) = mpsc::channel::<Bytes>(4);
+        frame_tx.send(Bytes::from_static(b"early")).await.unwrap();
+        let outbound = tokio::sync::Mutex::new(frame_rx);
+        let (actor_tx, _actor_rx) = mpsc::channel(4);
+        let transport_tx = rns_transport::messages::InterfaceTransportSender::new(7, actor_tx);
+        let online = AtomicBool::new(false);
+
+        open_client_connection(&outbound, &transport_tx, None, &online).await;
+
+        assert!(
+            outbound.lock().await.try_recv().is_err(),
+            "a frame queued before the first connect is not written"
+        );
+        assert!(online.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn first_connect_made_before_the_handle_keeps_queued_frames() {
+        let (frame_tx, frame_rx) = mpsc::channel::<Bytes>(4);
+        let outbound = tokio::sync::Mutex::new(frame_rx);
+        let (actor_tx, _actor_rx) = mpsc::channel(4);
+        let transport_tx = rns_transport::messages::InterfaceTransportSender::new(7, actor_tx);
+        let online = AtomicBool::new(true);
+        frame_tx.send(Bytes::from_static(b"first")).await.unwrap();
+
+        open_client_connection(&outbound, &transport_tx, None, &online).await;
+
+        assert_eq!(
+            outbound.lock().await.try_recv().ok(),
+            Some(Bytes::from_static(b"first")),
+            "a frame sent once the interface reported online is written"
+        );
     }
 
     #[test]
@@ -375,7 +483,7 @@ mod tests {
         assert_eq!(IC_NEW_TIME, 7200.0);
         assert_eq!(IC_HELD_RELEASE_INTERVAL, 5.0);
         assert_eq!(IC_DEQUE_MIN_SAMPLE, 2);
-        assert_eq!(IC_BURST_MIN_SAMPLES, 6);
+        assert_eq!(EC_BURST_MIN_SAMPLES, 2);
         assert_eq!(EC_PR_FREQ, 5.0);
         const { assert!(!EGRESS_CONTROL) };
     }

@@ -25,7 +25,6 @@ use bytes::Bytes;
 #[cfg(test)]
 use futures::FutureExt;
 use futures::StreamExt;
-use rand::RngCore;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -74,13 +73,14 @@ pub const NUS_RX_CHAR_UUID: Uuid = Uuid::from_u128(0x6E400002_B5A3_F393_E0A9_E50
 /// Device notifies the host here.
 pub const NUS_TX_CHAR_UUID: Uuid = Uuid::from_u128(0x6E400003_B5A3_F393_E0A9_E50E24DCCA9E);
 
-const RECONNECT_WAIT: u64 = 1;
-/// Fast early recovery, then indefinite low-duty retries. A two-minute cap made
-/// a reachable radio appear dead long after returning to range.
-const RECONNECT_WAIT_MAX: u64 = 30;
+/// Python `RNodeInterface.reconnect_port` sleeps a fixed 5 s between attempts.
+const RECONNECT_WAIT: u64 = 5;
+const RECONNECT_WAIT_MAX: u64 = RECONNECT_WAIT;
 /// `None` retries forever; teardown goes via `stop_ble_rnode_interface`.
 const MAX_RECONNECT_TRIES: Option<usize> = None;
-const SCAN_TIMEOUT: u64 = 3;
+/// Python `BLEConnection.SCAN_TIMEOUT`; the scan returns on the first match.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(2);
+const SCAN_POLL: Duration = Duration::from_millis(250);
 /// Bounds disable-while-offline teardown latency to ~1s.
 const RUNNING_POLL: Duration = Duration::from_secs(1);
 /// No CoreBluetooth or GATT operation may hold the generation owner forever.
@@ -93,8 +93,6 @@ const BLE_POST_INIT_SETTLE: Duration = Duration::from_secs(1);
 /// response pacing through dependency upgrades. Increasing that size requires
 /// separate radio/firmware validation even though btleplug now exposes MTU.
 const BLE_DEFAULT_ATT_WRITE_PAYLOAD: usize = 20;
-/// RNode's reviewed high-throughput ATT MTU is 247 (247 - 3 ATT bytes).
-const BLE_RNODE_ATT_WRITE_PAYLOAD: usize = 244;
 #[cfg(target_os = "linux")]
 const RNODE_POST_BOND_SETTLE: Duration = Duration::from_millis(2600);
 const RNODE_NATIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -207,22 +205,19 @@ fn reconnect_try_exhausted(tries: &mut usize) -> bool {
     }
 }
 
-fn reconnect_delay_with_jitter(seconds: u64, random: u64) -> Duration {
-    let base = Duration::from_secs(seconds.max(1));
-    let jitter_cap_ms = seconds.max(1).saturating_mul(200); // 0..20%
-    let jitter_ms = random % jitter_cap_ms.saturating_add(1);
-    base + Duration::from_millis(jitter_ms)
-}
-
 fn ble_reconnect_delay(seconds: u64) -> Duration {
-    reconnect_delay_with_jitter(seconds, rand::rngs::OsRng.next_u64())
+    Duration::from_secs(seconds)
 }
 
-const fn ble_write_chunk_size() -> usize {
+/// Python writes `max_write_without_response_size` bytes, the negotiated ATT
+/// MTU less 3 (20 at the 23-byte default MTU).
+fn ble_write_chunk_size(negotiated_mtu: u16) -> usize {
     if cfg!(any(target_os = "ios", target_os = "macos")) {
         BLE_DEFAULT_ATT_WRITE_PAYLOAD
     } else {
-        BLE_RNODE_ATT_WRITE_PAYLOAD
+        usize::from(negotiated_mtu)
+            .saturating_sub(3)
+            .max(BLE_DEFAULT_ATT_WRITE_PAYLOAD)
     }
 }
 
@@ -270,9 +265,9 @@ where
 
 /// Claim the generation-local one-packet RNode transmit permit.
 ///
-/// A valid positive `CMD_READY` replenishes the boolean permit and every data
-/// packet, including a station-ID packet, must atomically consume it.  Merely
-/// observing `true` lets multiple queued packets pass on one READY response.
+/// Any `CMD_READY` replenishes the boolean permit, as in Python, and every
+/// data packet, including a station-ID packet, must atomically consume it.
+/// Merely observing `true` lets multiple queued packets pass on one READY.
 fn claim_ble_packet_permit(flow_control: bool, ready: &AtomicBool) -> bool {
     !flow_control
         || ready
@@ -1262,12 +1257,15 @@ pub struct BleRNodeConfig {
     pub tx_power: u8,
     pub mode: InterfaceMode,
     pub flow_control: bool,
-    pub st_alock: Option<f32>,
-    pub lt_alock: Option<f32>,
+    pub st_alock: Option<f64>,
+    pub lt_alock: Option<f64>,
     /// Station-ID beacon: seconds between IDs, armed by data TX
     /// (Python `id_interval`/`id_callsign`, callsign max 32 bytes).
     pub id_interval: Option<u64>,
     pub id_callsign: Option<Vec<u8>>,
+    /// Pair an unbonded RNode on Linux instead of refusing it. Python only
+    /// connects to devices that are already bonded; default off.
+    pub pair_unbonded: bool,
 }
 
 impl BleRNodeConfig {
@@ -1287,6 +1285,7 @@ impl BleRNodeConfig {
             lt_alock: None,
             id_interval: None,
             id_callsign: None,
+            pair_unbonded: false,
         }
     }
 
@@ -1297,7 +1296,7 @@ impl BleRNodeConfig {
 }
 
 /// Station-ID beacon parameters, disabled for oversized callsigns
-/// (Python RNodeInterface.py:333-343).
+/// (Python RNodeInterface.py).
 fn beacon_from_config(config: &BleRNodeConfig) -> Option<(Duration, Bytes)> {
     config
         .id_interval
@@ -1484,53 +1483,65 @@ async fn resolve_ble_target(
     adapter: &Adapter,
     ble_uri: &str,
     generation_stable_name: Option<&str>,
+    pair_unbonded: bool,
 ) -> Result<(Peripheral, BleTargetResolutionClass), InterfaceError> {
-    let target = ble_uri.strip_prefix("ble://").unwrap_or(ble_uri);
+    let target = ble_uri
+        .get(.."ble://".len())
+        .filter(|scheme| scheme.eq_ignore_ascii_case("ble://"))
+        .map_or(ble_uri, |_| &ble_uri["ble://".len()..]);
     ble_diag(format!("[ble] resolve_ble_target target='{target}'"));
 
     bounded_ble_operation("scan start", adapter.start_scan(ble_scan_filter()))
         .await
         .inspect_err(|error| ble_diag(format!("[ble] start_scan err: {error}")))?;
-    tokio::time::sleep(Duration::from_secs(SCAN_TIMEOUT)).await;
+    // Like bleak's `find_device_by_filter`, return on the first match.
+    let scan_deadline = tokio::time::Instant::now() + SCAN_TIMEOUT;
+    let selection = loop {
+        tokio::time::sleep(SCAN_POLL).await;
+        let peripherals = bounded_ble_operation("peripheral list", adapter.peripherals()).await?;
+        let mut candidates = Vec::with_capacity(peripherals.len());
+        for p in &peripherals {
+            let props = bounded_ble_operation("properties", p.properties())
+                .await
+                .ok()
+                .flatten();
+            let bonded = pair_unbonded || peripheral_bonded(p).await;
+            candidates.push(BleTargetCandidate {
+                id: p.id().to_string(),
+                name: props.as_ref().and_then(|props| props.local_name.clone()),
+                services: props.map(|props| props.services),
+                bonded,
+            });
+        }
+        let selection = select_ble_target(target, generation_stable_name, &candidates);
+        if let BleTargetSelection::Selected(index, class) = selection {
+            break Some((peripherals[index].clone(), class));
+        }
+        if tokio::time::Instant::now() >= scan_deadline {
+            ble_diag(format!(
+                "[ble] scan found {} peripherals",
+                peripherals.len()
+            ));
+            if selection == BleTargetSelection::NotBonded {
+                bounded_ble_operation("scan stop", adapter.stop_scan())
+                    .await
+                    .ok();
+                tracing::error!(
+                    "Can't connect to target device {target} over BLE, device is not bonded"
+                );
+                return Err(InterfaceError::SendFailed(format!(
+                    "BLE device {target} is not bonded"
+                )));
+            }
+            break None;
+        }
+    };
     bounded_ble_operation("scan stop", adapter.stop_scan())
         .await
         .ok();
-
-    let peripherals = bounded_ble_operation("peripheral list", adapter.peripherals()).await?;
-    ble_diag(format!(
-        "[ble] scan found {} peripherals",
-        peripherals.len()
-    ));
-
-    if target.is_empty() {
-        for p in &peripherals {
-            if let Ok(Some(props)) = bounded_ble_operation("properties", p.properties()).await {
-                if props.services.contains(&NUS_SERVICE_UUID) {
-                    return Ok((p.clone(), BleTargetResolutionClass::FirstRnode));
-                }
-                // A populated list without NUS means a different device;
-                // only fall back to the name on empty service lists.
-                if props.services.is_empty()
-                    && let Some(ref name) = props.local_name
-                    && name.starts_with("RNode ")
-                {
-                    return Ok((p.clone(), BleTargetResolutionClass::FirstRnode));
-                }
-            }
-        }
-        return Err(InterfaceError::SendFailed(
-            "No RNode BLE device found".into(),
-        ));
-    }
-
-    // `peripheral.id().to_string()` is MAC on Linux/Android, CB UUID on
-    // iOS/macOS — same string the scanner exposes.
-    for p in &peripherals {
-        let addr = p.id().to_string();
-        if addr.eq_ignore_ascii_case(target) {
-            ble_diag(format!("[ble] resolve matched by address: {addr}"));
-            return Ok((p.clone(), BleTargetResolutionClass::PrimaryId));
-        }
+    if let Some((peripheral, class)) = selection {
+        ble_diag(format!("[ble] resolve matched {}", class.label()));
+        return Ok((peripheral, class));
     }
 
     // Windows can create a peripheral from an explicit MAC even when this
@@ -1546,31 +1557,118 @@ async fn resolve_ble_target(
         return Ok((peripheral, BleTargetResolutionClass::PrimaryId));
     }
 
+    ble_diag(format!(
+        "[ble] resolve failed: no peripheral matches '{target}'"
+    ));
+    if target.is_empty() {
+        return Err(InterfaceError::SendFailed(
+            "No RNode BLE device found".into(),
+        ));
+    }
+    Err(InterfaceError::SendFailed(format!(
+        "BLE device not found: {target}. Ensure it is powered on and paired."
+    )))
+}
+
+/// One scanned peripheral as target selection sees it.
+struct BleTargetCandidate {
+    id: String,
+    name: Option<String>,
+    /// Advertised services; `None` when the platform had no properties.
+    services: Option<Vec<Uuid>>,
+    bonded: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BleTargetSelection {
+    Selected(usize, BleTargetResolutionClass),
+    /// A named or addressed target matched only unbonded devices.
+    NotBonded,
+    None,
+}
+
+/// Python `BLEConnection.find_target_device`: only bonded devices are
+/// selectable, and a configured address or name that matches an unbonded
+/// device is refused rather than paired.
+fn select_ble_target(
+    target: &str,
+    generation_stable_name: Option<&str>,
+    candidates: &[BleTargetCandidate],
+) -> BleTargetSelection {
+    let mut unbonded_match = false;
+    if target.is_empty() {
+        for (index, candidate) in candidates.iter().enumerate() {
+            let Some(services) = &candidate.services else {
+                continue;
+            };
+            // A populated list without NUS means a different device; only
+            // fall back to the name on empty service lists.
+            let is_rnode = services.contains(&NUS_SERVICE_UUID)
+                || (services.is_empty()
+                    && candidate
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with("RNode ")));
+            if is_rnode && candidate.bonded {
+                return BleTargetSelection::Selected(index, BleTargetResolutionClass::FirstRnode);
+            }
+        }
+        return BleTargetSelection::None;
+    }
+    // `peripheral.id().to_string()` is MAC on Linux/Android, CB UUID on
+    // iOS/macOS — same string the scanner exposes.
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.id.eq_ignore_ascii_case(target) {
+            if candidate.bonded {
+                return BleTargetSelection::Selected(index, BleTargetResolutionClass::PrimaryId);
+            }
+            unbonded_match = true;
+        }
+    }
     // Friendly-name resolution remains a fallback behind the configured
     // platform ID. After an exact first generation, its verified RNode name is
     // retained in memory so a post-bond CoreBluetooth handle replacement can
     // be resolved without changing the public/configured identity.
-    for p in &peripherals {
-        if let Ok(Some(props)) = bounded_ble_operation("properties", p.properties()).await
-            && let Some(ref name) = props.local_name
-            && let Some(resolution_class) =
-                ble_name_resolution_class(target, generation_stable_name, name)
+    for (index, candidate) in candidates.iter().enumerate() {
+        if let Some(name) = candidate.name.as_deref()
+            && let Some(class) = ble_name_resolution_class(target, generation_stable_name, name)
         {
-            if resolution_class == BleTargetResolutionClass::PrimaryName {
-                ble_diag(format!("[ble] resolve matched by name: {name}"));
-            } else {
-                ble_diag("[ble] resolve matched by generation-stable advertised name");
+            if candidate.bonded {
+                return BleTargetSelection::Selected(index, class);
             }
-            return Ok((p.clone(), resolution_class));
+            unbonded_match = true;
         }
     }
+    if unbonded_match {
+        BleTargetSelection::NotBonded
+    } else {
+        BleTargetSelection::None
+    }
+}
 
-    ble_diag(format!(
-        "[ble] resolve failed: no peripheral matches '{target}'"
-    ));
-    Err(InterfaceError::SendFailed(format!(
-        "BLE device not found: {target}. Ensure it is powered on and paired."
-    )))
+/// Bond state as Python `BLEConnection.device_bonded` reads it on Linux
+/// (BlueZ). Other platforms report bonded: Windows needs a paired-device
+/// query this crate does not build, and CoreBluetooth exposes no bond state.
+#[cfg(target_os = "linux")]
+async fn peripheral_bonded(peripheral: &Peripheral) -> bool {
+    let Ok(address) = parse_linux_ble_address(&peripheral.address().to_string()) else {
+        return false;
+    };
+    let Ok(session) = linux_bluer_session().await else {
+        return false;
+    };
+    let Ok(adapter) = session.default_adapter().await else {
+        return false;
+    };
+    match adapter.device(address) {
+        Ok(device) => device.is_paired().await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn peripheral_bonded(_peripheral: &Peripheral) -> bool {
+    true
 }
 
 struct BleRNodeConnection {
@@ -1742,6 +1840,7 @@ fn reduce_native_startup_bytes(
 async fn connect_rnode(
     adapter: &Adapter,
     ble_uri: &str,
+    pair_unbonded: bool,
     generation_stable_name: &mut Option<String>,
     running: &AtomicBool,
     generation_id: BleGenerationId,
@@ -1753,7 +1852,7 @@ async fn connect_rnode(
         None
     };
     let (peripheral, resolution_class) =
-        match resolve_ble_target(adapter, ble_uri, alternate_name).await {
+        match resolve_ble_target(adapter, ble_uri, alternate_name, pair_unbonded).await {
             Ok(resolved) => resolved,
             Err(error) => {
                 trace_ble_lifecycle(generation_id, "target_resolution", "failed", None, None);
@@ -1776,7 +1875,7 @@ async fn connect_rnode(
         bounded_ble_operation("adapter event stream", adapter.events()).await?;
 
     #[cfg(target_os = "linux")]
-    {
+    if pair_unbonded {
         // BlueZ needs explicit pairing before we open a btleplug GATT
         // connection. If this creates a fresh bond, RNode intentionally
         // disconnects shortly afterwards; wait through that before connect().
@@ -2006,7 +2105,7 @@ async fn connect_rnode(
     trace_ble_lifecycle(generation_id, "subscribe", "accepted", None, None);
     ble_diag("[ble] subscribe TX ok");
 
-    let write_mtu = ble_write_chunk_size();
+    let write_mtu = ble_write_chunk_size(peripheral.mtu());
     tracing::info!(write_mtu, "BLE RNode write chunk size");
     ble_diag(format!("[ble] write chunk size={write_mtu}"));
 
@@ -2788,11 +2887,13 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
     let flow_control = config.flow_control;
     let beacon = beacon_from_config(&config);
     let ble_uri = config.ble_uri.clone();
+    let pair_unbonded = config.pair_unbonded;
     let log_name = name.clone();
     let running_task = running.clone();
 
     let read_task = tokio::spawn(async move {
         let mut snapshot_publisher = snapshot_publisher;
+        let mut signal = rnode::RNodeSignalStats::default();
         let mut tries: usize = 0;
         let mut backoff = RECONNECT_WAIT;
         let mut initial_attempt = true;
@@ -2861,6 +2962,7 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
             let mut conn = match connect_rnode(
                 &adapter,
                 &ble_uri,
+                pair_unbonded,
                 &mut generation_stable_target_name,
                 &running_task,
                 generation_id,
@@ -3452,8 +3554,6 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
             background.retire_generation();
             let ready = AtomicBool::new(true);
 
-            let mut last_rssi: Option<f32> = None;
-            let mut last_snr: Option<f32> = None;
             let mut transport_closed = false;
 
             enum GenerationEvent {
@@ -3510,8 +3610,8 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                                 cmd,
                                 &frame,
                                 id,
-                                &mut last_rssi,
-                                &mut last_snr,
+                                &mut signal,
+                                protocol_state.evidence().spreading_factor,
                             ) {
                                 RNodeResponse::Packet(msg) => {
                                     if data_allowed {
@@ -3530,9 +3630,7 @@ pub async fn spawn_ble_rnode_interface_with_driver_and_options(
                                         }
                                     }
                                 }
-                                RNodeResponse::Ready(is_ready) => {
-                                    ready.store(is_ready, Ordering::SeqCst);
-                                }
+                                RNodeResponse::Ready => ready.store(true, Ordering::SeqCst),
                                 RNodeResponse::None => {}
                             }
                         }
@@ -3835,6 +3933,7 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
 
     let read_task = tokio::spawn(async move {
         let mut snapshot_publisher = snapshot_publisher;
+        let mut signal = rnode::RNodeSignalStats::default();
         let mut tries: usize = 0;
         let mut backoff = RECONNECT_WAIT;
         let mut initial_attempt = true;
@@ -4321,8 +4420,6 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
             // that point therefore began after the exact Ready boundary and
             // belongs to this active TCP generation.
             let mut deframer = startup_deframer;
-            let mut last_rssi: Option<f32> = None;
-            let mut last_snr: Option<f32> = None;
             let mut buf = [0u8; 4096];
             let mut transport_closed = false;
             let mut bridge_acknowledged = 0u64;
@@ -4345,8 +4442,8 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                     command,
                     &frame,
                     id,
-                    &mut last_rssi,
-                    &mut last_snr,
+                    &mut signal,
+                    protocol_state.evidence().spreading_factor,
                 ) {
                     RNodeResponse::Packet(msg) => {
                         if data_allowed {
@@ -4357,9 +4454,7 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                             }
                         }
                     }
-                    RNodeResponse::Ready(is_ready) => {
-                        ready.store(is_ready, Ordering::SeqCst);
-                    }
+                    RNodeResponse::Ready => ready.store(true, Ordering::SeqCst),
                     RNodeResponse::None => {}
                 }
             }
@@ -4464,8 +4559,8 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                                 command,
                                 &frame,
                                 id,
-                                &mut last_rssi,
-                                &mut last_snr,
+                                &mut signal,
+                                protocol_state.evidence().spreading_factor,
                             ) {
                                 RNodeResponse::Packet(msg) => {
                                     if data_allowed {
@@ -4477,9 +4572,7 @@ pub async fn spawn_ble_rnode_interface_native_with_driver_and_options(
                                         }
                                     }
                                 }
-                                RNodeResponse::Ready(is_ready) => {
-                                    ready.store(is_ready, Ordering::SeqCst);
-                                }
+                                RNodeResponse::Ready => ready.store(true, Ordering::SeqCst),
                                 RNodeResponse::None => {}
                             }
                         }
@@ -4949,10 +5042,52 @@ mod tests {
     }
 
     #[test]
-    fn ble_reconnect_jitter_stays_within_twenty_percent() {
-        assert_eq!(reconnect_delay_with_jitter(1, 0), Duration::from_secs(1));
-        assert!(reconnect_delay_with_jitter(1, u64::MAX) <= Duration::from_millis(1_200));
-        assert!(reconnect_delay_with_jitter(30, u64::MAX) <= Duration::from_secs(36));
+    fn ble_target_selection_admits_only_bonded_devices() {
+        let rnode = |id: &str, name: &str, bonded: bool| BleTargetCandidate {
+            id: id.into(),
+            name: Some(name.into()),
+            services: Some(vec![NUS_SERVICE_UUID]),
+            bonded,
+        };
+        let unbonded = [rnode("AA:BB:CC:DD:EE:01", "RNode 1111", false)];
+        assert_eq!(
+            select_ble_target("", None, &unbonded),
+            BleTargetSelection::None
+        );
+        assert_eq!(
+            select_ble_target("AA:BB:CC:DD:EE:01", None, &unbonded),
+            BleTargetSelection::NotBonded
+        );
+        assert_eq!(
+            select_ble_target("RNode 1111", None, &unbonded),
+            BleTargetSelection::NotBonded
+        );
+        let mixed = [
+            rnode("AA:BB:CC:DD:EE:01", "RNode 1111", false),
+            rnode("AA:BB:CC:DD:EE:02", "RNode 2222", true),
+        ];
+        assert_eq!(
+            select_ble_target("", None, &mixed),
+            BleTargetSelection::Selected(1, BleTargetResolutionClass::FirstRnode)
+        );
+        assert_eq!(
+            select_ble_target("aa:bb:cc:dd:ee:02", None, &mixed),
+            BleTargetSelection::Selected(1, BleTargetResolutionClass::PrimaryId)
+        );
+        assert_eq!(
+            select_ble_target("RNode 2222", None, &mixed),
+            BleTargetSelection::Selected(1, BleTargetResolutionClass::PrimaryName)
+        );
+        assert_eq!(
+            select_ble_target("RNode 3333", None, &mixed),
+            BleTargetSelection::None
+        );
+    }
+
+    #[test]
+    fn ble_reconnect_waits_a_fixed_five_seconds() {
+        assert_eq!(ble_reconnect_delay(RECONNECT_WAIT), Duration::from_secs(5));
+        assert_eq!(RECONNECT_WAIT_MAX, RECONNECT_WAIT);
     }
 
     #[test]
@@ -4978,16 +5113,18 @@ mod tests {
     }
 
     #[test]
-    fn ble_write_chunk_size_matches_platform_transport_guarantee() {
+    fn ble_write_chunk_follows_negotiated_mtu() {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
-            assert_eq!(ble_write_chunk_size(), BLE_DEFAULT_ATT_WRITE_PAYLOAD);
+            assert_eq!(ble_write_chunk_size(247), BLE_DEFAULT_ATT_WRITE_PAYLOAD);
             assert!(matches!(ble_write_type(), WriteType::WithResponse));
         }
 
         #[cfg(not(any(target_os = "ios", target_os = "macos")))]
         {
-            assert_eq!(ble_write_chunk_size(), BLE_RNODE_ATT_WRITE_PAYLOAD);
+            assert_eq!(ble_write_chunk_size(23), 20);
+            assert_eq!(ble_write_chunk_size(185), 182);
+            assert_eq!(ble_write_chunk_size(247), 244);
             assert!(matches!(ble_write_type(), WriteType::WithoutResponse));
         }
     }
@@ -5224,7 +5361,7 @@ mod tests {
         ));
 
         cfg = BleRNodeConfig::new("validated", "ble://RNode");
-        cfg.st_alock = Some(f32::NAN);
+        cfg.st_alock = Some(f64::NAN);
         assert!(matches!(
             cfg.validate(),
             Err(rnode::RNodeConfigValidationError::NonFinite {
@@ -5792,10 +5929,9 @@ mod tests {
 
         // The startup data was packet-shaped and would have entered the
         // legacy forwarding path if the drain had called it.
-        let mut rssi = None;
-        let mut snr = None;
+        let mut signal = rnode::RNodeSignalStats::default();
         assert!(matches!(
-            rnode::process_rnode_response(kiss::CMD_DATA, &packet, 7, &mut rssi, &mut snr),
+            rnode::process_rnode_response(kiss::CMD_DATA, &packet, 7, &mut signal, None),
             RNodeResponse::Packet(_)
         ));
 
@@ -6559,7 +6695,7 @@ mod tests {
             "TCP write alone must neither clear nor count payload"
         );
 
-        let second_ready = tokio::time::timeout(Duration::from_secs(4), async {
+        let second_ready = tokio::time::timeout(Duration::from_secs(RECONNECT_WAIT + 4), async {
             loop {
                 let snapshot = snapshots
                     .changed()
@@ -6610,6 +6746,137 @@ mod tests {
             .expect("native reliability shutdown timeout")
             .expect("native reliability task join");
         server.await.expect("native reliability bridge task");
+    }
+
+    /// Python's `RNodeInterface` also drives BLE: any READY releases the queue
+    /// (RNodeInterface.py), and the last RSSI, SNR and quality stay
+    /// on the interface across packets.
+    #[tokio::test]
+    async fn native_ble_any_ready_releases_the_queue_and_signal_stats_persist() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn acknowledge(stream: &mut tokio::net::TcpStream, count: u64) {
+            let mut acknowledgement = RNODE_NATIVE_BRIDGE_ACK_MAGIC.to_vec();
+            acknowledgement.extend_from_slice(&count.to_be_bytes());
+            stream
+                .write_all(&kiss::frame_with_command(
+                    RNODE_NATIVE_BRIDGE_ACK_COMMAND,
+                    &acknowledgement,
+                ))
+                .await
+                .expect("write bridge acknowledgement");
+        }
+
+        async fn read_data(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+            native_test_read_through_command(stream, kiss::CMD_DATA)
+                .await
+                .into_iter()
+                .find_map(|(command, frame)| (command == kiss::CMD_DATA).then_some(frame))
+                .expect("data frame")
+        }
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind flow-control bridge");
+        let port = listener.local_addr().expect("bridge address").port();
+        let mut config = BleRNodeConfig::new("native-flow", "ble://RNode 0544");
+        config.flow_control = true;
+        let server_config = config.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept bridge");
+            native_test_attach(&mut stream).await;
+            native_test_read_through_command(&mut stream, rnode::CMD_MCU).await;
+            let mut handshake = kiss::frame_with_command(rnode::CMD_DETECT, &[rnode::DETECT_RESP]);
+            handshake.extend(kiss::frame_with_command(
+                rnode::CMD_FW_VERSION,
+                &[rnode::REQUIRED_FW_VER_MAJ, rnode::REQUIRED_FW_VER_MIN],
+            ));
+            stream.write_all(&handshake).await.expect("write handshake");
+            native_test_read_through_command(&mut stream, rnode::CMD_MCU).await;
+
+            let mut ready = native_ready_response(&server_config);
+            ready.extend(kiss::frame_with_command(rnode::CMD_STAT_RSSI, &[92]));
+            ready.extend(kiss::frame_with_command(rnode::CMD_STAT_SNR, &[0xF4]));
+            ready.extend(kiss::frame(b"first inbound"));
+            ready.extend(kiss::frame(b"second inbound"));
+            stream
+                .write_all(&ready)
+                .await
+                .expect("write Ready evidence");
+
+            assert_eq!(read_data(&mut stream).await, b"first outbound");
+            acknowledge(&mut stream, 1).await;
+            let mut early = [0u8; 64];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), stream.read(&mut early))
+                    .await
+                    .is_err(),
+                "the second packet must wait for READY"
+            );
+            stream
+                .write_all(&kiss::frame_with_command(rnode::CMD_READY, &[0x00]))
+                .await
+                .expect("write READY");
+            assert_eq!(read_data(&mut stream).await, b"second outbound");
+            acknowledge(&mut stream, 2).await;
+            let mut detach = [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut detach)).await;
+        });
+
+        let (transport_tx, mut transport_rx) = mpsc::channel(8);
+        let spawned = spawn_ble_rnode_interface_native_with_driver_and_options(
+            config,
+            0xB1E0_F10C,
+            transport_tx,
+            port,
+            RNodeStartupOptions::default(),
+        )
+        .await
+        .expect("spawn flow-control interface");
+        spawned.interface.owner.mark_registered();
+
+        for expected in [&b"first inbound"[..], b"second inbound"] {
+            let message = tokio::time::timeout(Duration::from_secs(10), transport_rx.recv())
+                .await
+                .expect("inbound packet timeout")
+                .expect("inbound transport message");
+            let TransportMessage::Inbound(packet) =
+                crate::traits::test_event_for_handle(message, &spawned.interface)
+            else {
+                panic!("expected an inbound packet");
+            };
+            assert_eq!(packet.raw.as_ref(), expected);
+            // SF 7: ((-3.0 - -9) / 15) * 100.
+            assert_eq!(
+                (packet.rssi, packet.snr, packet.q),
+                (Some(-65.0), Some(-3.0), Some(40.0))
+            );
+        }
+
+        let tx = spawned.interface.tx.clone();
+        tx.send(Bytes::from_static(b"first outbound"))
+            .await
+            .unwrap();
+        tx.send(Bytes::from_static(b"second outbound"))
+            .await
+            .unwrap();
+        let txb = spawned.interface.txb.as_ref().expect("TXB counter").clone();
+        let sent = (b"first outbound".len() + b"second outbound".len()) as u64;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while txb.load(Ordering::Relaxed) != sent {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("READY 0x00 must release the queued packet");
+
+        spawned.driver.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(3), spawned.interface.read_task)
+            .await
+            .expect("shutdown timeout")
+            .expect("task join");
+        server.await.expect("bridge task");
     }
 
     /// A cold radio echoes the requested transmit power, then the amplifier
@@ -6920,8 +7187,7 @@ mod tests {
         notification.extend(kiss::frame_with_command(rnode::CMD_STAT_RSSI, &[67]));
 
         let mut deframer = kiss::RawKissDeframer::new();
-        let mut last_rssi = None;
-        let mut last_snr = None;
+        let mut signal = rnode::RNodeSignalStats::default();
         let mut packets = 0usize;
         let mut flow_ready = false;
         let mut packet_admission = ActiveBlePacketAdmission::for_startup_policy(true);
@@ -6934,9 +7200,9 @@ mod tests {
                 command,
                 &frame,
             );
-            match rnode::process_rnode_response(command, &frame, 1, &mut last_rssi, &mut last_snr) {
+            match rnode::process_rnode_response(command, &frame, 1, &mut signal, None) {
                 RNodeResponse::Packet(_) if data_allowed => packets += 1,
-                RNodeResponse::Ready(value) => flow_ready = value,
+                RNodeResponse::Ready => flow_ready = true,
                 RNodeResponse::Packet(_) | RNodeResponse::None => {}
             }
         }
@@ -6944,7 +7210,7 @@ mod tests {
         assert_eq!(packets, 1, "fresh post-Ready DATA must not be drained");
         assert!(flow_ready, "same-notification READY must be applied");
         assert_eq!(
-            last_rssi,
+            signal.rssi,
             Some(-90.0),
             "same-notification RSSI must be retained"
         );
@@ -7514,170 +7780,113 @@ mod tests {
 
     // ── process_rnode_response tests ──
 
+    fn respond(
+        command: u8,
+        frame: &[u8],
+        signal: &mut rnode::RNodeSignalStats,
+    ) -> rnode::RNodeResponse {
+        rnode::process_rnode_response(command, frame, 42, signal, Some(7))
+    }
+
     #[test]
-    fn test_response_data_packet() {
+    fn test_response_data_packet_carries_the_last_signal_report() {
         let data = vec![0x01, 0x02, 0x03];
-        let mut rssi = Some(-65.0_f32);
-        let mut snr = Some(8.0_f32);
-        match rnode::process_rnode_response(kiss::CMD_DATA, &data, 42, &mut rssi, &mut snr) {
-            rnode::RNodeResponse::Packet(msg) => {
-                if let rns_transport::messages::TransportMessage::Inbound(pkt) = msg {
-                    assert_eq!(pkt.raw, data);
-                    assert_eq!(pkt.interface_id, 42);
-                    assert_eq!(pkt.rssi, Some(-65.0));
-                    assert_eq!(pkt.snr, Some(8.0));
-                } else {
-                    panic!("Expected Inbound packet");
-                }
-            }
-            _ => panic!("Expected Packet response"),
+        let mut signal = rnode::RNodeSignalStats {
+            rssi: Some(-65.0),
+            snr: Some(8.0),
+            q: Some(100.0),
+        };
+        let before = signal;
+        // Python keeps r_stat_rssi/snr/q after a packet (RNodeInterface.py).
+        for _ in 0..2 {
+            let rnode::RNodeResponse::Packet(rns_transport::messages::TransportMessage::Inbound(
+                packet,
+            )) = respond(kiss::CMD_DATA, &data, &mut signal)
+            else {
+                panic!("expected an inbound packet");
+            };
+            assert_eq!(packet.raw, data);
+            assert_eq!(packet.interface_id, 42);
+            assert_eq!(
+                (packet.rssi, packet.snr, packet.q),
+                (before.rssi, before.snr, before.q)
+            );
         }
-        assert!(rssi.is_none());
-        assert!(snr.is_none());
+        assert_eq!(signal, before);
     }
 
     #[test]
     fn test_response_empty_data_ignored() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(kiss::CMD_DATA, &[], 1, &mut rssi, &mut snr) {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None for empty data"),
-        }
+        let mut signal = rnode::RNodeSignalStats::default();
+        assert!(matches!(
+            respond(kiss::CMD_DATA, &[], &mut signal),
+            rnode::RNodeResponse::None
+        ));
     }
 
     #[test]
     fn test_response_rssi_updates() {
-        let mut rssi = None;
-        let mut snr = None;
-        rnode::process_rnode_response(rnode::CMD_STAT_RSSI, &[92], 1, &mut rssi, &mut snr);
-        assert_eq!(rssi, Some(-65.0));
+        let mut signal = rnode::RNodeSignalStats::default();
+        respond(rnode::CMD_STAT_RSSI, &[92], &mut signal);
+        assert_eq!(signal.rssi, Some(-65.0));
     }
 
+    /// Python RNodeInterface.py: each SNR report also sets the quality
+    /// for the reported spreading factor; without one the old value stays.
     #[test]
-    fn test_response_snr_updates() {
-        let mut rssi = None;
-        let mut snr = None;
-        rnode::process_rnode_response(rnode::CMD_STAT_SNR, &[32], 1, &mut rssi, &mut snr);
-        assert_eq!(snr, Some(8.0));
-    }
-
-    #[test]
-    fn test_response_rssi_snr_reset_after_data() {
-        let mut rssi = Some(-70.0_f32);
-        let mut snr = Some(6.0_f32);
-        rnode::process_rnode_response(kiss::CMD_DATA, &[0xFF], 1, &mut rssi, &mut snr);
-        assert!(rssi.is_none());
-        assert!(snr.is_none());
-    }
-
-    #[test]
-    fn test_response_ready_true() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(rnode::CMD_READY, &[0x01], 1, &mut rssi, &mut snr) {
-            rnode::RNodeResponse::Ready(true) => {}
-            _ => panic!("Expected Ready(true)"),
+    fn test_response_snr_updates_quality_for_the_reported_spreading_factor() {
+        let mut signal = rnode::RNodeSignalStats::default();
+        rnode::process_rnode_response(rnode::CMD_STAT_SNR, &[0xF4], 1, &mut signal, None);
+        assert_eq!((signal.snr, signal.q), (Some(-3.0), None));
+        for (spreading_factor, quality) in [(7, 40.0), (9, 52.6)] {
+            rnode::process_rnode_response(
+                rnode::CMD_STAT_SNR,
+                &[0xF4],
+                1,
+                &mut signal,
+                Some(spreading_factor),
+            );
+            assert_eq!((signal.snr, signal.q), (Some(-3.0), Some(quality)));
         }
+        rnode::process_rnode_response(rnode::CMD_STAT_SNR, &[32], 1, &mut signal, None);
+        assert_eq!((signal.snr, signal.q), (Some(8.0), Some(52.6)));
+    }
+
+    /// Python RNodeInterface.py runs `process_queue` for each READY
+    /// payload byte, whatever its value.
+    #[test]
+    fn test_response_ready_ignores_the_payload_value() {
+        let mut signal = rnode::RNodeSignalStats::default();
+        for payload in [&[0x01][..], &[0x00], &[0x01, 0x00]] {
+            assert!(matches!(
+                respond(rnode::CMD_READY, payload, &mut signal),
+                rnode::RNodeResponse::Ready
+            ));
+        }
+        assert!(matches!(
+            respond(rnode::CMD_READY, &[], &mut signal),
+            rnode::RNodeResponse::None
+        ));
     }
 
     #[test]
-    fn test_response_ready_false() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(rnode::CMD_READY, &[0x00], 1, &mut rssi, &mut snr) {
-            rnode::RNodeResponse::Ready(false) => {}
-            _ => panic!("Expected Ready(false)"),
+    fn test_response_other_commands_have_no_effect() {
+        let mut signal = rnode::RNodeSignalStats::default();
+        for (command, frame) in [
+            (rnode::CMD_DETECT, &[rnode::DETECT_RESP][..]),
+            (rnode::CMD_RADIO_STATE, &[rnode::RADIO_STATE_ON]),
+            (rnode::CMD_FW_VERSION, &[2, 10]),
+            (rnode::CMD_STAT_BAT, &[0x0E, 0x74]),
+            (rnode::CMD_STAT_TEMP, &[25]),
+            (rnode::CMD_ERROR, &[0x01]),
+            (0xFE, &[0x01, 0x02]),
+        ] {
+            assert!(matches!(
+                respond(command, frame, &mut signal),
+                rnode::RNodeResponse::None
+            ));
         }
-    }
-
-    #[test]
-    fn test_response_detect() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(
-            rnode::CMD_DETECT,
-            &[rnode::DETECT_RESP],
-            1,
-            &mut rssi,
-            &mut snr,
-        ) {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None"),
-        }
-    }
-
-    #[test]
-    fn test_response_radio_state_on() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(
-            rnode::CMD_RADIO_STATE,
-            &[rnode::RADIO_STATE_ON],
-            1,
-            &mut rssi,
-            &mut snr,
-        ) {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None"),
-        }
-    }
-
-    #[test]
-    fn test_response_firmware_version() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(rnode::CMD_FW_VERSION, &[2, 10], 1, &mut rssi, &mut snr)
-        {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None"),
-        }
-    }
-
-    #[test]
-    fn test_response_battery_status() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(
-            rnode::CMD_STAT_BAT,
-            &[0x0E, 0x74],
-            1,
-            &mut rssi,
-            &mut snr,
-        ) {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None"),
-        }
-    }
-
-    #[test]
-    fn test_response_temperature() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(rnode::CMD_STAT_TEMP, &[25], 1, &mut rssi, &mut snr) {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None"),
-        }
-    }
-
-    #[test]
-    fn test_response_error() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(rnode::CMD_ERROR, &[0x01], 1, &mut rssi, &mut snr) {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None"),
-        }
-    }
-
-    #[test]
-    fn test_response_unknown_command() {
-        let mut rssi = None;
-        let mut snr = None;
-        match rnode::process_rnode_response(0xFE, &[0x01, 0x02], 1, &mut rssi, &mut snr) {
-            rnode::RNodeResponse::None => {}
-            _ => panic!("Expected None for unknown command"),
-        }
+        assert_eq!(signal, rnode::RNodeSignalStats::default());
     }
 
     // ── Write chunking tests ──
@@ -7737,6 +7946,7 @@ mod tests {
         let conn = connect_rnode(
             &adapter,
             "ble://",
+            false,
             &mut generation_stable_name,
             &running,
             BleGenerationId::default().next(),
@@ -7773,9 +7983,7 @@ mod tests {
         let ready = AtomicBool::new(false);
         for _ in 0..1000 {
             control
-                .send(TransportMessage::Tick(rns_transport::messages::TimerTick {
-                    timestamp: rns_transport::now_f64(),
-                }))
+                .send(TransportMessage::Tick(rns_transport::messages::TimerTick))
                 .await
                 .unwrap();
             tokio::time::advance(Duration::from_secs(134)).await;

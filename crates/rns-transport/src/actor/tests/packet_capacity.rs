@@ -14,6 +14,7 @@ fn ingress(actor: &mut TransportActor, interface_id: InterfaceId, raw: Bytes) {
 fn capacity(clear: u32, wire: u32, upgrade: bool) -> InterfaceEntry {
     let (mut entry, _rx) = make_test_interface("capacity");
     entry.packet_capacity = InterfacePacketCapacity::new(clear, wire, upgrade);
+    entry.mtu = clear;
     entry
 }
 fn payload(mode: u8, mtu: u32) -> Vec<u8> {
@@ -23,7 +24,7 @@ fn payload(mode: u8, mtu: u32) -> Vec<u8> {
 }
 
 #[test]
-fn packet_capacity_attenuates_two_relays_without_changing_key_body() {
+fn packet_capacity_clamps_to_hardware_mtu_without_changing_key_body() {
     let input = capacity(10_000, 10_000, true);
     let mut middle = capacity(1500, 1500, true);
     middle.ifac_key = Some([1; 64].into());
@@ -32,12 +33,15 @@ fn packet_capacity_attenuates_two_relays_without_changing_key_body() {
     let original = payload(1, 4096);
     let (first, mode, ceiling) =
         crate::link_transit::attenuate_request(&original, 1, &input, 2, &middle).unwrap();
-    assert_eq!((mode, ceiling), (1, 1484));
+    assert_eq!((mode, ceiling), (1, 1500));
     assert_eq!(&first[..64], &original[..64]);
     let (second, _, ceiling) =
         crate::link_transit::attenuate_request(&first, 2, &middle, 3, &output).unwrap();
     assert_eq!(ceiling, 1000);
     assert_eq!(parse_request_signalling(&second).unwrap().mtu.get(), 1000);
+    let (back, _, ceiling) =
+        crate::link_transit::attenuate_request(&second, 3, &output, 1, &input).unwrap();
+    assert_eq!((back, ceiling), (second.clone(), 1000));
     let base = capacity(500, 508, false);
     let (legacy, _, ceiling) =
         crate::link_transit::attenuate_request(&second, 3, &output, 4, &base).unwrap();
@@ -50,37 +54,46 @@ fn packet_capacity_attenuates_two_relays_without_changing_key_body() {
 }
 
 #[test]
-fn packet_capacity_opaque_modes_only_transit_with_exact_supported_shape() {
+fn packet_capacity_opaque_modes_relay_unless_a_clamp_is_needed() {
     let high = capacity(1500, 1500, true);
+    let narrow = capacity(1200, 1200, true);
     let base = capacity(500, 508, false);
     for mode in [0, 2, 3, 4, 5, 6, 7] {
-        let exact = payload(mode, 500);
+        for exact in [payload(mode, 500), payload(mode, 1200), payload(mode, 0)] {
+            assert_eq!(
+                crate::link_transit::attenuate_request(&exact, 1, &high, 2, &narrow)
+                    .unwrap()
+                    .0,
+                exact
+            );
+        }
+        assert!(
+            crate::link_transit::attenuate_request(&payload(mode, 1201), 1, &high, 2, &narrow)
+                .is_err()
+        );
         assert_eq!(
-            crate::link_transit::attenuate_request(&exact, 1, &high, 2, &base)
+            crate::link_transit::attenuate_request(&payload(mode, 1201), 1, &high, 2, &base)
+                .unwrap()
+                .0,
+            vec![0x42; 64]
+        );
+    }
+    // A sub-base offer is relayed without a range check (Transport.py).
+    for mtu in [1, 499] {
+        let exact = payload(1, mtu);
+        assert_eq!(
+            crate::link_transit::attenuate_request(&exact, 1, &high, 2, &narrow)
                 .unwrap()
                 .0,
             exact
         );
-        assert!(
-            crate::link_transit::attenuate_request(&payload(mode, 501), 1, &high, 2, &base)
-                .is_err()
-        );
-        assert!(
-            crate::link_transit::attenuate_request(&payload(mode, 0), 1, &high, 2, &base).is_err()
-        );
-    }
-    for mtu in [1, 499] {
-        assert!(
-            crate::link_transit::attenuate_request(&payload(1, mtu), 1, &high, 2, &base).is_err()
+        assert_eq!(
+            crate::link_transit::attenuate_request(&exact, 1, &high, 2, &base)
+                .unwrap()
+                .0,
+            vec![0x42; 64]
         );
     }
-    let mut narrow = capacity(500, 508, false);
-    narrow.ifac_key = Some([1; 64].into());
-    narrow.ifac_size = 9;
-    assert_eq!(narrow.effective_clear_mtu().unwrap(), 499);
-    assert!(
-        crate::link_transit::attenuate_request(&payload(1, 500), 1, &high, 2, &narrow).is_err()
-    );
 }
 
 #[test]
@@ -103,8 +116,9 @@ fn packet_capacity_checks_clear_and_wire_with_ifac_before_admission() {
     let (tx, mut messages) = mpsc::channel(4);
     actor.local_destinations.insert(dest);
     actor.destination_channels.insert(dest, tx);
+    // Transport.py bounds the IFAC-stripped frame by HW_MTU + ifac_size.
     let mut clear = make_data_packet(dest, 0).to_vec();
-    clear.resize(500, 0);
+    clear.resize(508 + 8, 0);
     ingress(
         &mut actor,
         1,
@@ -225,7 +239,6 @@ fn packet_capacity_authenticated_proof_obeys_request_ceiling_and_keeps_original_
             interface_id: 2,
             remaining_hops: 1,
             destination_hash: destination,
-            established: false,
             validated: false,
             proof_timeout: now_f64() + 60.,
             receiving_interface: 1,
@@ -236,11 +249,7 @@ fn packet_capacity_authenticated_proof_obeys_request_ceiling_and_keeps_original_
             accepted_mtu_ceiling: 1000,
         },
     );
-    for signal in [
-        SignallingData::new(2, 500),
-        SignallingData::new(1, 1001),
-        SignallingData::new(1, 499),
-    ] {
+    for signal in [SignallingData::new(2, 500), SignallingData::new(1, 1001)] {
         ingress(
             &mut actor,
             2,
@@ -273,24 +282,22 @@ fn packet_capacity_authenticated_proof_obeys_request_ceiling_and_keeps_original_
 }
 
 #[test]
-fn packet_capacity_ifac_mask_frontier_is_checked_without_panicking() {
+fn packet_capacity_ifac_wire_budget_is_the_hardware_mtu() {
     let high = InterfacePacketCapacity::new(262144, 262144, true);
     assert_eq!(high.effective_clear_mtu(0).unwrap(), 262144);
     for tag in [1, 8, 16, 64] {
-        let clear = 8160 - tag;
+        let clear = 262144 - tag;
         assert_eq!(high.effective_clear_mtu(tag).unwrap() as usize, clear);
-        let wire = crate::ifac::try_ifac_sign(&vec![0; clear], &[9; 64], tag).unwrap();
-        assert_eq!(wire.len(), 8160);
-        assert_eq!(
-            crate::ifac::ifac_verify(&wire, &[9; 64], tag)
-                .unwrap()
-                .len(),
-            clear
-        );
-        assert_eq!(
-            crate::ifac::try_ifac_sign(&vec![0; clear + 1], &[9; 64], tag),
-            Err(crate::ifac::IfacSignError::PacketTooLarge)
-        );
+        for len in [8160 - tag, 8161 - tag, 20000] {
+            let wire = crate::ifac::try_ifac_sign(&vec![0; len], &[9; 64], tag).unwrap();
+            assert_eq!(wire.len(), len + tag);
+            assert_eq!(
+                crate::ifac::ifac_verify(&wire, &[9; 64], tag)
+                    .unwrap()
+                    .len(),
+                len
+            );
+        }
     }
     assert!(crate::ifac::try_ifac_sign(&[1, 2], &[0; 64], 0).is_err());
     assert!(crate::ifac::try_ifac_sign(&[1], &[0; 64], 1).is_err());
@@ -318,8 +325,12 @@ async fn packet_capacity_first_producer_frame_waits_for_exact_registration() {
     actor.handle_message(TransportMessage::RegisterInterface { id: 1, entry });
     assert!(owner.is_registered());
     assert!(pending.await.unwrap().is_ok());
-    let event = actor.rx.try_recv().unwrap();
-    assert!(matches!(event,TransportMessage::InterfaceEvent{owner:o,..} if o==owner));
+    let (class, event) =
+        std::future::poll_fn(|cx| actor.inbound_rx.poll_recv(cx, &actor.inbound_queues)).await;
+    assert_eq!(class, crate::inbound_queues::TrafficClass::Data);
+    assert!(
+        matches!(event, crate::inbound_queues::Queued::Message(m) if matches!(&*m, TransportMessage::InterfaceEvent{owner:o,..} if *o==owner))
+    );
 }
 
 #[test]
@@ -435,49 +446,34 @@ fn packet_capacity_cancelled_request_attempt_cannot_emit_delayed_packet() {
 
 #[test]
 fn packet_capacity_refused_transit_request_can_retry_without_hash_poisoning() {
-    for queue_full in [false, true] {
-        let (mut actor, _) = TransportActor::new();
-        actor.is_transport_enabled = true;
-        let transport_id = [0x91; 16];
-        actor.transport_identity_hash = Some(transport_id);
-        let (first, _first_rx) = make_test_interface("ingress");
-        let (mut second, mut rx) = make_test_interface("egress");
-        second.packet_capacity =
-            InterfacePacketCapacity::new(if queue_full { 500 } else { 499 }, 564, false);
-        if queue_full {
-            while second.tx.try_send(Bytes::from_static(b"occupied")).is_ok() {}
-        }
-        actor.interfaces.insert(1, first);
-        actor.interfaces.insert(2, second);
-        let destination = [0x92; 16];
-        actor
-            .path_table
-            .insert(destination, PathEntry::new(None, 1, 2, InterfaceMode::Full));
-        let raw = make_header2_link_request_packet(transport_id, destination, 0, &[0x42; 64]);
-        let link_id = rns_wire::hash::link_id_from_raw(&raw, rns_wire::flags::HeaderType::Header2);
-        ingress(&mut actor, 1, raw.clone());
-        assert!(!actor.link_table.contains(&link_id));
-        if queue_full {
-            while let Ok(frame) = rx.try_recv() {
-                assert_eq!(&frame[..], b"occupied");
-            }
-        } else {
-            assert!(rx.try_recv().is_err());
-            actor.interfaces.get_mut(&2).unwrap().packet_capacity =
-                InterfacePacketCapacity::new(500, 564, false);
-        }
-        ingress(&mut actor, 1, raw.clone());
-        assert!(
-            rx.try_recv().is_ok(),
-            "retry refused after recovery queue_full={queue_full}"
-        );
-        assert!(actor.link_table.contains(&link_id));
-        let deadline = actor.link_table.get(&link_id).unwrap().proof_timeout;
-        ingress(&mut actor, 1, raw);
-        assert!(rx.try_recv().is_err());
-        assert_eq!(
-            actor.link_table.get(&link_id).unwrap().proof_timeout,
-            deadline
-        );
+    let (mut actor, _) = TransportActor::new();
+    actor.is_transport_enabled = true;
+    let transport_id = [0x91; 16];
+    actor.transport_identity_hash = Some(transport_id);
+    let (first, _first_rx) = make_test_interface("ingress");
+    let (second, mut rx) = make_test_interface("egress");
+    while second.tx.try_send(Bytes::from_static(b"occupied")).is_ok() {}
+    actor.interfaces.insert(1, first);
+    actor.interfaces.insert(2, second);
+    let destination = [0x92; 16];
+    actor
+        .path_table
+        .insert(destination, PathEntry::new(None, 1, 2, InterfaceMode::Full));
+    let raw = make_header2_link_request_packet(transport_id, destination, 0, &[0x42; 64]);
+    let link_id = rns_wire::hash::link_id_from_raw(&raw, rns_wire::flags::HeaderType::Header2);
+    ingress(&mut actor, 1, raw.clone());
+    assert!(!actor.link_table.contains(&link_id));
+    while let Ok(frame) = rx.try_recv() {
+        assert_eq!(&frame[..], b"occupied");
     }
+    ingress(&mut actor, 1, raw.clone());
+    assert!(rx.try_recv().is_ok(), "retry refused after queue recovery");
+    assert!(actor.link_table.contains(&link_id));
+    let deadline = actor.link_table.get(&link_id).unwrap().proof_timeout;
+    ingress(&mut actor, 1, raw);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        actor.link_table.get(&link_id).unwrap().proof_timeout,
+        deadline
+    );
 }

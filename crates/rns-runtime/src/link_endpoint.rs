@@ -7,7 +7,7 @@ use rns_transport::link_messages::{DestinationEvent, PacketMetrics};
 use rns_transport::messages::{
     InterfaceId, LinkEndpointBindResult, LinkEndpointBinding, LinkEndpointLifecycleEvent,
     LinkEndpointRole, LinkEndpointSendResult, LinkEndpointUnbindResult, OutboundRequest,
-    TransportMessage,
+    TransportMessage, TransportQuery, TransportQueryResponse,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -176,7 +176,8 @@ pub(crate) struct ValidatedLinkProof {
 
 /// Wait for the first cryptographically valid LRPROOF while the Link remains
 /// pending. Invalid candidates are unauthenticated input and cannot terminate
-/// establishment or select the endpoint interface.
+/// establishment or select the endpoint interface. A signed proof that closes
+/// the Link (a low-order key, as Link.py) ends the wait.
 pub(crate) async fn wait_for_valid_proof(
     delivery_rx: &mut mpsc::Receiver<DestinationEvent>,
     link: &mut Link,
@@ -217,6 +218,9 @@ pub(crate) async fn wait_for_valid_proof(
                             metrics,
                         });
                     }
+                    Err(_) if link.state == rns_link::link::LinkState::Closed => {
+                        return Err(LinkProofWaitError::LinkClosed);
+                    }
                     Err(error) => {
                         tracing::debug!(
                             link_id = %hex::encode(link_id),
@@ -231,6 +235,74 @@ pub(crate) async fn wait_for_valid_proof(
         }
     }
     Err(LinkProofWaitError::DeliveryClosed)
+}
+
+/// What Link.py takes from the path table for a new initiator Link
+/// (Link.py): the hops and the first-hop timeout that extends the
+/// establishment timeout.
+pub(crate) async fn initiator_path_timing(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    destination_hash: [u8; 16],
+) -> Result<(u8, f64), LinkEndpointError> {
+    let hops = match query(
+        transport_tx,
+        TransportQuery::HopsTo {
+            dest: destination_hash,
+        },
+    )
+    .await?
+    {
+        TransportQueryResponse::IntResult(hops) => u8::try_from(hops).unwrap_or(u8::MAX),
+        _ => rns_transport::constants::PATHFINDER_M,
+    };
+    let first_hop_timeout = match query(
+        transport_tx,
+        TransportQuery::FirstHopTimeout {
+            dest: destination_hash,
+        },
+    )
+    .await?
+    {
+        TransportQueryResponse::FloatResult(Some(seconds)) => seconds,
+        _ => rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT,
+    };
+    Ok((hops, first_hop_timeout))
+}
+
+async fn query(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    query: TransportQuery,
+) -> Result<TransportQueryResponse, LinkEndpointError> {
+    let (response_tx, response_rx) = oneshot::channel();
+    transport_tx
+        .send(TransportMessage::Rpc { query, response_tx })
+        .await
+        .map_err(|_| LinkEndpointError::TransportUnavailable)?;
+    response_rx
+        .await
+        .map_err(|_| LinkEndpointError::TransportUnavailable)
+}
+
+/// Record an inbound packet on an initiator Link as Link.py's `__receive`
+/// does (Link.py): a keepalive refreshes liveness but not data,
+/// and the responder-only 0xFF request is ignored.
+pub(crate) fn record_initiator_inbound(link: &mut Link, raw: &[u8]) {
+    let Ok((header, offset)) = rns_wire::header::PacketHeader::unpack(raw) else {
+        return;
+    };
+    if header.flags.packet_type == rns_wire::flags::PacketType::Proof
+        && header.context != rns_wire::context::PacketContext::ResourcePrf
+    {
+        return;
+    }
+    if header.context == rns_wire::context::PacketContext::Keepalive {
+        if raw.get(offset) != Some(&rns_link::constants::KEEPALIVE_REQUEST) {
+            link.record_inbound();
+        }
+    } else {
+        link.record_inbound();
+        link.record_inbound_data();
+    }
 }
 
 pub(crate) async fn bind(
@@ -379,18 +451,21 @@ async fn cleanup_registered_link(
     role: LinkEndpointRole,
     endpoint_bound: bool,
 ) -> Result<(), LinkEndpointError> {
+    // A stopped transport took the registration down with it.
     if endpoint_bound {
-        match unbind(transport_tx, link_id, role).await? {
-            LinkEndpointUnbindResult::Unbound | LinkEndpointUnbindResult::NotBound => {}
-            result @ LinkEndpointUnbindResult::RoleMismatch => {
+        match unbind(transport_tx, link_id, role).await {
+            Ok(LinkEndpointUnbindResult::Unbound | LinkEndpointUnbindResult::NotBound) => {}
+            Ok(result @ LinkEndpointUnbindResult::RoleMismatch) => {
                 return Err(LinkEndpointError::Unbind(result));
             }
+            Err(LinkEndpointError::TransportUnavailable) => return Ok(()),
+            Err(error) => return Err(error),
         }
     }
-    transport_tx
+    let _ = transport_tx
         .send(TransportMessage::DeregisterDestination { hash: link_id })
-        .await
-        .map_err(|_| LinkEndpointError::TransportUnavailable)
+        .await;
+    Ok(())
 }
 
 pub(crate) fn send_message(
@@ -604,6 +679,17 @@ mod tests {
             transport_rx.recv().await,
             Some(TransportMessage::DeregisterDestination { hash }) if hash == link_id
         ));
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_transport_stopped_leaves_nothing_to_retry() {
+        let (transport_tx, transport_rx) = mpsc::channel(1);
+        drop(transport_rx);
+        let mut guard =
+            LinkEndpointCleanupGuard::new(transport_tx, [0xC4; 16], LinkEndpointRole::Initiator);
+        guard.endpoint_bound();
+        assert!(guard.cleanup().await.is_ok());
+        assert!(!guard.armed);
     }
 
     #[tokio::test]

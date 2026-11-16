@@ -4,7 +4,7 @@
   "packages": [
     {
       "name": "rns-crypto",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -175,8 +175,192 @@
       ]
     },
     {
+      "name": "rns-git",
+      "version": "1.5.0",
+      "rustVersion": "1.89",
+      "edition": "2024",
+      "features": {},
+      "targets": [
+        {
+          "name": "rns_git",
+          "kind": [
+            "lib"
+          ],
+          "crateTypes": [
+            "lib"
+          ],
+          "requiredFeatures": []
+        }
+      ],
+      "dependencies": [
+        {
+          "name": "base64",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^0.22",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "clap",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^4",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [
+            "derive"
+          ],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "hex",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^0.4",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "nix",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^0.29",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [
+            "fs",
+            "term"
+          ],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "rmpv",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^1",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "rns-identity",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "~1.5.0",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "path"
+        },
+        {
+          "name": "rns-runtime",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "~1.5.0",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "path"
+        },
+        {
+          "name": "rns-tools",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "*",
+          "optional": false,
+          "defaultFeatures": false,
+          "features": [],
+          "sourceKind": "path"
+        },
+        {
+          "name": "rns-transport",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "~1.5.0",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "path"
+        },
+        {
+          "name": "rns-wire",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "~1.5.0",
+          "optional": false,
+          "defaultFeatures": false,
+          "features": [
+            "std"
+          ],
+          "sourceKind": "path"
+        },
+        {
+          "name": "tempfile",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^3",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "tokio",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^1",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [
+            "full"
+          ],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "tracing",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^0.1",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "libc",
+          "rename": null,
+          "kind": null,
+          "target": "cfg(windows)",
+          "requirement": "^0.2",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
+        }
+      ]
+    },
+    {
       "name": "rns-identity",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {},
@@ -242,7 +426,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -255,7 +439,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -361,7 +545,7 @@
     },
     {
       "name": "rns-interface",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -477,7 +661,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -490,7 +674,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -501,7 +685,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -512,7 +696,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -721,7 +905,7 @@
     },
     {
       "name": "rns-link",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -784,7 +968,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [],
@@ -795,7 +979,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -806,7 +990,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [],
@@ -875,7 +1059,7 @@
     },
     {
       "name": "rns-protocol",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {},
@@ -941,7 +1125,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -954,7 +1138,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -965,7 +1149,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1025,7 +1209,7 @@
     },
     {
       "name": "rns-ratkey",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -1142,7 +1326,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1155,7 +1339,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1261,7 +1445,7 @@
     },
     {
       "name": "rns-runtime",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -1376,7 +1560,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1389,7 +1573,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1400,7 +1584,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1411,7 +1595,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1422,7 +1606,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1433,7 +1617,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1444,7 +1628,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1482,6 +1666,17 @@
           "kind": null,
           "target": null,
           "requirement": "^2",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "tempfile",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^3",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1539,13 +1734,19 @@
     },
     {
       "name": "rns-tools",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
-        "default": [],
+        "default": [
+          "rnodeconf-firmware"
+        ],
         "hardware": [
           "dep:rns-ratkey"
+        ],
+        "rnodeconf-firmware": [
+          "dep:ureq",
+          "dep:zip"
         ]
       },
       "targets": [
@@ -1650,7 +1851,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1663,7 +1864,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1674,10 +1875,12 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
-          "features": [],
+          "features": [
+            "serial"
+          ],
           "sourceKind": "path"
         },
         {
@@ -1685,7 +1888,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": true,
           "defaultFeatures": true,
           "features": [
@@ -1698,7 +1901,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [
@@ -1711,7 +1914,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1722,13 +1925,24 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
             "std"
           ],
           "sourceKind": "path"
+        },
+        {
+          "name": "rsa",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^0.9",
+          "optional": false,
+          "defaultFeatures": true,
+          "features": [],
+          "sourceKind": "registry"
         },
         {
           "name": "serde",
@@ -1810,17 +2024,48 @@
           "defaultFeatures": true,
           "features": [],
           "sourceKind": "registry"
+        },
+        {
+          "name": "ureq",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^2",
+          "optional": true,
+          "defaultFeatures": false,
+          "features": [
+            "tls"
+          ],
+          "sourceKind": "registry"
+        },
+        {
+          "name": "zip",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^9",
+          "optional": true,
+          "defaultFeatures": false,
+          "features": [
+            "deflate-flate2-zlib-rs"
+          ],
+          "sourceKind": "registry"
         }
       ]
     },
     {
       "name": "rns-transport",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
-        "default": [],
-        "mobile-throttle": []
+        "default": [
+          "sqlite-store"
+        ],
+        "mobile-throttle": [],
+        "sqlite-store": [
+          "dep:rusqlite"
+        ]
       },
       "targets": [
         {
@@ -1895,7 +2140,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1908,7 +2153,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1919,13 +2164,26 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [
             "std"
           ],
           "sourceKind": "path"
+        },
+        {
+          "name": "rusqlite",
+          "rename": null,
+          "kind": null,
+          "target": null,
+          "requirement": "^0.32",
+          "optional": true,
+          "defaultFeatures": true,
+          "features": [
+            "bundled"
+          ],
+          "sourceKind": "registry"
         },
         {
           "name": "serde",
@@ -1990,7 +2248,7 @@
     },
     {
       "name": "rns-wire",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -2019,7 +2277,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.4.0",
+          "requirement": "~1.5.0",
           "optional": false,
           "defaultFeatures": false,
           "features": [],

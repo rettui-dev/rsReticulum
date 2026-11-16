@@ -36,12 +36,16 @@ impl TransportActor {
             self.save_routing_state_async();
         }
 
+        if now - self.last_known_destinations_flush >= KD_FLUSH_INTERVAL {
+            self.flush_known_destinations();
+        }
+
+        self.flush_cached_announces(now);
+
         if now - self.last_tables_cull >= TABLES_CULL_INTERVAL {
-            // Batched culls bound per-tick work; on large tables a single
-            // sweep would stall the actor and back up the inbound channel.
-            self.path_table.cull_expired_batch(100);
-            self.reverse_table.cull_expired_batch(100);
-            self.tunnel_table.cull_expired_batch(50);
+            self.cull_path_table(now);
+            self.reverse_table.cull_expired();
+            self.tunnel_table.cull_expired();
             self.cull_stale_tunnel_paths(now);
             self.cull_path_interface_suppressions(now);
             self.cull_local_link_route_attempts(now);
@@ -52,13 +56,12 @@ impl TransportActor {
             // Drop entries pointing to interfaces that have gone away —
             // those routes could never be used anyway.
             let active_interfaces: HashSet<InterfaceId> = self.interfaces.keys().copied().collect();
-            self.path_table.cull_dead_interfaces(&active_interfaces);
             self.reverse_table.cull_dead_interfaces(&active_interfaces);
             self.link_table.cull_dead_interfaces(&active_interfaces);
 
             // Failed link establishment can mean either a stale path or a
             // topology change. Queue rediscovery so automated path requests
-            // are bounded and throttled like upstream Reticulum 1.2.5.
+            // are bounded and throttled like upstream Reticulum.
             let (_, expired_links) = self.link_table.cull_stale(LINK_TIMEOUT);
             let mut queued_dests = HashSet::new();
             for expired_link in expired_links {
@@ -104,7 +107,7 @@ impl TransportActor {
                 }
                 if let Some(entry) = self.announce_table.get_mut(&hash) {
                     entry.retries += 1;
-                    entry.retransmit_timeout = now + PATHFINDER_G + rand_window();
+                    entry.retransmit_timeout = now + PATHFINDER_G + PATHFINDER_RW;
                 }
                 // The helper excludes an exact shared IPC peer and applies
                 // mode policy. A broadcast radio may need same-interface
@@ -132,17 +135,12 @@ impl TransportActor {
             self.last_blackhole_check = now;
         }
 
-        // IngressController is self-maintaining (bounded deque + held cap),
-        // so only the rate table needs a periodic sweep.
-        if now - self.last_rate_cull >= BLACKHOLE_CHECK_INTERVAL {
-            self.rate_table.cull(now - 3600.0);
+        if now - self.last_rate_cull >= RATE_TABLE_CULL_INTERVAL {
+            self.rate_table.cull(now, self.rate_table_retain);
             self.last_rate_cull = now;
         }
 
-        if now - self.last_links_check >= LINKS_CHECK_INTERVAL {
-            self.traffic.update_speeds();
-            self.last_links_check = now;
-        }
+        self.count_traffic(now);
 
         if now - self.last_receipts_check >= RECEIPTS_CHECK_INTERVAL {
             let mut concluded = Vec::new();
@@ -156,11 +154,14 @@ impl TransportActor {
                         crate::messages::ReceiptUpdate::TimedOut
                     } else {
                         match receipt.status {
-                            ReceiptStatus::Delivered => receipt
-                                .get_rtt()
-                                .map_or(crate::messages::ReceiptUpdate::Failed, |rtt| {
-                                    crate::messages::ReceiptUpdate::Delivered { rtt }
-                                }),
+                            ReceiptStatus::Delivered => receipt.get_rtt().map_or(
+                                crate::messages::ReceiptUpdate::Failed,
+                                |rtt| crate::messages::ReceiptUpdate::Delivered {
+                                    rtt,
+                                    proof_hash: None,
+                                    metrics: Default::default(),
+                                },
+                            ),
                             ReceiptStatus::Culled => crate::messages::ReceiptUpdate::Culled,
                             ReceiptStatus::Failed | ReceiptStatus::Receiving => {
                                 crate::messages::ReceiptUpdate::Failed
@@ -205,23 +206,19 @@ impl TransportActor {
             self.last_receipts_check = now;
         }
 
-        if self.startup_complete && now - self.last_cache_clean >= CACHE_CLEAN_INTERVAL {
-            self.packet_hashlist.force_rotate();
+        self.packet_hashlist.rotate_if_full();
+
+        if now - self.last_known_destinations_clean >= KNOWN_DESTINATIONS_INTERVAL {
             self.cleanup_known_destinations(now);
-            self.last_cache_clean = now;
+            self.last_known_destinations_clean = now;
         }
 
-        // On-disk announce-cache prune. Deliberately outside the
-        // startup_complete gate: that gate is stamped on first interface
-        // registration, and a node with no interfaces must still collect
-        // backlog (Python's jobs thread cleans unconditionally). Safe before
-        // interfaces exist — pending re-registration entries are in the
-        // keep-set and the mtime grace covers fresh writes. First sweep runs
-        // on the first tick after storage init, then every 15 minutes.
-        if now - self.last_announce_cache_sweep >= ANNOUNCE_CACHE_SWEEP_INTERVAL
-            && self.maybe_sweep_announce_cache()
-        {
+        // Cached-announce clean. Outside the startup_complete gate, as Python's
+        // jobs thread runs it unconditionally; storage init defers the first one.
+        // Stamped before the clean, so one that is skipped waits a full interval.
+        if now - self.last_announce_cache_sweep >= ANNOUNCE_CACHE_SWEEP_INTERVAL {
             self.last_announce_cache_sweep = now;
+            self.clean_announce_cache();
         }
 
         self.expire_path_waiters(now);
@@ -229,27 +226,45 @@ impl TransportActor {
         // Drop pending path-request markers after the upstream gate timeout.
         self.path_requests
             .retain(|_, last| now - *last < PATH_REQUEST_GATE_TIMEOUT);
+        self.inflight_path_requests
+            .retain(|_, since| now <= *since + PATH_REQUEST_GATE_TIMEOUT);
         self.cull_recursive_discovery(now);
-        self.discovery_pr_tags
-            .retain(|_, last| now - *last < PATH_REQUEST_GATE_TIMEOUT);
-        // Python `max_pr_tags` hard cap on top of the time gate: a tag storm
-        // inside the gate window must not grow the map without bound.
         if self.discovery_pr_tags.len() > MAX_DISCOVERY_PR_TAGS {
-            let mut by_age: Vec<(Vec<u8>, f64)> = self
-                .discovery_pr_tags
-                .iter()
-                .map(|(tag, last)| (tag.clone(), *last))
-                .collect();
-            by_age.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-            let excess = self.discovery_pr_tags.len() - MAX_DISCOVERY_PR_TAGS;
-            for (tag, _) in by_age.into_iter().take(excess) {
-                self.discovery_pr_tags.remove(&tag);
-            }
+            self.discovery_pr_tags_prev = std::mem::take(&mut self.discovery_pr_tags);
         }
 
         self.process_pending_discovery_path_requests(now);
         self.process_pending_path_request_admissions(now);
-        self.process_announce_queues(now);
+        // The cap counts from the send itself, not from the start of this tick.
+        self.process_announce_queues(now_f64());
+    }
+
+    /// Transport.py A leaf or shared-instance client lingers
+    /// never-used paths for 12 minutes, a transport node for 1.75 hours
+    /// (Transport.py).
+    fn cull_path_table(&mut self, now: f64) {
+        let linger = if !self.is_transport_enabled || self.shared_instance_client_mode {
+            UNUSED_PATH_LINGER_LEAF
+        } else {
+            UNUSED_PATH_LINGER
+        };
+        let check_unused = now > self.path_pool_last_checked + PATH_POOL_CHECK_INTERVAL;
+        let interfaces = &self.interfaces;
+        let (removed, unused) = self.path_table.cull(now, linger, check_unused, |id| {
+            interfaces.get(&id).map(|entry| entry.bitrate)
+        });
+        if let Some(unused) = unused {
+            self.path_pool_last_checked = now;
+            if unused > PATH_POOL_UNUSED_TARGET {
+                debug!(
+                    culled = unused - PATH_POOL_UNUSED_TARGET,
+                    "culled never-used paths to reach the pool size target"
+                );
+            }
+        }
+        if removed > 0 {
+            pathing!(removed, "removed stale paths");
+        }
     }
 
     pub(super) fn queue_discovery_path_request(
@@ -258,6 +273,14 @@ impl TransportActor {
         blocked_interface: Option<InterfaceId>,
         now: f64,
     ) -> bool {
+        // Transport.py: a destination is queued once.
+        if self
+            .pending_discovery_prs
+            .iter()
+            .any(|queued| queued.destination_hash == destination_hash)
+        {
+            return false;
+        }
         if self.pending_discovery_prs.len() >= MAX_QUEUED_DISCOVERY_PRS {
             trace!(
                 dest = hex::encode(destination_hash),
@@ -291,36 +314,15 @@ impl TransportActor {
         };
         self.last_discovery_pr_tx = now;
 
-        if let Some(blocked_interface) = request.blocked_interface {
-            let ids: Vec<InterfaceId> = self
-                .interfaces
-                .iter()
-                .filter_map(|(&id, entry)| {
-                    if id == blocked_interface || !entry.direction.outbound {
-                        None
-                    } else {
-                        Some(id)
-                    }
-                })
-                .collect();
-            for id in ids {
-                self.send_path_request(request.destination_hash, id, None, false);
-            }
-        } else {
-            let mut request_tag = [0u8; 16];
-            {
-                use rand::RngCore;
-                rand::thread_rng().fill_bytes(&mut request_tag);
-            }
-            let ids: Vec<InterfaceId> = self
-                .interfaces
-                .iter()
-                .filter_map(|(&id, entry)| entry.direction.outbound.then_some(id))
-                .collect();
-            for id in ids {
-                self.send_path_request(request.destination_hash, id, Some(&request_tag), false);
-            }
-        }
+        // Transport.py: one tag, stamped once when stamping is on,
+        // on every interface but the blocked one.
+        let request_tag = rns_crypto::random::random_bytes(16);
+        self.forward_path_request(
+            request.destination_hash,
+            request.blocked_interface,
+            Some(&request_tag),
+            false,
+        );
     }
 
     #[cfg(test)]
@@ -376,9 +378,10 @@ impl TransportActor {
             self.path_table.expire(&destination_hash);
         }
 
-        debug!(
+        pathing!(
             dest = hex::encode(destination_hash),
-            blocked_interface, "unvalidated link expired -- queued re-discovery"
+            blocked_interface,
+            "unvalidated link expired -- queued re-discovery"
         );
 
         Some(PendingDiscoveryPathRequest {
@@ -409,188 +412,173 @@ impl TransportActor {
     pub(super) fn on_resume(&mut self) {
         debug!("transport actor resume — forcing maintenance pass");
         self.last_tables_cull = 0.0;
-        self.last_links_check = 0.0;
         self.last_receipts_check = 0.0;
         self.last_announces_check = 0.0;
-        self.last_cache_clean = 0.0;
         self.last_announce_cache_sweep = 0.0;
+        self.last_known_destinations_clean = 0.0;
         self.last_blackhole_check = 0.0;
         self.last_rate_cull = 0.0;
         self.last_held_announce_check = 0.0;
     }
 
-    /// Drain per-interface announce queues one entry per spacing window
-    /// (shortest hops, oldest among ties). Spacing comes from
-    /// `packet_time / announce_cap`; stale entries past QUEUED_ANNOUNCE_LIFE drop.
+    /// Python `Interface.process_announce_queue` (Interface.py):
+    /// drop stale entries, send the fewest-hops, oldest entry, and consume it
+    /// whatever the send outcome. The next announce is allowed at this send
+    /// plus the full wait, and the actor wakes then, as Python re-arms a timer
+    /// for `wait_time`. A zero bitrate empties the queue, as Python's
+    /// ZeroDivisionError handler does.
     pub(super) fn process_announce_queues(&mut self, now: f64) {
         let iface_ids: Vec<InterfaceId> = self.interfaces.keys().copied().collect();
         for iface_id in iface_ids {
-            let should_process = if let Some(entry) = self.interfaces.get(&iface_id) {
-                !entry.announce_queue.is_empty()
-                    && now >= entry.announce_allowed_at
-                    && entry.direction.outbound
-                    && !interface_marked_offline(entry)
-                    && !self.offered_announces.contains_key(&iface_id)
-            } else {
-                false
-            };
-
-            if !should_process {
-                continue;
-            }
-
-            if let Some(entry) = self.interfaces.get_mut(&iface_id) {
-                entry
-                    .announce_queue
-                    .retain(|a| now - a.time < QUEUED_ANNOUNCE_LIFE);
-            }
-
-            let selected = if let Some(entry) = self.interfaces.get(&iface_id) {
-                if entry.announce_queue.is_empty() {
-                    None
-                } else {
-                    let min_hops = entry
-                        .announce_queue
-                        .iter()
-                        .map(|e| e.hops)
-                        .min()
-                        .unwrap_or(0);
-                    entry
-                        .announce_queue
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| e.hops == min_hops)
-                        .min_by(|(_, a), (_, b)| {
-                            a.time
-                                .partial_cmp(&b.time)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .map(|(idx, e)| (idx, e.raw.clone()))
-                }
-            } else {
-                None
-            };
-
-            if let Some((idx, raw)) = selected {
-                let destination = rns_wire::header::PacketHeader::unpack(&raw)
-                    .ok()
-                    .map(|(h, _)| h.destination_hash);
-                let obsolete = rns_wire::header::PacketHeader::unpack(&raw)
-                    .ok()
-                    .is_some_and(|(header, _)| {
-                        !self.local_destinations.contains(&header.destination_hash)
-                            && self
-                                .path_table
-                                .get_live(&header.destination_hash)
-                                .is_some_and(|path| {
-                                    path.packet_hash.is_some_and(|hash| {
-                                        hash != rns_wire::hash::packet_hash(
-                                            &raw,
-                                            header.flags.header_type,
-                                        )
-                                    })
-                                })
-                    });
-                if obsolete
-                    || destination
-                        .is_none_or(|dest| !self.interface_allows_announce(iface_id, &dest, None))
-                {
-                    if let Some(entry) = self.interfaces.get_mut(&iface_id) {
-                        entry.announce_queue.remove(idx);
-                    }
-                    continue;
-                }
-                if let Some(entry) = self.interfaces.get(&iface_id)
-                    && let Some(background) = crate::background_egress::lookup(&entry.tx)
-                {
-                    if !entry.accepts_clear_packet(raw.len()) {
-                        self.interfaces
-                            .get_mut(&iface_id)
-                            .expect("existing interface")
-                            .announce_queue
-                            .remove(idx);
-                        continue;
-                    }
-                    let bytes = if let Some(key) = &entry.ifac_key {
-                        let Ok(wire) = crate::ifac::try_ifac_sign(&raw, key, entry.ifac_size)
-                        else {
-                            continue;
-                        };
-                        Bytes::from(wire)
-                    } else {
-                        raw.clone()
-                    };
-                    let expires = entry.announce_queue[idx].time + QUEUED_ANNOUNCE_LIFE;
-                    if let Some(receipt) =
-                        background.try_offer_owned(bytes, expires, now, entry.owner.clone())
-                    {
-                        self.announce_pressure.offered += 1;
-                        self.offered_announces.insert(
-                            iface_id,
-                            announce_admission::OfferedAnnounce {
-                                channel: entry.tx.clone(),
-                                raw: raw.clone(),
-                                destination: destination.unwrap(),
-                                route: self
-                                    .path_table
-                                    .get_live(&destination.unwrap())
-                                    .map(path_recovery::RouteVersion::from_path),
-                                policy: (
-                                    entry.bitrate,
-                                    entry.announce_cap.to_bits(),
-                                    entry.ifac_key.clone(),
-                                    entry.ifac_size,
-                                ),
-                                receipt,
-                            },
-                        );
-                    }
-                    continue;
-                }
-                match self.try_send_to_interface(iface_id, &raw) {
-                    InterfaceSendOutcome::Sent => {}
-                    InterfaceSendOutcome::Full | InterfaceSendOutcome::Offline => continue,
-                    _ => {
-                        if let Some(entry) = self.interfaces.get_mut(&iface_id) {
-                            entry.announce_queue.remove(idx);
-                        }
-                        continue;
-                    }
-                }
-
-                if let Some(entry) = self.interfaces.get_mut(&iface_id) {
-                    let bitrate = entry.bitrate.max(1) as f64;
-                    let packet_time = (raw.len() as f64 * 8.0) / bitrate;
-                    let announce_delay = packet_time / entry.announce_cap.max(0.001);
-                    entry.announce_allowed_at = now + announce_delay;
-                    entry.ingress.sent_announce();
-
-                    if idx < entry.announce_queue.len() {
-                        entry.announce_queue.remove(idx);
-                    }
+            for _ in 0..MAX_ANNOUNCE_DRAIN_PER_TICK {
+                if !self.drain_one_queued_announce(iface_id, now) {
+                    break;
                 }
             }
         }
+        // An interface that was due and could not send waits for the next tick.
+        self.announce_drain_at = self
+            .interfaces
+            .iter()
+            .filter(|(id, entry)| {
+                !entry.announce_queue.is_empty() && !self.offered_announces.contains_key(*id)
+            })
+            .map(|(_, entry)| entry.announce_allowed_at)
+            .filter(|at| *at > now)
+            .min_by(f64::total_cmp);
     }
 
-    /// Release held announces with hop-priority and frequency checks; the
-    /// per-interface `IngressController` owns the selection logic.
+    /// Wake the actor to drain announce queues at `at`, unless it wakes sooner.
+    pub(super) fn wake_for_announce_at(&mut self, at: f64) {
+        self.announce_drain_at = Some(self.announce_drain_at.map_or(at, |next| next.min(at)));
+    }
+
+    /// Send at most one queued announce; `true` when an entry was discarded
+    /// unsent and another may follow now.
+    fn drain_one_queued_announce(&mut self, iface_id: InterfaceId, now: f64) -> bool {
+        let Some(entry) = self.interfaces.get_mut(&iface_id) else {
+            return false;
+        };
+        if entry.announce_queue.is_empty()
+            || now < entry.announce_allowed_at
+            || self.offered_announces.contains_key(&iface_id)
+        {
+            return false;
+        }
+        let before = entry.announce_queue.len();
+        entry
+            .announce_queue
+            .retain(|a| now - a.time < QUEUED_ANNOUNCE_LIFE);
+        self.announce_pressure.expired += (before - entry.announce_queue.len()) as u64;
+        if entry.announce_queue.is_empty() {
+            return false;
+        }
+        if entry.bitrate == 0 {
+            tracing::error!(
+                interface = %entry.name,
+                "announce queue cleared: interface bitrate is zero"
+            );
+            entry.announce_queue.clear();
+            return false;
+        }
+
+        let min_hops = entry
+            .announce_queue
+            .iter()
+            .map(|e| e.hops)
+            .min()
+            .unwrap_or(0);
+        let Some((idx, _)) = entry
+            .announce_queue
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.hops == min_hops)
+            .min_by(|(_, a), (_, b)| a.time.total_cmp(&b.time))
+        else {
+            return false;
+        };
+        // A background lane keeps the entry queued until its writer starts it;
+        // the start then consumes it and opens the cap window.
+        if let Some(background) = crate::background_egress::lookup(&entry.tx) {
+            let queued = &entry.announce_queue[idx];
+            let raw = queued.raw.clone();
+            if !entry.accepts_clear_packet(raw.len()) {
+                entry.announce_queue.remove(idx);
+                return true;
+            }
+            let bytes = if let Some(key) = &entry.ifac_key {
+                let Ok(wire) = crate::ifac::try_ifac_sign(&raw, key, entry.ifac_size) else {
+                    entry.announce_queue.remove(idx);
+                    return true;
+                };
+                Bytes::from(wire)
+            } else {
+                raw.clone()
+            };
+            let expires = queued.time + QUEUED_ANNOUNCE_LIFE;
+            let destination = queued.destination_hash;
+            if let Some(receipt) =
+                background.try_offer_owned(bytes, expires, now, entry.owner.clone())
+            {
+                self.announce_pressure.offered += 1;
+                let policy = (
+                    entry.bitrate,
+                    entry.announce_cap.to_bits(),
+                    entry.ifac_key.clone(),
+                    entry.ifac_size,
+                );
+                let channel = entry.tx.clone();
+                let route = self
+                    .path_table
+                    .get_live(&destination)
+                    .map(path_recovery::RouteVersion::from_path);
+                self.offered_announces.insert(
+                    iface_id,
+                    announce_admission::OfferedAnnounce {
+                        channel,
+                        raw,
+                        destination,
+                        route,
+                        policy,
+                        receipt,
+                    },
+                );
+            }
+            return false;
+        }
+
+        let raw = entry.announce_queue.remove(idx).raw;
+        // `announce_allowed_at = now + wait_time` (Interface.py): the full
+        // wait from this send, never a slot carried over from the last one.
+        entry.announce_allowed_at = now + announce_wait_time(entry, raw.len());
+
+        self.send_queued_announce(iface_id, &raw);
+        false
+    }
+
+    /// Python's interface job (Transport.py): re-evaluate both burst
+    /// limiters, then release at most one held announce per interface.
     fn process_held_announces(&mut self, _now: f64) {
         let iface_ids: Vec<InterfaceId> = self.interfaces.keys().copied().collect();
         for iface_id in iface_ids {
-            let released = self
-                .interfaces
-                .get_mut(&iface_id)
-                .and_then(|iface| iface.ingress.try_release_held());
+            let released = self.interfaces.get_mut(&iface_id).and_then(|iface| {
+                iface.ingress.should_ingress_limit();
+                iface.ingress.should_ingress_limit_pr();
+                iface.ingress.try_release_held()
+            });
 
             if let Some(announce) = released {
-                debug!(
+                pathing!(
                     dest = hex::encode(announce.destination_hash),
                     interface = iface_id,
                     "releasing held announce"
                 );
 
-                self.on_released_announce(announce);
+                // Released announces re-enter as ingress limited (Interface.py).
+                self.inbound_rx.push_ingress_limited(
+                    &self.inbound_queues,
+                    crate::inbound_queues::Queued::ReleasedAnnounce(announce),
+                );
             }
         }
     }
@@ -633,13 +621,21 @@ impl TransportActor {
 
     /// Sweep `recent_announces`, mirroring Python
     /// `Identity.clean_known_destinations`: retained + pathed entries are
-    /// kept; pathless never-used entries die after `UNUSED_DESTINATION_LINGER`
-    /// (6 min); pathless used entries die after `DESTINATION_TIMEOUT * 1.25`
-    /// idle since last use.
+    /// kept; a pathless entry is stale when never used and announced more than
+    /// `UNUSED_DESTINATION_LINGER` ago, or when more than
+    /// `DESTINATION_TIMEOUT * 1.25` has passed since its use marker. A
+    /// never-used entry's marker is 0, so it is stale on any pass.
     pub(super) fn cleanup_known_destinations(&mut self, now: f64) {
         let used_threshold = DESTINATION_TIMEOUT as f64 * 1.25;
 
         let before = self.recent_announces.len();
+        // Python loads persisted paths at start; Rust stages them until their
+        // interface registers, so a staged path counts as a path here.
+        let pending: HashSet<&[u8]> = self
+            .pending_path_entries
+            .iter()
+            .map(|pe| pe.destination_hash.as_slice())
+            .collect();
         // Collect into a Vec; the has-path borrow on path_table fights an
         // in-place `retain` closure on recent_announces.
         let to_drop: Vec<[u8; 16]> = self
@@ -649,13 +645,15 @@ impl TransportActor {
                 if a.retained {
                     return None;
                 }
-                if self.path_table.has_path(&a.dest_hash) {
+                if self.path_table.has_path(&a.dest_hash)
+                    || pending.contains(a.dest_hash.as_slice())
+                {
                     return None;
                 }
-                let stale = match a.last_used {
-                    None => now - a.timestamp > UNUSED_DESTINATION_LINGER,
-                    Some(last_used) => now - last_used.max(a.timestamp) > used_threshold,
-                };
+                let unused_for = now - a.last_used.unwrap_or(0.0);
+                let stale = (a.last_used.is_none()
+                    && now - a.timestamp > UNUSED_DESTINATION_LINGER)
+                    || unused_for > used_threshold;
                 if stale { Some(a.dest_hash) } else { None }
             })
             .collect();
@@ -663,19 +661,41 @@ impl TransportActor {
         if !to_drop.is_empty() {
             for hash in &to_drop {
                 self.recent_announces.remove(hash);
+                self.kd.pending.mark_deleted(*hash);
             }
-            debug!(
+            self.state_dirty = true;
+            pathing!(
                 removed = to_drop.len(),
                 remaining = self.recent_announces.len(),
                 before,
                 "known-destinations cleanup swept pathless entries"
             );
         }
+
+        // Identity.clean_known_destinations: expire stored ratchets, evict them
+        // from memory, then flush.
+        let cutoff = now - rns_wire::constants::RATCHET_EXPIRY as f64;
+        let mut expired = 0usize;
+        for announce in self.recent_announces.values_mut() {
+            if announce.ratchet.is_some() && announce.ratchet_received.unwrap_or(now) < cutoff {
+                announce.ratchet = None;
+                announce.ratchet_received = None;
+                expired += 1;
+            }
+        }
+        if expired > 0 {
+            debug!(
+                expired,
+                "known-destinations cleanup evicted expired ratchets"
+            );
+        }
+        if !self.storage_client() {
+            self.kd.expire_ratchets(cutoff);
+            self.flush_known_destinations();
+        }
     }
 
-    /// Trim announce queues to age (QUEUED_ANNOUNCE_LIFE) and size
-    /// (MAX_QUEUED_ANNOUNCES). Oldest entries are dropped first so a burst
-    /// of fresh announces isn't starved by a backlog of stale ones.
+    /// Drop queued announces older than QUEUED_ANNOUNCE_LIFE.
     pub(super) fn cull_announce_queues(&mut self, now: f64) {
         for iface in self.interfaces.values_mut() {
             let before = iface.announce_queue.len();
@@ -683,10 +703,6 @@ impl TransportActor {
                 .announce_queue
                 .retain(|entry| now - entry.time < QUEUED_ANNOUNCE_LIFE);
             self.announce_pressure.expired += (before - iface.announce_queue.len()) as u64;
-            if iface.announce_queue.len() > MAX_QUEUED_ANNOUNCES {
-                let excess = iface.announce_queue.len() - MAX_QUEUED_ANNOUNCES;
-                iface.announce_queue.drain(..excess);
-            }
         }
     }
 
@@ -721,11 +737,16 @@ mod cleanup_tests {
             timestamp,
             public_key: None,
             ratchet: None,
+            ratchet_received: None,
             packet_hash: None,
             is_path_response: false,
             retained,
             last_used,
             name_hash: [0u8; 10],
+            stamp: None,
+            stamp_value: 0.0,
+            lr_cost: None,
+            facts_known: true,
         };
         actor.recent_announces.insert(entry.dest_hash, entry);
     }
@@ -761,6 +782,30 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn staged_persisted_path_keeps_entry_through_cleanup() {
+        let (mut actor, _tx) = TransportActor::new();
+        let now = 10_000_000.0;
+        insert_entry(&mut actor, 0x04, 0.0, /*retained=*/ false);
+        actor
+            .pending_path_entries
+            .push(crate::persistence::PersistedPathEntry {
+                used: None,
+                destination_hash: vec![0x04; 16],
+                timestamp: now,
+                next_hop: None,
+                hops: 1,
+                expires: now + 1_000.0,
+                random_blobs: Vec::new(),
+                interface_id: 0,
+                interface_name: Some("not yet registered".into()),
+                interface_hash: None,
+                packet_hash: None,
+            });
+        actor.cleanup_known_destinations(now);
+        assert_eq!(actor.recent_announces.len(), 1);
+    }
+
+    #[test]
     fn pathless_never_used_kept_inside_linger() {
         let (mut actor, _tx) = TransportActor::new();
         let now = 10_000.0;
@@ -788,6 +833,48 @@ mod cleanup_tests {
 
         actor.cleanup_known_destinations(now);
         assert!(actor.recent_announces.is_empty());
+    }
+
+    /// Transport.py: a destination already waiting in the
+    /// discovery queue is not queued again.
+    #[test]
+    fn discovery_queue_holds_a_destination_once() {
+        let (mut actor, _tx) = TransportActor::new();
+        assert!(actor.queue_discovery_path_request([0x31; 16], None, 1.0));
+        assert!(!actor.queue_discovery_path_request([0x31; 16], Some(2), 2.0));
+        assert!(actor.queue_discovery_path_request([0x32; 16], None, 3.0));
+        assert_eq!(actor.pending_discovery_prs.len(), 2);
+    }
+
+    /// Transport.py: one cull pass removes every
+    /// reverse entry past REVERSE_TIMEOUT, with no batch cap.
+    #[test]
+    fn one_cull_removes_every_stale_reverse_entry() {
+        let start = now_f64();
+        let clock = crate::test_clock::Clock::at(start);
+        let (mut actor, _tx) = TransportActor::new();
+        let (iface_tx, _iface_rx) = tokio::sync::mpsc::channel(1);
+        actor.interfaces.insert(
+            1,
+            InterfaceEntry::new(
+                "a".into(),
+                InterfaceMode::Full,
+                crate::constants::InterfaceDirection::bidirectional(),
+                1_000_000,
+                500,
+                iface_tx,
+            ),
+        );
+        for i in 0..10_000u32 {
+            let mut hash = [0u8; 16];
+            hash[..4].copy_from_slice(&i.to_be_bytes());
+            actor.reverse_table.insert(hash, 1, None);
+        }
+        clock.set(start + REVERSE_TIMEOUT as f64 + 1.0);
+        actor.reverse_table.insert([0xFF; 16], 1, None);
+        actor.last_tables_cull = 0.0;
+        actor.on_tick();
+        assert_eq!(actor.reverse_table.len(), 1);
     }
 
     #[test]
@@ -820,22 +907,35 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn discovery_pr_tags_capped_at_max() {
+    fn discovery_pr_tags_rotate_generations_above_max() {
         let (mut actor, _tx) = TransportActor::new();
-        let now = crate::now_f64();
-        // All inside PATH_REQUEST_GATE_TIMEOUT, so only the count cap trims.
-        for i in 0..=MAX_DISCOVERY_PR_TAGS {
-            let tag = (i as u64).to_be_bytes().to_vec();
-            actor.discovery_pr_tags.insert(tag, now - (i as f64) * 1e-4);
-        }
-        assert_eq!(actor.discovery_pr_tags.len(), MAX_DISCOVERY_PR_TAGS + 1);
-
+        let tag = |i: usize| {
+            let mut tag = [0u8; 32];
+            tag[24..].copy_from_slice(&(i as u64).to_be_bytes());
+            tag
+        };
+        actor
+            .discovery_pr_tags
+            .extend((0..MAX_DISCOVERY_PR_TAGS).map(tag));
         actor.on_tick();
-
         assert_eq!(actor.discovery_pr_tags.len(), MAX_DISCOVERY_PR_TAGS);
-        let oldest = (MAX_DISCOVERY_PR_TAGS as u64).to_be_bytes().to_vec();
-        assert!(!actor.discovery_pr_tags.contains_key(&oldest));
-        let newest = 0u64.to_be_bytes();
-        assert!(actor.discovery_pr_tags.contains_key(newest.as_slice()));
+        assert!(actor.discovery_pr_tags_prev.is_empty());
+
+        actor.discovery_pr_tags.insert(tag(MAX_DISCOVERY_PR_TAGS));
+        actor.on_tick();
+        assert!(actor.discovery_pr_tags.is_empty());
+        assert_eq!(
+            actor.discovery_pr_tags_prev.len(),
+            MAX_DISCOVERY_PR_TAGS + 1
+        );
+        assert!(actor.discovery_pr_tags_prev.contains(&tag(0)));
+
+        let next = MAX_DISCOVERY_PR_TAGS + 1;
+        actor
+            .discovery_pr_tags
+            .extend((next..=next + MAX_DISCOVERY_PR_TAGS).map(tag));
+        actor.on_tick();
+        assert!(!actor.discovery_pr_tags_prev.contains(&tag(0)));
+        assert!(actor.discovery_pr_tags_prev.contains(&tag(next)));
     }
 }

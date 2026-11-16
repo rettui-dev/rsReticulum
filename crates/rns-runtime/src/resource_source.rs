@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use rns_link::key_derivation::LinkKeys;
 use rns_protocol::resource::{
-    MAX_EFFICIENT_SIZE, MAX_RESOURCE_SIZE, MAX_SEGMENTS, OutboundResource, OutboundTransfer,
-    ResourceError,
+    MAX_EFFICIENT_SIZE, MAX_RESOURCE_SIZE, OutboundResource, OutboundTransfer, ResourceError,
 };
 use sha2::{Digest, Sha256};
 
@@ -30,11 +29,45 @@ pub struct ResourceOptions {
     pub metadata: Option<Vec<u8>>,
 }
 
+/// Compression policy for request and response Resources, as Resource's
+/// `auto_compress` option: a bool, or an int byte limit that enables
+/// compression only for data no larger than the limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutoCompress {
+    Off,
+    /// Compress data up to Resource.AUTO_COMPRESS_MAX_SIZE.
+    #[default]
+    On,
+    /// Compress data no larger than this many bytes.
+    Limit(usize),
+}
+
+impl AutoCompress {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether data of `data_size` bytes is compressed under this policy.
+    pub fn applies_to(self, data_size: usize) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On => data_size <= rns_protocol::compression::AUTO_COMPRESS_MAX_SIZE,
+            Self::Limit(limit) => data_size <= limit,
+        }
+    }
+}
+
+impl From<bool> for AutoCompress {
+    fn from(value: bool) -> Self {
+        if value { Self::On } else { Self::Off }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResourceSourceError {
     #[error("resource source I/O failed: {0}")]
     Io(#[from] io::Error),
-    #[error("resource source exceeds the supported {MAX_RESOURCE_SIZE}-byte limit")]
+    #[error("resource source size does not fit in memory addresses on this platform")]
     TooLarge,
     #[error("resource metadata leaves no valid bounded segment plan")]
     TooManySegments,
@@ -56,13 +89,28 @@ pub(crate) enum ResourcePurpose {
     #[default]
     Ordinary,
     Request([u8; 16]),
+    Response([u8; 16]),
 }
 
 impl ResourcePurpose {
     fn apply(self, resource: &mut OutboundResource) {
-        if let Self::Request(request_id) = self {
-            resource.flags.is_request = true;
-            resource.request_id = Some(request_id.to_vec());
+        match self {
+            Self::Ordinary => {}
+            Self::Request(request_id) => {
+                resource.flags.is_request = true;
+                resource.request_id = Some(request_id.to_vec());
+            }
+            Self::Response(request_id) => {
+                resource.flags.is_response = true;
+                resource.request_id = Some(request_id.to_vec());
+            }
+        }
+    }
+
+    fn request_id(&self) -> Option<&[u8]> {
+        match self {
+            Self::Ordinary => None,
+            Self::Request(id) | Self::Response(id) => Some(id.as_slice()),
         }
     }
 }
@@ -93,9 +141,10 @@ impl PreparedResourceSource {
     where
         S: ResourceSource + 'static,
     {
-        Self::prepare_with_purpose(source, options, ResourcePurpose::Ordinary)
+        Self::prepare_with_purpose(source, options, None, ResourcePurpose::Ordinary)
     }
 
+    /// Request bodies use Resource's default `auto_compress=True`.
     pub(crate) fn prepare_request<S>(
         source: S,
         request_id: [u8; 16],
@@ -106,39 +155,86 @@ impl PreparedResourceSource {
         Self::prepare_with_purpose(
             source,
             ResourceOptions::default(),
+            Some(AutoCompress::On),
             ResourcePurpose::Request(request_id),
         )
     }
 
+    /// A response Resource correlated with `request_id`, as Link.handle_request
+    /// sends a file response. Compression is judged against the whole source
+    /// size, as Resource does for file input.
+    pub(crate) fn prepare_response<S>(
+        source: S,
+        request_id: [u8; 16],
+        metadata: Option<Vec<u8>>,
+        auto_compress: AutoCompress,
+    ) -> Result<Self, ResourceSourceError>
+    where
+        S: ResourceSource + 'static,
+    {
+        Self::prepare_with_purpose(
+            source,
+            ResourceOptions {
+                auto_compress: false,
+                metadata,
+            },
+            Some(auto_compress),
+            ResourcePurpose::Response(request_id),
+        )
+    }
+
+    /// Whether every segment has been produced.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        match self {
+            Self::Single { data, .. } => data.is_none(),
+            Self::Split {
+                total_segments,
+                next_segment,
+                ..
+            } => next_segment >= total_segments,
+        }
+    }
+
     fn prepare_with_purpose<S>(
-        mut source: S,
-        options: ResourceOptions,
+        source: S,
+        mut options: ResourceOptions,
+        auto_compress: Option<AutoCompress>,
         purpose: ResourcePurpose,
     ) -> Result<Self, ResourceSourceError>
     where
         S: ResourceSource + 'static,
     {
-        let data_size = source.seek(SeekFrom::End(0))?;
-        if data_size > MAX_RESOURCE_SIZE as u64 {
-            return Err(ResourceSourceError::TooLarge);
-        }
+        let mut source: Box<dyn ResourceSource> = Box::new(source);
+        let data_size = match source.seek(SeekFrom::End(0)) {
+            Ok(0) => {
+                source.seek(SeekFrom::Start(0))?;
+                source = proxy_stream(source)?;
+                source.seek(SeekFrom::End(0))?
+            }
+            Ok(size) => size,
+            // Pipes and procfs files cannot report a length (ESPIPE, EINVAL).
+            Err(_) => {
+                source = proxy_stream(source)?;
+                source.seek(SeekFrom::End(0))?
+            }
+        };
+        let data_size = usize::try_from(data_size).map_err(|_| ResourceSourceError::TooLarge)?;
         source.seek(SeekFrom::Start(0))?;
-        let data_size = data_size as usize;
+        match auto_compress {
+            Some(policy) => options.auto_compress = policy.applies_to(data_size),
+            None => options.auto_compress &= AutoCompress::On.applies_to(data_size),
+        }
         let metadata_wire_size = options
             .metadata
             .as_ref()
             .map(|metadata| 3usize.saturating_add(metadata.len()))
             .unwrap_or(0);
 
-        let request_id = match &purpose {
-            ResourcePurpose::Request(id) => Some(id.as_slice()),
-            ResourcePurpose::Ordinary => None,
-        };
         rns_protocol::resource_control::preflight_outbound(
             data_size,
             options.metadata.as_ref().map(Vec::len),
-            request_id,
-            false,
+            purpose.request_id(),
+            matches!(purpose, ResourcePurpose::Response(_)),
             true,
             rns_wire::constants::MTU,
         )?;
@@ -162,9 +258,6 @@ impl PreparedResourceSource {
         let first_len = data_size.min(first_payload_size);
         let remaining = data_size.saturating_sub(first_len);
         let total_segments = 1 + remaining.div_ceil(MAX_EFFICIENT_SIZE);
-        if total_segments > MAX_SEGMENTS {
-            return Err(ResourceSourceError::TooManySegments);
-        }
 
         let random_hash: [u8; 4] = rns_crypto::random::random_bytes(4)
             .try_into()
@@ -183,7 +276,7 @@ impl PreparedResourceSource {
         source.seek(SeekFrom::Start(0))?;
 
         Ok(Self::Split {
-            source: Box::new(source),
+            source,
             options,
             purpose,
             data_size,
@@ -198,6 +291,7 @@ impl PreparedResourceSource {
         &mut self,
         keys: &LinkKeys,
         rtt: Duration,
+        link_sdu: usize,
     ) -> Result<Option<PreparedResourceSegment>, ResourceSourceError> {
         let encrypt = |plaintext: &[u8]| {
             rns_link::encryption::link_encrypt(keys, plaintext)
@@ -218,7 +312,7 @@ impl PreparedResourceSource {
                     data,
                     options.auto_compress,
                     options.metadata.take(),
-                    None,
+                    Some(link_sdu),
                     Some(&encrypt),
                 )?;
                 let mut resource = resource;
@@ -276,11 +370,13 @@ impl PreparedResourceSource {
                     data,
                     options.auto_compress,
                     metadata,
-                    None,
+                    Some(link_sdu),
                     Some(&encrypt),
                 )?;
                 purpose.apply(&mut resource);
                 resource.flags.split = true;
+                // Later segments advertise the metadata flag without carrying metadata.
+                resource.flags.has_metadata |= *metadata_wire_size > 0;
                 resource.segment_index = segment_index;
                 resource.total_segments = *total_segments;
                 resource.original_hash = Some(*original_hash);
@@ -301,6 +397,20 @@ impl PreparedResourceSource {
     }
 }
 
+/// Copy a zero-size or unseekable source (pipe, procfs) into a temporary file,
+/// as Resource proxies a zero-size reader.
+fn proxy_stream(
+    source: Box<dyn ResourceSource>,
+) -> Result<Box<dyn ResourceSource>, ResourceSourceError> {
+    let mut spool = tempfile::tempfile()?;
+    let copied = io::copy(&mut source.take(MAX_RESOURCE_SIZE as u64 + 1), &mut spool)?;
+    if copied > MAX_RESOURCE_SIZE as u64 {
+        return Err(ResourceSourceError::TooLarge);
+    }
+    spool.seek(SeekFrom::Start(0))?;
+    Ok(Box::new(spool))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -318,6 +428,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_compress_limit_follows_resource_option_types() {
+        assert!(!AutoCompress::from(false).applies_to(10));
+        assert!(AutoCompress::from(true).applies_to(10));
+        assert!(AutoCompress::Limit(1024).applies_to(1024));
+        assert!(!AutoCompress::Limit(1024).applies_to(1025));
+        assert!(
+            !AutoCompress::On.applies_to(rns_protocol::compression::AUTO_COMPRESS_MAX_SIZE + 1)
+        );
+    }
+
+    #[test]
+    fn request_source_is_compressed_by_default() {
+        let mut prepared =
+            PreparedResourceSource::prepare_request(Cursor::new(vec![0u8; 4096]), [7; 16]).unwrap();
+        let segment = prepared
+            .next_segment(
+                &test_keys(),
+                Duration::from_millis(100),
+                rns_protocol::resource::SDU,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(segment.transfer.resource.flags.compressed);
+        assert!(segment.transfer.resource.flags.is_request);
+    }
+
+    #[test]
     fn small_source_prepares_one_segment() {
         let mut prepared = PreparedResourceSource::prepare(
             Cursor::new(b"small resource".to_vec()),
@@ -325,7 +462,11 @@ mod tests {
         )
         .unwrap();
         let segment = prepared
-            .next_segment(&test_keys(), Duration::from_millis(100))
+            .next_segment(
+                &test_keys(),
+                Duration::from_millis(100),
+                rns_protocol::resource::SDU,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(segment.total_segments, 1);
@@ -337,7 +478,11 @@ mod tests {
         );
         assert!(
             prepared
-                .next_segment(&test_keys(), Duration::from_millis(100))
+                .next_segment(
+                    &test_keys(),
+                    Duration::from_millis(100),
+                    rns_protocol::resource::SDU
+                )
                 .unwrap()
                 .is_none()
         );
@@ -351,11 +496,19 @@ mod tests {
                 .unwrap();
         let keys = test_keys();
         let first = prepared
-            .next_segment(&keys, Duration::from_millis(100))
+            .next_segment(
+                &keys,
+                Duration::from_millis(100),
+                rns_protocol::resource::SDU,
+            )
             .unwrap()
             .unwrap();
         let second = prepared
-            .next_segment(&keys, Duration::from_millis(100))
+            .next_segment(
+                &keys,
+                Duration::from_millis(100),
+                rns_protocol::resource::SDU,
+            )
             .unwrap()
             .unwrap();
 
@@ -368,7 +521,11 @@ mod tests {
         assert_eq!(first.data_size, data.len());
         assert!(
             prepared
-                .next_segment(&keys, Duration::from_millis(100))
+                .next_segment(
+                    &keys,
+                    Duration::from_millis(100),
+                    rns_protocol::resource::SDU
+                )
                 .unwrap()
                 .is_none()
         );
@@ -384,7 +541,11 @@ mod tests {
 
         for expected_segment in 1..=2 {
             let segment = prepared
-                .next_segment(&keys, Duration::from_millis(100))
+                .next_segment(
+                    &keys,
+                    Duration::from_millis(100),
+                    rns_protocol::resource::SDU,
+                )
                 .unwrap()
                 .unwrap();
             assert_eq!(segment.segment_index, expected_segment);

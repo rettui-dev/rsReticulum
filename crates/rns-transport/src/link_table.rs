@@ -15,12 +15,8 @@ pub struct LinkEntry {
     pub interface_id: InterfaceId,
     pub remaining_hops: u8,
     pub destination_hash: [u8; 16],
-    /// Local establishment bookkeeping flag. Transit proof processing updates
-    /// `validated` separately, so this is not a universal Link-health check.
-    pub established: bool,
-    /// Transport validation state. A pending transit Link may still forward
-    /// before its finite `proof_timeout`, subject to owner, packet-size, hop
-    /// and interface checks. This is separate from application authorization.
+    /// Transport validation state. Link packets for a pending transit Link
+    /// are dropped as protocol violations until its proof is relayed.
     pub validated: bool,
     pub proof_timeout: f64,
     /// Interface the initial link request arrived on.
@@ -115,14 +111,13 @@ impl LinkTable {
         self.entries.get_mut(link_id)
     }
 
+    /// Unvalidated entries stay until their proof deadline so rediscovery can
+    /// act on them (Transport.py).
     pub fn remove_interface(&mut self, interface_id: InterfaceId) {
         self.entries.retain(|_, entry| {
-            entry.interface_id != interface_id && entry.receiving_interface != interface_id
+            !entry.validated
+                || (entry.interface_id != interface_id && entry.receiving_interface != interface_id)
         });
-    }
-
-    pub fn remove(&mut self, link_id: &[u8; 16]) -> Option<LinkEntry> {
-        self.entries.remove(link_id)
     }
 
     pub fn contains(&self, link_id: &[u8; 16]) -> bool {
@@ -133,6 +128,7 @@ impl LinkTable {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -169,16 +165,18 @@ impl LinkTable {
         (before - self.entries.len(), unvalidated_expired)
     }
 
-    /// Drop entries whose interfaces have gone away. Run with the current
-    /// active-interface set during periodic maintenance.
+    /// Drop validated entries whose interfaces have gone away; unvalidated
+    /// ones expire through `cull_stale`. Run with the current active-interface
+    /// set during periodic maintenance.
     pub fn cull_dead_interfaces(
         &mut self,
         active_interfaces: &std::collections::HashSet<InterfaceId>,
     ) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, entry| {
-            active_interfaces.contains(&entry.interface_id)
-                && active_interfaces.contains(&entry.receiving_interface)
+            !entry.validated
+                || (active_interfaces.contains(&entry.interface_id)
+                    && active_interfaces.contains(&entry.receiving_interface))
         });
         before - self.entries.len()
     }
@@ -244,7 +242,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 0,
                 destination_hash: [0xBB; 16],
-                established: true,
                 validated: true,
                 proof_timeout: 0.0,
                 receiving_interface: 1,
@@ -273,7 +270,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 3,
                 destination_hash: [0xEE; 16],
-                established: false,
                 validated: false,
                 proof_timeout: 1060.0,
                 receiving_interface: 2,
@@ -303,7 +299,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 1,
                 destination_hash: dest_hash,
-                established: false,
                 validated: false,
                 proof_timeout: 500.0,
                 receiving_interface: 2,
@@ -340,7 +335,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 1,
                 destination_hash: [0xA1; 16],
-                established: true,
                 validated: true,
                 proof_timeout: now + 100.0,
                 receiving_interface: 2,
@@ -361,7 +355,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 1,
                 destination_hash: [0xA2; 16],
-                established: true,
                 validated: true,
                 proof_timeout: 200.0,
                 receiving_interface: 2,
@@ -382,7 +375,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 1,
                 destination_hash: [0xA3; 16],
-                established: false,
                 validated: false,
                 proof_timeout: now + 100.0,
                 receiving_interface: 2,
@@ -403,7 +395,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 1,
                 destination_hash: [0xA4; 16],
-                established: false,
                 validated: false,
                 proof_timeout: 500.0,
                 receiving_interface: 2,
@@ -441,7 +432,6 @@ mod tests {
                 interface_id: 1,
                 remaining_hops: 1,
                 destination_hash: [0xA1; 16],
-                established: true,
                 validated: true,
                 proof_timeout: now + 100.0,
                 receiving_interface: 2,
@@ -462,7 +452,6 @@ mod tests {
                 interface_id: 99,
                 remaining_hops: 1,
                 destination_hash: [0xA2; 16],
-                established: true,
                 validated: true,
                 proof_timeout: now + 100.0,
                 receiving_interface: 1,

@@ -10,17 +10,51 @@ use tokio::sync::mpsc;
 use crate::hdlc;
 use crate::kiss;
 use crate::traits::{
-    InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, TunnelIdentity,
-    handoff_accepted_interface, open_client_connection, python_host,
+    ClientCountGuard, InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode,
+    TunnelIdentity, handoff_accepted_interface, open_client_connection, python_address_name,
+    python_host,
 };
-use rns_transport::messages::{InboundPacket, TransportMessage};
+use rns_transport::messages::{
+    InboundPacket, InterfaceIdentity, InterfaceInspectionSnapshot, InterfaceInspectionSource,
+    TransportMessage,
+};
 
-pub const RECONNECT_WAIT_INITIAL: u64 = 5;
-pub const RECONNECT_WAIT_MAX: u64 = 300;
-pub const DEFAULT_CONNECT_TIMEOUT: u64 = 5;
+/// Python `TCPClientInterface.RECONNECT_WAIT`: fixed wait before every retry.
+pub const RECONNECT_WAIT: u64 = 5;
+/// Python `TCPClientInterface.INITIAL_CONNECT_TIMEOUT`, used for every connect.
+pub const INITIAL_CONNECT_TIMEOUT: u64 = 5;
+pub const DEFAULT_CONNECT_TIMEOUT: u64 = INITIAL_CONNECT_TIMEOUT;
 pub const DEFAULT_TCP_USER_TIMEOUT: u32 = 24;
 
+/// Python `TCPInterface.HW_MTU`. Also the largest packet the drivers carry:
+/// its worst-case HDLC escaping fills the shared deframer.
 pub const TCP_HW_MTU: u32 = 262144;
+
+/// Python `TCPClientInterface.BITRATE_GUESS` and `TCPServerInterface.BITRATE_GUESS`.
+pub const BITRATE_GUESS: u64 = 10_000_000;
+
+/// Python `Interface.DEFAULT_IFAC_SIZE` for TCP, the IFAC size when none is configured.
+pub const DEFAULT_IFAC_SIZE: usize = 16;
+
+/// The hardware MTU after `optimise_mtu()` (Interface.py), or a
+/// fixed MTU. Upstream leaves `HW_MTU = None` below 62.5 kbps; that is the base MTU here.
+pub(crate) fn hardware_mtu(bitrate: u64, fixed_mtu: Option<u32>) -> u32 {
+    fixed_mtu
+        .or_else(|| crate::traits::optimise_mtu(bitrate))
+        .unwrap_or(rns_wire::constants::MTU as u32)
+}
+
+/// Reported MTU and packet capacity: packets up to the hardware MTU, frames up
+/// to the hardware MTU plus the IFAC size (TCPInterface.py).
+pub(crate) fn hardware_capacity(
+    bitrate: u64,
+    fixed_mtu: Option<u32>,
+    ifac_size: usize,
+) -> (u32, InterfacePacketCapacity) {
+    let hw_mtu = fixed_mtu.or_else(|| crate::traits::optimise_mtu(bitrate));
+    let wire = hardware_mtu(bitrate, fixed_mtu).saturating_add(ifac_size as u32);
+    crate::traits::hardware_mtu_capacity(hw_mtu, wire)
+}
 
 // Python TCPClientInterface: TCP_PROBE_AFTER / TCP_PROBE_INTERVAL / TCP_PROBES.
 // Dead-peer detection: 5s idle + 12 probes × 2s ≈ 29s.
@@ -28,8 +62,9 @@ pub const TCP_KEEPIDLE: u32 = 5;
 pub const TCP_KEEPINTVL: u32 = 2;
 pub const TCP_KEEPCNT: u32 = 12;
 
-/// Python's ordinary TCP or I2P Linux timeout values through the shared Rust
-/// socket tuner. Accepted sockets use ordinary TCP tuning.
+/// Python's per-platform TCP timeouts (TCPInterface.py): the full
+/// set on Linux (and Android), keepalive with the idle time on Apple
+/// platforms, nothing elsewhere. `i2p_tunneled` selects the longer I2P values.
 pub(crate) fn set_tcp_keepalive_tuned(stream: &TcpStream, i2p_tunneled: bool) {
     let (idle, interval, count, user_timeout) = if i2p_tunneled {
         (
@@ -46,6 +81,7 @@ pub(crate) fn set_tcp_keepalive_tuned(stream: &TcpStream, i2p_tunneled: bool) {
             DEFAULT_TCP_USER_TIMEOUT,
         )
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     crate::socket_tuning::set_keepalive_tuned(
         stream,
         std::time::Duration::from_secs(idle),
@@ -53,6 +89,91 @@ pub(crate) fn set_tcp_keepalive_tuned(stream: &TcpStream, i2p_tunneled: bool) {
         count,
         std::time::Duration::from_secs(user_timeout as u64),
     );
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let _ = (interval, count, user_timeout);
+        let keepalive =
+            socket2::TcpKeepalive::new().with_time(std::time::Duration::from_secs(idle));
+        if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+            tracing::warn!(error = %e, "set_tcp_keepalive failed");
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    let _ = (stream, idle, interval, count, user_timeout);
+}
+
+/// Python `get_address_for_if` / `get_address_for_host` of the TCP and
+/// Backbone listeners (TCPInterface.py): `device` wins over
+/// `listen_ip`, neither is an error, and nothing falls back to a wildcard.
+pub(crate) async fn resolve_bind_address(
+    listen_ip: Option<&str>,
+    device: Option<&str>,
+    port: u16,
+    prefer_ipv6: bool,
+) -> std::io::Result<std::net::SocketAddr> {
+    use std::io::{Error, ErrorKind};
+    use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+    if let Some(device) = device {
+        let no_address = || {
+            Error::new(
+                ErrorKind::AddrNotAvailable,
+                format!("No addresses available on specified kernel interface \"{device}\""),
+            )
+        };
+        let on_device: Vec<if_addrs::Interface> = if_addrs::get_if_addrs()?
+            .into_iter()
+            .filter(|a| a.name == device)
+            .collect();
+        let v4 = on_device.iter().find(|a| a.ip().is_ipv4());
+        let v6 = on_device.iter().find(|a| a.ip().is_ipv6());
+        return match (v4, v6) {
+            (v4, Some(v6)) if prefer_ipv6 || v4.is_none() => {
+                let IpAddr::V6(ip) = v6.ip() else {
+                    unreachable!()
+                };
+                if (ip.segments()[0] & 0xffc0) == 0xfe80 {
+                    let scope = v6.index.ok_or_else(no_address)?;
+                    Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)))
+                } else {
+                    resolve_host(&ip.to_string(), port, prefer_ipv6).await
+                }
+            }
+            (Some(v4), _) => Ok(SocketAddr::new(v4.ip(), port)),
+            _ => Err(no_address()),
+        };
+    }
+    match listen_ip {
+        Some(host) => resolve_host(host, port, prefer_ipv6).await,
+        None => Err(Error::new(
+            ErrorKind::InvalidInput,
+            "No TCP bind IP configured",
+        )),
+    }
+}
+
+/// First resolved address of the preferred family, else the first one.
+pub(crate) async fn resolve_host(
+    host: &str,
+    port: u16,
+    prefer_ipv6: bool,
+) -> std::io::Result<std::net::SocketAddr> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv6() == prefer_ipv6)
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("no addresses resolved for {host}:{port}"),
+            )
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -63,12 +184,17 @@ pub struct TcpClientConfig {
     pub kiss_framing: bool,
     /// Use the longer socket timeouts for a TCP connection tunneled over I2P.
     pub i2p_tunneled: bool,
+    /// Parsed like Python, which stores it but connects with
+    /// [`INITIAL_CONNECT_TIMEOUT`] (TCPInterface.py).
     pub connect_timeout_secs: u64,
     pub max_reconnect_tries: Option<usize>,
     pub mode: InterfaceMode,
-    /// Override the MTU used for link MTU discovery. Accepted values are
-    /// 500 through 262,144 bytes, inclusive.
+    /// Fixed hardware MTU instead of the bitrate-derived one; at least 500.
     pub fixed_mtu: Option<u32>,
+    /// Bitrate the hardware MTU is optimised for: the configured `bitrate`, else [`BITRATE_GUESS`].
+    pub bitrate: u64,
+    /// IFAC size in bytes; frames may exceed the hardware MTU by this much.
+    pub ifac_size: usize,
     /// Identity used to request a signed tunnel synthesis for each non-KISS
     /// connection. `None`, or an identity without signing material, sends none.
     pub tunnel_identity: Option<TunnelIdentity>,
@@ -86,11 +212,13 @@ impl TcpClientConfig {
             max_reconnect_tries: None,
             mode: InterfaceMode::Full,
             fixed_mtu: None,
+            bitrate: BITRATE_GUESS,
+            ifac_size: DEFAULT_IFAC_SIZE,
             tunnel_identity: None,
         }
     }
 
-    /// Python `str(TCPClientInterface)` (TCPInterface.py:457-461).
+    /// Python `str(TCPClientInterface)` (TCPInterface.py).
     pub fn python_name(&self) -> String {
         format!(
             "TCPInterface[{}/{}:{}]",
@@ -104,7 +232,8 @@ impl TcpClientConfig {
 #[derive(Debug, Clone)]
 pub struct TcpServerConfig {
     pub name: String,
-    pub listen_ip: String,
+    /// Host to bind; required unless `device` is set (TCPInterface.py).
+    pub listen_ip: Option<String>,
     pub listen_port: u16,
     pub kiss_framing: bool,
     pub prefer_ipv6: bool,
@@ -112,39 +241,29 @@ pub struct TcpServerConfig {
     /// Bind to this network device's address instead of `listen_ip`
     /// (Python `device =` option).
     pub device: Option<String>,
+    /// Accepted clients take the I2P socket timeouts (TCPInterface.py).
+    pub i2p_tunneled: bool,
+    /// Bitrate the hardware MTU is optimised for; accepted clients inherit it.
+    pub bitrate: u64,
+    /// IFAC size in bytes; accepted clients inherit it.
+    pub ifac_size: usize,
 }
 
 impl TcpServerConfig {
     pub fn new(name: &str, ip: &str, port: u16) -> Self {
         Self {
             name: name.to_string(),
-            listen_ip: ip.to_string(),
+            listen_ip: Some(ip.to_string()),
             listen_port: port,
             kiss_framing: false,
             prefer_ipv6: false,
             mode: InterfaceMode::Full,
             device: None,
+            i2p_tunneled: false,
+            bitrate: BITRATE_GUESS,
+            ifac_size: DEFAULT_IFAC_SIZE,
         }
     }
-}
-
-/// First usable address on `device`, honouring `prefer_ipv6`. Python
-/// `TCPServerInterface.get_address_for_if` equivalent.
-fn address_for_device(device: &str, prefer_ipv6: bool) -> Option<std::net::IpAddr> {
-    let addrs = if_addrs::get_if_addrs().ok()?;
-    let on_dev: Vec<std::net::IpAddr> = addrs
-        .iter()
-        .filter(|a| a.name == device)
-        .map(|a| a.ip())
-        .collect();
-    if prefer_ipv6 && let Some(v6) = on_dev.iter().find(|ip| ip.is_ipv6()) {
-        return Some(*v6);
-    }
-    on_dev
-        .iter()
-        .find(|ip| ip.is_ipv4())
-        .or_else(|| on_dev.first())
-        .copied()
 }
 
 pub struct TcpInterfaceState {
@@ -157,6 +276,9 @@ pub struct TcpInterfaceState {
     /// Aggregate counters that persist across reconnections.
     pub shared_rxb: Option<Arc<AtomicU64>>,
     pub shared_txb: Option<Arc<AtomicU64>>,
+    /// The listener's counters, for a connection a TCP server accepted.
+    pub parent_rxb: Option<Arc<AtomicU64>>,
+    pub parent_txb: Option<Arc<AtomicU64>>,
 }
 
 impl TcpInterfaceState {
@@ -178,6 +300,9 @@ impl TcpInterfaceState {
         if let Some(shared) = &self.shared_rxb {
             shared.fetch_add(bytes as u64, Ordering::Relaxed);
         }
+        if let Some(parent) = &self.parent_rxb {
+            parent.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn record_tx(&self, bytes: usize) {
@@ -185,6 +310,9 @@ impl TcpInterfaceState {
         self.tx_packets.fetch_add(1, Ordering::Relaxed);
         if let Some(shared) = &self.shared_txb {
             shared.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        if let Some(parent) = &self.parent_txb {
+            parent.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
 }
@@ -200,6 +328,8 @@ impl Default for TcpInterfaceState {
             tx_packets: AtomicU64::new(0),
             shared_rxb: None,
             shared_txb: None,
+            parent_rxb: None,
+            parent_txb: None,
         }
     }
 }
@@ -220,11 +350,13 @@ async fn tcp_read_loop(
     transport_tx: InterfaceTransportSender,
     state: Arc<TcpInterfaceState>,
     kiss_framing: bool,
+    hw_mtu: usize,
+    ifac_size: usize,
 ) {
     let mut buf = [0u8; 32768];
 
     if kiss_framing {
-        let mut deframer = kiss::KissDeframer::new();
+        let mut deframer = kiss::KissByteDeframer::new(hw_mtu);
         loop {
             match reader.read(&mut buf).await {
                 Ok(0) => {
@@ -232,10 +364,10 @@ async fn tcp_read_loop(
                     break;
                 }
                 Ok(n) => {
-                    for (_cmd, frame) in deframer.feed(&buf[..n]) {
-                        if frame.is_empty() {
+                    for event in deframer.feed(&buf[..n]) {
+                        let kiss::KissEvent::Data(frame) = event else {
                             continue;
-                        }
+                        };
                         state.record_rx(frame.len());
                         let msg = TransportMessage::Inbound(InboundPacket {
                             raw: Bytes::from(frame),
@@ -257,7 +389,11 @@ async fn tcp_read_loop(
             }
         }
     } else {
-        let mut deframer = hdlc::HdlcDeframer::new();
+        let mut deframer = hdlc::HdlcDeframer::with_limits(
+            hw_mtu,
+            rns_wire::constants::HEADER_MINSIZE,
+            Some(hw_mtu + ifac_size),
+        );
         loop {
             match reader.read(&mut buf).await {
                 Ok(0) => {
@@ -313,30 +449,78 @@ async fn tcp_write_loop(
             first_byte = format!("0x{:02x}", data.first().copied().unwrap_or(0)),
             "TCP write: sending frame"
         );
-        state.record_tx(data.len());
         if let Err(e) = writer.write_all(&framed).await {
             tracing::warn!(error = %e, "TCP write error");
             break;
         }
+        state.record_tx(framed.len());
     }
     state.online.store(false, Ordering::SeqCst);
 }
 
-/// Spawn an auto-reconnecting TCP client interface. IFAC masking, when
+/// Python's initiator `teardown()` (TCPInterface.py): the interface
+/// stays registered and offline, and queued outbound packets are discarded
+/// until the runtime stops it.
+pub(crate) async fn hold_torn_down(
+    outbound: &tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
+    name: &str,
+    teardown: &tokio::sync::watch::Sender<bool>,
+) {
+    tracing::error!(
+        "The interface {name} experienced an unrecoverable error and is being torn down. Restart Reticulum to attempt to open this interface again."
+    );
+    teardown.send_replace(true);
+    let mut queued = outbound.lock().await;
+    while queued.recv().await.is_some() {}
+}
+
+/// Resolves when a client spends its retry budget and is torn down.
+#[derive(Clone, Debug)]
+pub struct ClientTeardown(tokio::sync::watch::Receiver<bool>);
+
+impl ClientTeardown {
+    pub(crate) fn channel() -> (tokio::sync::watch::Sender<bool>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (tx, Self(rx))
+    }
+
+    /// True at teardown, false if the driver ends without one.
+    pub async fn torn_down(&mut self) -> bool {
+        self.0.wait_for(|torn_down| *torn_down).await.is_ok()
+    }
+}
+
+/// A reconnecting client handle paired with its teardown signal.
+#[non_exhaustive]
+pub struct SpawnedClientInterface {
+    pub interface: InterfaceHandle,
+    pub teardown: ClientTeardown,
+}
+
+/// Spawn an auto-reconnecting TCP client interface. `max_reconnect_tries`
+/// bounds the retries of each outage. IFAC masking, when
 /// configured, is applied by the transport actor, not the driver.
 pub async fn spawn_tcp_client(
     config: TcpClientConfig,
     id: InterfaceId,
     transport_tx: mpsc::Sender<TransportMessage>,
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
+    spawn_tcp_client_observed(config, id, transport_tx)
+        .await
+        .map(|spawned| spawned.interface)
+}
+
+/// [`spawn_tcp_client`], also returning the client's teardown signal.
+pub async fn spawn_tcp_client_observed(
+    config: TcpClientConfig,
+    id: InterfaceId,
+    transport_tx: mpsc::Sender<TransportMessage>,
+) -> Result<SpawnedClientInterface, crate::traits::InterfaceError> {
     let transport_tx = InterfaceTransportSender::new(id, transport_tx);
     let owner = transport_tx.owner();
-    if config
-        .fixed_mtu
-        .is_some_and(|mtu| !(500..=262144).contains(&mtu))
-    {
+    if config.fixed_mtu.is_some_and(|mtu| mtu < 500) {
         return Err(crate::traits::InterfaceError::SendFailed(
-            "fixed_mtu must be between 500 and 262144 clear packet bytes".into(),
+            "fixed_mtu must be at least 500 bytes".into(),
         ));
     }
     let online = Arc::new(AtomicBool::new(false));
@@ -346,6 +530,8 @@ pub async fn spawn_tcp_client(
     let mode = config.mode;
     let kiss_framing = config.kiss_framing;
     let fixed_mtu = config.fixed_mtu;
+    let receive_mtu = hardware_mtu(config.bitrate, fixed_mtu) as usize;
+    let ifac_size = config.ifac_size;
 
     // Wrap rx so it survives reconnects; forwarder task feeds per-connection channel.
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -356,55 +542,57 @@ pub async fn spawn_tcp_client(
     let task_txb = shared_txb.clone();
 
     let python_name = config.python_name();
+    let identity = InterfaceIdentity::new(&python_name, &config.name, "TCPClientInterface");
+    let (teardown_tx, teardown) = ClientTeardown::channel();
+    // Python connects once, synchronously, before the interface is handed to
+    // transport (TCPInterface.py).
+    let mut initial_attempt = Some(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(INITIAL_CONNECT_TIMEOUT),
+            TcpStream::connect(format!("{}:{}", config.target_host, config.target_port)),
+        )
+        .await,
+    );
+    if matches!(initial_attempt, Some(Ok(Ok(_)))) {
+        online.store(true, Ordering::SeqCst);
+    }
     let read_task = tokio::spawn(async move {
         let max_tries = config.max_reconnect_tries;
-        let mut tries: usize = 0;
-        let mut backoff = RECONNECT_WAIT_INITIAL;
+        let addr = format!("{}:{}", config.target_host, config.target_port);
         // Every attempt after the first follows a failure or an outage.
         let mut attempted = false;
+        // Retries within the current outage (TCPInterface.py).
+        let mut attempts: usize = 0;
 
         loop {
-            let after_outage = std::mem::replace(&mut attempted, true);
-            let addr = format!("{}:{}", config.target_host, config.target_port);
-            let stream = match tokio::time::timeout(
-                std::time::Duration::from_secs(config.connect_timeout_secs),
-                TcpStream::connect(&addr),
-            )
-            .await
-            {
+            if attempted {
+                tokio::time::sleep(std::time::Duration::from_secs(RECONNECT_WAIT)).await;
+                attempts += 1;
+                if max_tries.is_some_and(|max| attempts > max) {
+                    tracing::error!("Max reconnection attempts reached for {python_name}");
+                    hold_torn_down(&rx, &python_name, &teardown_tx).await;
+                    return;
+                }
+            }
+            attempted = true;
+            let attempt = match initial_attempt.take() {
+                Some(attempt) => attempt,
+                None => {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(INITIAL_CONNECT_TIMEOUT),
+                        TcpStream::connect(&addr),
+                    )
+                    .await
+                }
+            };
+            let stream = match attempt {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     tracing::warn!(name = %config.name, error = %e, "TCP connect failed");
-                    if let Some(max) = max_tries {
-                        tries += 1;
-                        if tries >= max {
-                            tracing::warn!(name = %config.name, "max reconnect tries reached");
-                            // Same dereg as the post-connect give-up below —
-                            // otherwise the actor keeps a zombie entry.
-                            let _ = transport_tx
-                                .send(TransportMessage::DeregisterInterface { id })
-                                .await;
-                            return;
-                        }
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-                    backoff = (backoff * 2).min(RECONNECT_WAIT_MAX);
                     continue;
                 }
                 Err(_) => {
                     tracing::warn!(name = %config.name, "TCP connect timed out");
-                    if let Some(max) = max_tries {
-                        tries += 1;
-                        if tries >= max {
-                            tracing::warn!(name = %config.name, "max reconnect tries reached");
-                            let _ = transport_tx
-                                .send(TransportMessage::DeregisterInterface { id })
-                                .await;
-                            return;
-                        }
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-                    backoff = (backoff * 2).min(RECONNECT_WAIT_MAX);
                     continue;
                 }
             };
@@ -417,16 +605,15 @@ pub async fn spawn_tcp_client(
 
             let state = TcpInterfaceState::with_shared_counters(task_rxb.clone(), task_txb.clone());
             state.online.store(true, Ordering::SeqCst);
-            tries = 0;
-            backoff = RECONNECT_WAIT_INITIAL;
+            attempts = 0;
             // Python synthesizes on every non-KISS connection
-            // (TCPInterface.py:178-179, :298-299).
+            // (TCPInterface.py).
             let synthesis = config
                 .tunnel_identity
                 .as_ref()
                 .filter(|_| !kiss_framing)
                 .and_then(|identity| identity.synthesis(&python_name));
-            open_client_connection(&rx, after_outage, &transport_tx, synthesis, &online2).await;
+            open_client_connection(&rx, &transport_tx, synthesis, &online2).await;
 
             let (reader, writer) = stream.into_split();
 
@@ -450,6 +637,8 @@ pub async fn spawn_tcp_client(
                 transport_tx.clone(),
                 state.clone(),
                 kiss_framing,
+                receive_mtu,
+                ifac_size,
             )
             .await;
 
@@ -460,56 +649,40 @@ pub async fn spawn_tcp_client(
             write_handle.abort();
             let _ = write_handle.await;
 
-            if let Some(max) = max_tries {
-                tries += 1;
-                if tries >= max {
-                    tracing::warn!(name = %config.name, "max reconnect tries reached");
-                    // Notify transport immediately rather than waiting for auto-drop.
-                    let _ = transport_tx
-                        .send(TransportMessage::DeregisterInterface { id })
-                        .await;
-                    return;
-                }
-            }
-            tracing::info!(name = %config.name, "reconnecting in {}s", backoff);
-            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-            backoff = (backoff * 2).min(RECONNECT_WAIT_MAX);
+            tracing::info!(name = %config.name, "reconnecting in {}s", RECONNECT_WAIT);
         }
     });
 
-    let bitrate: u64 = 10_000_000;
-    Ok(InterfaceHandle {
-        id,
-        owner,
-        packet_capacity: InterfacePacketCapacity::new(
-            fixed_mtu
-                .unwrap_or_else(|| crate::traits::optimise_mtu(bitrate).unwrap_or(TCP_HW_MTU))
-                .min(262144),
-            262144,
-            fixed_mtu.is_some() || crate::traits::optimise_mtu(bitrate).is_some(),
-        ),
-        parent_id: None,
-        name,
-        mode,
-        direction: InterfaceDirection {
-            inbound: true,
-            outbound: true,
-            forward: false,
-            repeat: false,
+    let (mtu, packet_capacity) = hardware_capacity(config.bitrate, fixed_mtu, ifac_size);
+    Ok(SpawnedClientInterface {
+        interface: InterfaceHandle {
+            id,
+            owner,
+            packet_capacity,
+            parent_id: None,
+            name,
+            mode,
+            direction: InterfaceDirection {
+                inbound: true,
+                outbound: true,
+                forward: false,
+                repeat: false,
+            },
+            bitrate: config.bitrate,
+            mtu,
+            online,
+            rxb: Some(shared_rxb),
+            txb: Some(shared_txb),
+            inspection: Some(InterfaceInspectionSource::identified(identity)),
+            tx,
+            read_task,
         },
-        bitrate,
-        mtu: fixed_mtu
-            .unwrap_or_else(|| crate::traits::optimise_mtu(bitrate).unwrap_or(TCP_HW_MTU)),
-        online,
-        rxb: Some(shared_rxb),
-        txb: Some(shared_txb),
-        inspection: None,
-        tx,
-        read_task,
+        teardown,
     })
 }
 
 /// Wrap an accepted TCP stream as an interface; no reconnect on disconnect.
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     level = "debug",
     name = "tcp.server.accept",
@@ -520,10 +693,15 @@ async fn spawn_tcp_accepted(
     stream: TcpStream,
     id: InterfaceId,
     parent_id: InterfaceId,
+    parent_counters: (Arc<AtomicU64>, Arc<AtomicU64>),
+    client_count: ClientCountGuard,
+    identity: InterfaceIdentity,
     name: String,
     transport_tx: mpsc::Sender<TransportMessage>,
     kiss_framing: bool,
+    i2p_tunneled: bool,
     mode: InterfaceMode,
+    (bitrate, ifac_size): (u64, usize),
 ) -> InterfaceHandle {
     let transport_tx = InterfaceTransportSender::new(id, transport_tx);
     let owner = transport_tx.owner();
@@ -533,10 +711,16 @@ async fn spawn_tcp_accepted(
 
     let shared_rxb = Arc::new(AtomicU64::new(0));
     let shared_txb = Arc::new(AtomicU64::new(0));
-    let state = TcpInterfaceState::with_shared_counters(shared_rxb.clone(), shared_txb.clone());
+    let state = Arc::new(TcpInterfaceState {
+        shared_rxb: Some(shared_rxb.clone()),
+        shared_txb: Some(shared_txb.clone()),
+        parent_rxb: Some(parent_counters.0),
+        parent_txb: Some(parent_counters.1),
+        ..TcpInterfaceState::default()
+    });
     state.online.store(true, Ordering::SeqCst);
 
-    set_tcp_keepalive_tuned(&stream, false);
+    set_tcp_keepalive_tuned(&stream, i2p_tunneled);
     let _ = stream.set_nodelay(true);
     set_socket_buffers(&stream, 131072);
 
@@ -548,7 +732,17 @@ async fn spawn_tcp_accepted(
     let handle_name = name.clone();
     let dereg_tx = transport_tx.clone();
     let read_task = tokio::spawn(async move {
-        tcp_read_loop(reader, id, transport_tx, state, kiss_framing).await;
+        let _client_count = client_count;
+        tcp_read_loop(
+            reader,
+            id,
+            transport_tx,
+            state,
+            kiss_framing,
+            hardware_mtu(bitrate, None) as usize,
+            ifac_size,
+        )
+        .await;
         online2.store(false, Ordering::SeqCst);
         tracing::info!(name = %handle_name, "accepted TCP client disconnected");
         // Proactively notify transport so broadcasts stop targeting this dead tx.
@@ -557,17 +751,11 @@ async fn spawn_tcp_accepted(
             .await;
     });
 
-    let bitrate: u64 = 10_000_000;
+    let (mtu, packet_capacity) = hardware_capacity(bitrate, None, ifac_size);
     InterfaceHandle {
         id,
         owner,
-        packet_capacity: InterfacePacketCapacity::new(
-            crate::traits::optimise_mtu(bitrate)
-                .unwrap_or(TCP_HW_MTU)
-                .min(262144),
-            262144,
-            crate::traits::optimise_mtu(bitrate).is_some(),
-        ),
+        packet_capacity,
         parent_id: Some(parent_id),
         name,
         mode,
@@ -578,11 +766,11 @@ async fn spawn_tcp_accepted(
             repeat: false,
         },
         bitrate,
-        mtu: crate::traits::optimise_mtu(bitrate).unwrap_or(TCP_HW_MTU),
+        mtu,
         online,
         rxb: Some(shared_rxb),
         txb: Some(shared_txb),
-        inspection: None,
+        inspection: Some(InterfaceInspectionSource::identified(identity)),
         tx,
         read_task,
     }
@@ -599,17 +787,13 @@ pub async fn spawn_tcp_server(
 ) -> Result<InterfaceHandle, crate::traits::InterfaceError> {
     let transport_tx = InterfaceTransportSender::new(id, transport_tx);
     let owner = transport_tx.owner();
-    let addr = match config.device.as_deref() {
-        Some(device) => {
-            let ip = address_for_device(device, config.prefer_ipv6).ok_or_else(|| {
-                crate::traits::InterfaceError::SendFailed(format!(
-                    "no usable address on device '{device}'"
-                ))
-            })?;
-            std::net::SocketAddr::new(ip, config.listen_port).to_string()
-        }
-        None => format!("{}:{}", config.listen_ip, config.listen_port),
-    };
+    let addr = resolve_bind_address(
+        config.listen_ip.as_deref(),
+        config.device.as_deref(),
+        config.listen_port,
+        config.prefer_ipv6,
+    )
+    .await?;
     let listener = TcpListener::bind(&addr).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(name = %config.name, addr = %local_addr, "TCP server listening");
@@ -622,22 +806,58 @@ pub async fn spawn_tcp_server(
 
     // Server handle tx is unused; only accepted connections send.
     let (tx, _rx) = mpsc::channel::<Bytes>(1);
+    let parent_rxb = Arc::new(AtomicU64::new(0));
+    let parent_txb = Arc::new(AtomicU64::new(0));
+    let task_parent_counters = (parent_rxb.clone(), parent_txb.clone());
+    let clients = Arc::new(AtomicU64::new(0));
+    let task_clients = clients.clone();
+    let server_identity = InterfaceIdentity::new(
+        python_address_name(
+            "TCPServerInterface",
+            &config.name,
+            &local_addr.ip().to_string(),
+            config.listen_port,
+        ),
+        &config.name,
+        "TCPServerInterface",
+    );
 
     let read_task = tokio::spawn(async move {
+        // A child copies its parent's registration (IFAC, ingress control), so accept once it exists.
+        if !transport_tx.ready().await {
+            online2.store(false, Ordering::SeqCst);
+            return;
+        }
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
                     let client_id = id_gen.fetch_add(1, Ordering::SeqCst);
                     let client_name = format!("{}/client_{}", config.name, client_id);
                     tracing::info!(name = %client_name, peer = %peer, "accepted TCP connection");
+                    let spawned_name = format!("Client on {}", config.name);
+                    let identity = InterfaceIdentity::new(
+                        python_address_name(
+                            "TCPInterface",
+                            &spawned_name,
+                            &peer.ip().to_string(),
+                            peer.port(),
+                        ),
+                        spawned_name,
+                        "TCPClientInterface",
+                    );
                     let handle = spawn_tcp_accepted(
                         stream,
                         client_id,
                         id,
+                        task_parent_counters.clone(),
+                        ClientCountGuard::new(task_clients.clone()),
+                        identity,
                         client_name,
                         transport_tx.actor_sender(),
                         kiss_framing,
+                        config.i2p_tunneled,
                         mode,
+                        (config.bitrate, config.ifac_size),
                     )
                     .await;
                     if handoff_accepted_interface(&handle_tx, handle)
@@ -657,17 +877,11 @@ pub async fn spawn_tcp_server(
         online2.store(false, Ordering::SeqCst);
     });
 
-    let bitrate: u64 = 10_000_000;
+    let (mtu, packet_capacity) = hardware_capacity(config.bitrate, None, config.ifac_size);
     Ok(InterfaceHandle {
         id,
         owner,
-        packet_capacity: InterfacePacketCapacity::new(
-            crate::traits::optimise_mtu(bitrate)
-                .unwrap_or(TCP_HW_MTU)
-                .min(262144),
-            262144,
-            crate::traits::optimise_mtu(bitrate).is_some(),
-        ),
+        packet_capacity,
         parent_id: None,
         name,
         mode,
@@ -677,12 +891,18 @@ pub async fn spawn_tcp_server(
             forward: false,
             repeat: false,
         },
-        bitrate,
-        mtu: crate::traits::optimise_mtu(bitrate).unwrap_or(TCP_HW_MTU),
+        bitrate: config.bitrate,
+        mtu,
         online,
-        rxb: Some(Arc::new(AtomicU64::new(0))),
-        txb: Some(Arc::new(AtomicU64::new(0))),
-        inspection: None,
+        rxb: Some(parent_rxb),
+        txb: Some(parent_txb),
+        inspection: Some(
+            InterfaceInspectionSource::new(move || InterfaceInspectionSnapshot {
+                active_clients: Some(clients.load(Ordering::Relaxed)),
+                ..InterfaceInspectionSnapshot::default()
+            })
+            .with_identity(server_identity),
+        ),
         tx,
         read_task,
     })
@@ -766,8 +986,10 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 let idle = get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE);
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
+                assert_eq!(idle, _expected[0]);
+                // Darwin sets only the idle time, as upstream's set_timeouts_osx does.
+                #[cfg(target_os = "linux")]
                 {
-                    assert_eq!(idle, _expected[0]);
                     assert_eq!(
                         get_opt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
                         _expected[1]
@@ -786,11 +1008,10 @@ mod tests {
         }
     }
 
-    /// T1-11: exhausting max_reconnect_tries before the FIRST successful
-    /// connect must send DeregisterInterface, same as the post-connect path —
-    /// otherwise the actor keeps a zombie entry forever.
+    /// Python's initiator teardown keeps the interface registered and
+    /// offline after the retry budget is spent (TCPInterface.py).
     #[tokio::test]
-    async fn test_initial_connect_give_up_sends_deregister() {
+    async fn give_up_keeps_interface_registered_and_offline() {
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(8);
 
         // Bind-then-drop: the port refuses connections immediately.
@@ -799,20 +1020,25 @@ mod tests {
         drop(listener);
 
         let mut config = TcpClientConfig::new("tcp-giveup", &addr.ip().to_string(), addr.port());
-        config.max_reconnect_tries = Some(1);
-        config.connect_timeout_secs = 2;
+        config.max_reconnect_tries = Some(0);
 
         let handle = spawn_tcp_client(config, 77, transport_tx).await.unwrap();
         handle.owner.mark_registered();
 
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(10), transport_rx.recv())
+        // One attempt, one RECONNECT_WAIT, then teardown.
+        let early = tokio::time::timeout(
+            std::time::Duration::from_secs(RECONNECT_WAIT + 3),
+            transport_rx.recv(),
+        )
+        .await;
+        assert!(early.is_err(), "no message expected, got {early:?}");
+        assert!(!handle.read_task.is_finished());
+        assert!(!handle.online.load(Ordering::SeqCst));
+        handle
+            .tx
+            .send(Bytes::from_static(b"dropped"))
             .await
-            .expect("expected DeregisterInterface before timeout")
-            .expect("transport channel closed");
-        match crate::traits::test_event_for_handle(msg, &handle) {
-            TransportMessage::DeregisterInterface { id } => assert_eq!(id, 77),
-            other => panic!("expected DeregisterInterface, got {other:?}"),
-        }
+            .unwrap();
         handle.read_task.abort();
     }
 
@@ -841,6 +1067,37 @@ mod tests {
         assert_eq!(state.tx_bytes.load(Ordering::Relaxed), 200);
         assert_eq!(state.rx_packets.load(Ordering::Relaxed), 1);
         assert_eq!(state.tx_packets.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn server_accepts_children_only_after_parent_registration() {
+        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
+        let (handle_tx, mut handle_rx) = mpsc::channel::<InterfaceHandle>(8);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let server = spawn_tcp_server(
+            TcpServerConfig::new("gated-server", "127.0.0.1", port),
+            700,
+            Arc::new(AtomicU64::new(701)),
+            transport_tx,
+            handle_tx,
+        )
+        .await
+        .unwrap();
+        let _peer = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), handle_rx.recv())
+                .await
+                .is_err(),
+            "a child must not be handed off before its parent is registered"
+        );
+        server.owner.mark_registered();
+        let child = tokio::time::timeout(std::time::Duration::from_secs(3), handle_rx.recv())
+            .await
+            .expect("child after parent registration")
+            .unwrap();
+        assert_eq!(child.parent_id, Some(700));
     }
 
     /// TCP loopback: spawn server + client on localhost:0, roundtrip a packet.
@@ -878,6 +1135,8 @@ mod tests {
             max_reconnect_tries: Some(1),
             mode: InterfaceMode::Full,
             fixed_mtu: None,
+            bitrate: BITRATE_GUESS,
+            ifac_size: DEFAULT_IFAC_SIZE,
             tunnel_identity: None,
         };
         let client_handle = spawn_tcp_client(client_cfg, 1, transport_tx.clone())
@@ -892,8 +1151,8 @@ mod tests {
 
         assert_ne!(accepted.owner, server_handle.owner);
         assert_ne!(accepted.owner, client_handle.owner);
-        assert_eq!(accepted.packet_capacity.max_wire_packet_bytes, 262144);
-        let payload = Bytes::from_static(b"hello from client");
+        assert_eq!(accepted.packet_capacity.max_wire_packet_bytes, 16384 + 16);
+        let payload = Bytes::from_static(b"hello from client packet payload");
         client_handle.tx.send(payload.clone()).await.unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), transport_rx.recv())
@@ -916,7 +1175,7 @@ mod tests {
             other => panic!("unexpected message: {:?}", other),
         }
 
-        let reply = Bytes::from_static(b"hello from server");
+        let reply = Bytes::from_static(b"hello from server packet payload");
         accepted.tx.send(reply.clone()).await.unwrap();
 
         let msg2 = tokio::time::timeout(std::time::Duration::from_secs(3), transport_rx.recv())
@@ -960,35 +1219,6 @@ mod tests {
         assert_eq!(all_frames[1], data2);
     }
 
-    /// TCP reconnection: client retries after connection failure.
-    #[tokio::test]
-    async fn test_tcp_client_reconnection_max_tries() {
-        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
-
-        // Port 1 is closed, forcing every connect to fail.
-        let config = TcpClientConfig {
-            name: "reconnect-test".into(),
-            target_host: "127.0.0.1".into(),
-            target_port: 1,
-            kiss_framing: false,
-            i2p_tunneled: false,
-            connect_timeout_secs: 1,
-            max_reconnect_tries: Some(2),
-            mode: InterfaceMode::Full,
-            fixed_mtu: None,
-            tunnel_identity: None,
-        };
-
-        let handle = spawn_tcp_client(config, 99, transport_tx).await.unwrap();
-        handle.owner.mark_registered();
-
-        // Two failed tries with 5s waits each; 20s headroom.
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(20), handle.read_task).await;
-
-        assert!(result.is_ok(), "task should have finished within timeout");
-    }
-
     /// Server's per-client read_task must DeregisterInterface on EOF
     /// so transport stops targeting the dead tx channel.
     #[tokio::test]
@@ -1022,6 +1252,8 @@ mod tests {
             max_reconnect_tries: Some(1),
             mode: InterfaceMode::Full,
             fixed_mtu: None,
+            bitrate: BITRATE_GUESS,
+            ifac_size: DEFAULT_IFAC_SIZE,
             tunnel_identity: None,
         };
         let client_handle = spawn_tcp_client(client_cfg, 321, transport_tx.clone())

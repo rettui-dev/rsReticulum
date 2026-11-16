@@ -36,6 +36,22 @@ pub const LINK_TIMEOUT: f64 = 900.0;
 /// for that Link; transport never falls back to another interface.
 pub const LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY: usize = 256;
 
+/// Never-used path linger on a transport node (Transport.py).
+pub const UNUSED_PATH_LINGER: f64 = 60.0 * 60.0 * 1.75;
+
+/// Never-used path linger on a leaf or shared-instance client (Transport.py).
+pub const UNUSED_PATH_LINGER_LEAF: f64 = 60.0 * 12.0;
+
+/// Never-used paths kept by the pool cull (Transport.py).
+pub const PATH_POOL_UNUSED_TARGET: usize = 2048;
+
+/// Interfaces below this bitrate linger never-used paths longer (Transport.py).
+pub const PATH_SLOW_BITRATE: u64 = 25_000;
+pub const PATH_SLOW_LINGER_FACTOR: f64 = 10.0;
+
+/// Interval between never-used pool checks (Transport.py).
+pub(crate) const PATH_POOL_CHECK_INTERVAL: f64 = 5.0 * 60.0;
+
 /// Reverse table entry timeout (8 minutes).
 pub const REVERSE_TIMEOUT: u64 = 480;
 
@@ -45,6 +61,13 @@ pub const MAX_RECEIPTS: usize = 1024;
 
 /// Rate timestamps per destination.
 pub const MAX_RATE_TIMESTAMPS: usize = 16;
+
+/// Default announce rate table retention (seconds); raised to the largest
+/// interface `announce_rate_target` on registration.
+pub const RATE_TABLE_RETAIN: f64 = 3600.0;
+
+/// Announce rate table cull interval (seconds).
+pub(crate) const RATE_TABLE_CULL_INTERVAL: f64 = 5.0;
 
 /// Random blobs saved to disk per destination.
 pub const PERSIST_RANDOM_BLOBS: usize = 32;
@@ -59,8 +82,12 @@ pub const LOCAL_REBROADCASTS_MAX: u32 = 2;
 /// slow-media return budget can extend the actual admission deadline.
 pub const PATH_REQUEST_TIMEOUT: f64 = 15.0;
 
-/// Duplicate inbound path request tag retention (seconds).
-pub const PATH_REQUEST_GATE_TIMEOUT: f64 = 120.0;
+/// Retention of outbound path request markers (seconds).
+pub const PATH_REQUEST_GATE_TIMEOUT: f64 = 45.0;
+
+/// Deadline for path request and cached path response driver admission
+/// retries (seconds). Rust-internal; upstream has no admission queue.
+pub(crate) const PR_ADMISSION_DEADLINE: f64 = 120.0;
 
 /// Maximum queued automatic discovery path requests after failed link setup.
 pub const MAX_QUEUED_DISCOVERY_PRS: usize = 32;
@@ -79,9 +106,9 @@ pub const PATH_REQUEST_RG: f64 = 1.5;
 /// requests. Explicit caller requests have their own admission rules.
 pub const PATH_REQUEST_MI: f64 = 20.0;
 
-/// Default two-generation duplicate-packet hash capacity used by normal
-/// insertion. Restoring saved generations does not enforce this bound.
-pub const HASHLIST_MAXSIZE: usize = 2_000_000;
+/// Duplicate-packet hashlist capacity; the job loop rotates generations once
+/// the current one holds more than half of it.
+pub const HASHLIST_MAXSIZE: usize = 1_000_000;
 
 /// Job loop period (250ms).
 pub const JOB_INTERVAL_MS: u64 = 250;
@@ -103,13 +130,9 @@ pub const STATE_SAVE_INTERVAL_SECS: f64 = 300.0;
 /// are eligible for announce-metadata cleanup.
 pub const UNUSED_DESTINATION_LINGER: f64 = 360.0;
 
-/// Discovery path-request tag count ceiling applied during maintenance, in
-/// addition to time-based expiry. It is not an insertion-time hard bound.
-pub const MAX_DISCOVERY_PR_TAGS: usize = 32_000;
-
-/// Traffic-rate sampling interval, in seconds. Despite the name, transport
-/// link-table culling uses `TABLES_CULL_INTERVAL`.
-pub const LINKS_CHECK_INTERVAL: f64 = 1.0;
+/// Path request tag count above which maintenance rotates the current tag
+/// generation into the previous one. Tags have no time expiry.
+pub const MAX_DISCOVERY_PR_TAGS: usize = 16_000;
 
 /// Receipt timeout and count-limit check interval, in seconds.
 pub const RECEIPTS_CHECK_INTERVAL: f64 = 1.0;
@@ -121,19 +144,35 @@ pub const ANNOUNCES_CHECK_INTERVAL: f64 = 1.0;
 /// actor does not use this constant to schedule cleanup.
 pub const PENDING_PRS_CHECK_INTERVAL: f64 = 30.0;
 
-/// In-memory hash rotation and announce-metadata cleanup interval, in seconds
-/// (5 minutes), after the interface-startup grace period has completed.
+/// Cache cleaning interval, in seconds (5 minutes). The transport actor does
+/// not use it; packet hashlist rotation is count-based.
 pub const CACHE_CLEAN_INTERVAL: f64 = 300.0;
 
-/// On-disk announce cache sweep interval, in seconds (15 minutes). Scheduling
-/// does not require the interface-startup grace period; it requires storage,
-/// non-client ownership and no sweep already in flight.
-pub const ANNOUNCE_CACHE_SWEEP_INTERVAL: f64 = 900.0;
+/// On-disk announce cache sweep interval, in seconds (5 minutes, Python
+/// `cache_clean_interval`). The first sweep runs one interval after a
+/// 60-second deferral from storage init. Scheduling requires storage,
+/// non-client ownership and no clean already in flight.
+pub const ANNOUNCE_CACHE_SWEEP_INTERVAL: f64 = 300.0;
 
-/// Minimum age in seconds before an unreferenced announce-cache file is
-/// eligible for removal. This grace reduces races with a keep-set snapshot;
-/// it is not a transaction between cache writers and the sweep.
-pub const ANNOUNCE_CACHE_SWEEP_GRACE_SECS: u64 = 300;
+/// Deferral added to the first announce-cache sweep after storage init
+/// (Python `cache_last_cleaned = time.time() + 60`).
+pub(crate) const ANNOUNCE_CACHE_SWEEP_DEFER: f64 = 60.0;
+/// Seconds between announce-cache flushes to the store (Python `ac_flush_interval`).
+pub(crate) const ANNOUNCE_CACHE_FLUSH_INTERVAL: f64 = 15.0;
+/// Pending announces that force a flush (Python `announce_cache_max_pending`).
+pub(crate) const ANNOUNCE_CACHE_MAX_PENDING: usize = 10_000;
+
+/// Interval in seconds between known-destination cleaning passes, the first
+/// one interval after the actor starts (Python `known_destinations_interval`).
+pub(crate) const KNOWN_DESTINATIONS_INTERVAL: f64 = 300.0;
+
+/// Interval in seconds between flushes of changed known-destination metadata
+/// (Python `kd_flush_interval`).
+pub(crate) const KD_FLUSH_INTERVAL: f64 = 10.0;
+
+/// Minimum spacing in seconds between a full persist and one requested by a
+/// local client disconnecting (Python `GRACIOUS_PERSIST_INTERVAL`).
+pub const GRACIOUS_PERSIST_INTERVAL: f64 = 300.0;
 
 /// Routing-table and link-table culling interval, in seconds.
 pub const TABLES_CULL_INTERVAL: f64 = 5.0;
@@ -186,8 +225,8 @@ pub const PR_FREQ_DECAY: f64 = 1.0 / PR_MINFREQ_HZ;
 /// Minimum samples required before frequency is considered defined.
 pub const IC_DEQUE_MIN_SAMPLE: usize = 2;
 
-/// Minimum samples required for burst state clearing / egress PR limiting.
-pub const IC_BURST_MIN_SAMPLES: usize = 6;
+/// Minimum outgoing path-request samples before egress limiting applies.
+pub const EC_BURST_MIN_SAMPLES: usize = 2;
 
 /// Duration interface is treated as "new" (seconds).
 pub const IC_NEW_TIME: f64 = 7200.0;
@@ -229,11 +268,15 @@ pub const ANNOUNCE_QUEUE_INTERVAL: f64 = 1.0;
 /// Maximum number of packet-metric cache entries retained by the actor.
 pub const LOCAL_CLIENT_CACHE_MAXSIZE: usize = 512;
 
-/// Maximum lifetime for queued announces (24 hours, in seconds).
-pub const QUEUED_ANNOUNCE_LIFE: f64 = 86_400.0;
+/// Maximum lifetime for queued announces (3 hours, in seconds).
+pub const QUEUED_ANNOUNCE_LIFE: f64 = 10_800.0;
 
 /// Maximum number of queued announces per interface.
-pub const MAX_QUEUED_ANNOUNCES: usize = 16_384;
+pub const MAX_QUEUED_ANNOUNCES: usize = 4096;
+
+/// Queued announces one interface may discard unsent in one drain pass, on
+/// the way to the one it sends; bounds actor work.
+pub(crate) const MAX_ANNOUNCE_DRAIN_PER_TICK: usize = 256;
 
 /// Grace period in seconds after the first interface registration before
 /// startup-gated in-memory cache cleanup becomes eligible.

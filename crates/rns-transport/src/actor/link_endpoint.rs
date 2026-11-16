@@ -25,6 +25,14 @@ impl TransportActor {
             return LinkEndpointBindResult::InterfaceUnavailable;
         }
 
+        // Link.py: an initiator binds once the proof validated.
+        if binding.role == crate::messages::LinkEndpointRole::Initiator
+            && let Some((destination, _)) = self
+                .pending_local_link_destinations
+                .remove(&binding.link_id)
+        {
+            self.mark_path_responsive(&destination);
+        }
         self.link_endpoints.insert(
             key,
             LinkEndpointEntry {
@@ -254,11 +262,10 @@ impl TransportActor {
         interface_id: InterfaceId,
         request: crate::messages::OutboundRequest,
     ) -> Option<Bytes> {
-        // The packet-count FIFO is also a hard byte bound because every
-        // admitted packet must fit Reticulum's wire MTU. Do not let a caller
-        // smuggle an arbitrarily large allocation into an established-Link
-        // queue through the raw transport API.
-        if request.raw.len() > rns_wire::constants::MTU
+        // The packet-count FIFO is also a hard byte bound: every admitted
+        // packet must fit the negotiated Link MTU's signalling field and the
+        // bound interface's capacity.
+        if request.raw.len() > rns_wire::link_signalling::MAX_SIGNALLED_LINK_MTU as usize
             || (interface_id != LOCAL_LINK_INITIATOR_INTERFACE
                 && interface_id != LOCAL_LINK_RESPONDER_INTERFACE
                 && !self
@@ -278,9 +285,13 @@ impl TransportActor {
             return None;
         }
 
-        self.traffic.record_tx(0, request.raw.len() as u64);
         let packet_hash = rns_wire::hash::packet_hash(&request.raw, header.flags.header_type);
         self.packet_hashlist.insert(packet_hash);
+        if header.flags.packet_type == rns_wire::flags::PacketType::Proof
+            && header.context == rns_wire::context::PacketContext::ResourcePrf
+        {
+            self.cache_proof(packet_hash, request.raw.clone());
+        }
 
         if interface_id != LOCAL_LINK_INITIATOR_INTERFACE
             && interface_id != LOCAL_LINK_RESPONDER_INTERFACE
@@ -481,13 +492,29 @@ impl TransportActor {
             metrics: PacketMetrics::default(),
         };
         match target.try_send(event) {
-            Ok(()) => {
-                self.traffic.record_rx(0, raw.len() as u64);
-                InterfaceSendOutcome::Sent
-            }
+            Ok(()) => InterfaceSendOutcome::Sent,
             Err(mpsc::error::TrySendError::Full(_)) => InterfaceSendOutcome::Full,
             Err(mpsc::error::TrySendError::Closed(_)) => InterfaceSendOutcome::Closed,
         }
+    }
+
+    /// True for a Link DATA packet whose established endpoint is bound to
+    /// another interface.
+    pub(super) fn link_packet_on_unbound_interface(
+        &self,
+        header: &rns_wire::header::PacketHeader,
+        interface_id: InterfaceId,
+    ) -> bool {
+        use crate::messages::LinkEndpointRole;
+        if header.flags.destination_type != rns_wire::flags::DestinationType::Link {
+            return false;
+        }
+        let mut bound = [LinkEndpointRole::Initiator, LinkEndpointRole::Responder]
+            .into_iter()
+            .filter_map(|role| self.link_endpoints.get(&(header.destination_hash, role)))
+            .map(|entry| entry.binding.interface_id)
+            .peekable();
+        bound.peek().is_some() && bound.all(|id| id != interface_id)
     }
 
     fn link_endpoint_interface_available(

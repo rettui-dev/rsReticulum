@@ -7,11 +7,13 @@
 //! queue can stall the actor, including its protocol timers and close handling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rns_crypto::ed25519::Ed25519PublicKey;
+use rns_identity::destination::ProofStrategy;
 use rns_identity::identity::Identity;
 use rns_link::link::{CloseReason, Link, LinkAction, LinkPhyStats, LinkState};
 use rns_protocol::channel::{
@@ -19,9 +21,9 @@ use rns_protocol::channel::{
 };
 use rns_protocol::channel_message::{ChannelMessageError, MessageBase};
 use rns_protocol::resource::{
-    CancelType, HASHMAP_IS_EXHAUSTED, InboundTransfer, MAPHASH_LEN, MAX_SEGMENTS,
-    MultiSegmentInbound, OutboundTransfer, RANDOM_HASH_SIZE, TransferAction, get_map_hash,
-    parse_hashmap_update,
+    CancelType, DEFAULT_INBOUND_REASSEMBLY_LIMIT, HASHMAP_IS_EXHAUSTED, InboundTransfer,
+    MAPHASH_LEN, MultiSegmentInbound, OutboundTransfer, RANDOM_HASH_SIZE, TransferAction,
+    get_map_hash, parse_hashmap_update,
 };
 use rns_protocol::resource_adv::ResourceAdvertisement;
 use rns_transport::link_messages::{DestinationEvent, PacketMetrics};
@@ -35,13 +37,13 @@ use crate::resource_source::{
     PreparedResourceSegment, PreparedResourceSource, ResourceOptions, ResourceSource,
     ResourceSourceError,
 };
+use crate::resource_spool::{ResourceSpool, spool_dir};
 
 const COMMAND_BUFFER: usize = 64;
 const EVENT_BUFFER: usize = 256;
 const MAX_PENDING_REQUESTS: usize = 64;
 const MAX_QUEUED_RESOURCES: usize = 8;
 const MAX_PENDING_RESOURCE_OFFERS: usize = 8;
-const RESOURCE_OFFER_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOURCE_REJECTION_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -62,6 +64,19 @@ pub struct LinkSessionConfig {
     pub client_label: String,
     pub identify: bool,
     pub track_phy_stats: bool,
+    /// Proof policy for inbound plain Link data. An initiator's Link destination
+    /// is an OUT destination, which Python leaves at `PROVE_NONE`; `ProveApp`
+    /// has no callback here and proves nothing.
+    pub proof_strategy: ProofStrategy,
+    /// Where file responses and Resources accepted to a file are written by
+    /// default, as Reticulum.resourcepath; the system temp dir when unset.
+    pub resource_dir: Option<PathBuf>,
+    /// Largest advertised total size of an inbound Resource the session
+    /// reassembles in memory; `None` reassembles any size. Spooled responses
+    /// and Resources accepted with
+    /// [`LinkSessionResourceOffer::accept_to_file`] are not bounded by it. See
+    /// [`DEFAULT_INBOUND_REASSEMBLY_LIMIT`].
+    pub inbound_reassembly_limit: Option<usize>,
 }
 
 impl LinkSessionConfig {
@@ -78,6 +93,9 @@ impl LinkSessionConfig {
             client_label: client_label.into(),
             identify: true,
             track_phy_stats: false,
+            proof_strategy: ProofStrategy::ProveNone,
+            resource_dir: None,
+            inbound_reassembly_limit: Some(DEFAULT_INBOUND_REASSEMBLY_LIMIT),
         }
     }
 }
@@ -141,13 +159,47 @@ pub struct LinkSessionPacketReceipt {
     pub packet_hash: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LinkSessionResponse {
     pub request_id: [u8; 16],
+    /// Byte view of the response: binary and string contents as-is, any other
+    /// value re-encoded as MessagePack. For a file response, the file bytes,
+    /// unless they were spooled to `file`.
     pub data: Vec<u8>,
-    /// Metadata attached to a file-style Resource response.
+    /// The response value as sent, e.g. `Value::Binary` for Python `bytes`.
+    /// `Value::Nil` for a file response.
+    pub value: rmpv::Value,
+    /// Packed metadata of a file response; `None` for ordinary responses.
     pub metadata: Option<Vec<u8>>,
+    /// Spooled response data: always for a file response (one with
+    /// metadata), and for other Resource responses when
+    /// [`RequestOptions::spool_dir`] is set. The caller owns and removes it.
+    pub file: Option<PathBuf>,
     pub response_time: Duration,
+    /// RequestReceipt.response_size: the advertised response data size.
+    pub response_size: Option<u64>,
+    /// RequestReceipt.response_transfer_size: bytes on the wire.
+    pub response_transfer_size: Option<u64>,
+    /// RequestReceipt.started_at: request sent, or request Resource delivered.
+    pub started_at: Option<Instant>,
+    /// RequestReceipt.response_concluded_at.
+    pub response_concluded_at: Option<Instant>,
+}
+
+/// Options for [`LinkSessionHandle::request_with_options`], as the optional
+/// arguments of Link.request.
+#[derive(Debug, Clone, Default)]
+pub struct RequestOptions {
+    /// `None` selects the Link's RTT-based response timeout.
+    pub timeout: Option<Duration>,
+    /// Larger responses are rejected and fail the request.
+    pub max_response_size: Option<usize>,
+    /// Receives response Resource progress in `[0.0, 1.0]`.
+    pub progress: Option<watch::Sender<f64>>,
+    /// Directory for spooled responses. File responses are always spooled,
+    /// by default to the system temporary directory; with this set, other
+    /// Resource responses are spooled too instead of held in memory.
+    pub spool_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,7 +223,10 @@ pub enum LinkSessionResourceDirection {
 /// segment. This does not attest to remote file writes or durable storage.
 pub struct LinkSessionResourceReceipt {
     pub link_id: [u8; 16],
+    /// Logical hash: Python's `original_hash`.
     pub resource_id: [u8; 32],
+    /// Hash of the final segment: Python's `get_hash()` in the concluded callback.
+    pub last_segment_hash: [u8; 32],
     pub data_size: usize,
     pub total_segments: usize,
 }
@@ -244,6 +299,11 @@ pub struct LinkSessionReceivedResource {
     pub link_id: [u8; 16],
     pub resource_id: [u8; 32],
     pub data: Vec<u8>,
+    /// Set instead of `data` when a request response was spooled to disk or
+    /// the offer was accepted with
+    /// [`LinkSessionResourceOffer::accept_to_file`]. The receiver owns the
+    /// file: move it or remove it.
+    pub file: Option<PathBuf>,
     pub metadata: Option<Vec<u8>>,
     pub total_segments: usize,
     pub request_id: Option<Vec<u8>>,
@@ -253,13 +313,15 @@ pub struct LinkSessionReceivedResource {
 
 /// An inbound Resource advertisement awaiting an application decision.
 ///
-/// The actor keeps up to eight undecided offers. Its periodic timer rejects
-/// undecided offers after 30 seconds; an occupied actor can delay that check.
+/// The actor keeps up to eight undecided offers. Its periodic timer rejects an
+/// undecided offer once a Python sender would have stopped re-advertising a
+/// request Resource; an occupied actor can delay that check.
 /// Dropping an offer leaves this expiry in force and does not accept data.
 /// Acceptance covers the logical transfer and valid follow-up segments.
 /// Response Resources for pending requests are accepted internally, without an
-/// offer. Inspect advertised size before accepting; completed inbound data is
-/// assembled in memory.
+/// offer. Inspect the advertised size before accepting: `accept` assembles the
+/// data in memory, up to the session's in-memory limit, and `accept_to_file`
+/// assembles any size into a file.
 pub struct LinkSessionResourceOffer {
     link_id: [u8; 16],
     resource_id: [u8; 32],
@@ -306,8 +368,32 @@ impl LinkSessionResourceOffer {
         self.is_response
     }
 
+    /// Accept the Resource and receive its data in memory. An offer above
+    /// [`LinkSessionConfig::inbound_reassembly_limit`] is rejected with
+    /// [`LinkSessionResourceError::TooLarge`]; use [`Self::accept_to_file`].
     pub async fn accept(
         self,
+    ) -> Result<LinkSessionInboundResourceHandle, LinkSessionResourceError> {
+        self.accept_with(None).await
+    }
+
+    /// Accept the Resource into a file, whatever its size, as upstream
+    /// assembles every Resource under `Reticulum.resourcepath` (Resource.py).
+    /// The file is written in `dir`, or in the session's resource directory.
+    /// Each verified segment is appended before its proof is sent, so one
+    /// segment at a time is held in memory. `concluded` returns the path in
+    /// [`LinkSessionReceivedResource::file`] with empty `data`; a transfer
+    /// that fails, is cancelled or cannot be written leaves no file behind.
+    pub async fn accept_to_file(
+        self,
+        dir: Option<PathBuf>,
+    ) -> Result<LinkSessionInboundResourceHandle, LinkSessionResourceError> {
+        self.accept_with(Some(dir)).await
+    }
+
+    async fn accept_with(
+        self,
+        file_dir: Option<Option<PathBuf>>,
     ) -> Result<LinkSessionInboundResourceHandle, LinkSessionResourceError> {
         let (progress_tx, progress_rx) = watch::channel(0.0);
         let (conclusion_tx, conclusion_rx) = oneshot::channel();
@@ -316,6 +402,7 @@ impl LinkSessionResourceOffer {
             .send(LinkSessionCommand::Resource(
                 LinkSessionResourceCommand::AcceptInbound {
                     segment_hash: self.segment_hash,
+                    file_dir,
                     progress_tx,
                     conclusion_tx,
                     result_tx,
@@ -355,8 +442,8 @@ impl LinkSessionResourceOffer {
 }
 
 /// Lifecycle handle for an accepted inbound Resource. `concluded` returns the
-/// complete in-memory payload after assembly and local proof admission; the
-/// application still owns processing and persistence. Dropping this handle
+/// complete payload, in memory or as a file, after assembly and local proof
+/// admission; the application still owns processing and persistence. Dropping this handle
 /// does not cancel reception. `cancel` returns whether a live logical transfer
 /// was removed locally, not an acknowledgment from its sender. Progress is a
 /// coalescing estimate; only `concluded` establishes success.
@@ -438,6 +525,8 @@ pub enum LinkSessionResourceError {
     Control(#[from] rns_protocol::resource::ResourceError),
     #[error("resource transfer failed: {0}")]
     Failed(String),
+    #[error("resource of {size} bytes exceeds the {max}-byte limit")]
+    TooLarge { size: u64, max: usize },
     #[error(transparent)]
     Source(#[from] ResourceSourceError),
     #[error("Link session task is no longer running")]
@@ -484,8 +573,12 @@ pub enum LinkSessionError {
     RequestResourceFailed(String),
     #[error("too many Link requests are already pending")]
     TooManyPendingRequests,
+    #[error("response of {size} bytes exceeds the {max}-byte limit")]
+    ResponseRejected { size: u64, max: usize },
     #[error("Link session task is no longer running")]
     SessionClosed,
+    #[error("link request stamp failed: {0}")]
+    StampFailure(#[from] rns_link::stamp::LinkStampError),
 }
 
 enum LinkSessionCommand {
@@ -495,8 +588,8 @@ enum LinkSessionCommand {
     },
     Request {
         path: String,
-        data: Vec<u8>,
-        timeout: Option<Duration>,
+        data: rmpv::Value,
+        options: RequestOptions,
         result_tx: oneshot::Sender<Result<LinkSessionResponse, LinkSessionError>>,
     },
     RequestResourceConcluded {
@@ -543,6 +636,9 @@ enum LinkSessionChannelCommand {
     IsDrained {
         result_tx: oneshot::Sender<Result<bool, LinkSessionChannelError>>,
     },
+    CloseWait {
+        result_tx: oneshot::Sender<Result<(bool, Duration), LinkSessionChannelError>>,
+    },
     Shutdown {
         result_tx: oneshot::Sender<Result<(), LinkSessionChannelError>>,
     },
@@ -562,6 +658,8 @@ enum LinkSessionResourceCommand {
     },
     AcceptInbound {
         segment_hash: [u8; 32],
+        /// `Some` assembles into a file, in the given or the default directory.
+        file_dir: Option<Option<PathBuf>>,
         progress_tx: watch::Sender<f64>,
         conclusion_tx:
             oneshot::Sender<Result<LinkSessionReceivedResource, LinkSessionResourceError>>,
@@ -585,7 +683,80 @@ struct ResourceStartInfo {
 
 struct PendingSessionRequest {
     sent_at: Instant,
+    /// The request timeout, re-applied while a split response waits for its
+    /// next segment.
+    timeout: Duration,
     result_tx: oneshot::Sender<Result<LinkSessionResponse, LinkSessionError>>,
+    max_response_size: Option<usize>,
+    progress_tx: Option<watch::Sender<f64>>,
+    spool_dir: Option<PathBuf>,
+    response_size: Option<u64>,
+    response_transfer_size: Option<u64>,
+    started_at: Option<Instant>,
+}
+
+impl PendingSessionRequest {
+    fn new(
+        result_tx: oneshot::Sender<Result<LinkSessionResponse, LinkSessionError>>,
+        options: RequestOptions,
+        timeout: Duration,
+        sent_as_packet: bool,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            sent_at: now,
+            timeout,
+            result_tx,
+            max_response_size: options.max_response_size,
+            progress_tx: options.progress,
+            spool_dir: options.spool_dir,
+            response_size: None,
+            response_transfer_size: None,
+            started_at: sent_as_packet.then_some(now),
+        }
+    }
+
+    fn add_transfer_size(&mut self, size: usize) {
+        let total = self.response_transfer_size.get_or_insert(0);
+        *total = total.saturating_add(size as u64);
+    }
+
+    fn into_response(
+        self,
+        request_id: [u8; 16],
+        body: ResponseBody,
+    ) -> (
+        oneshot::Sender<Result<LinkSessionResponse, LinkSessionError>>,
+        LinkSessionResponse,
+    ) {
+        let response = LinkSessionResponse {
+            request_id,
+            data: body.data,
+            value: body.value,
+            metadata: body.metadata,
+            file: body.file,
+            response_time: self.sent_at.elapsed(),
+            response_size: self.response_size,
+            response_transfer_size: self.response_transfer_size,
+            started_at: self.started_at,
+            response_concluded_at: Some(Instant::now()),
+        };
+        (self.result_tx, response)
+    }
+}
+
+struct ResponseBody {
+    data: Vec<u8>,
+    value: rmpv::Value,
+    metadata: Option<Vec<u8>>,
+    file: Option<PathBuf>,
+}
+
+/// A response written to disk by a blocking writer, so the actor never
+/// touches the file. Dropping it ends the writer.
+struct ResponseSpool {
+    path: PathBuf,
+    segments: std::sync::mpsc::Sender<Vec<u8>>,
 }
 
 struct SessionOutboundResource {
@@ -627,11 +798,30 @@ struct SessionInboundLogical {
     current_segment: Option<[u8; 32]>,
     reported_bytes: usize,
     reported_progress: f64,
+    spool: Option<ResponseSpool>,
+    /// The file of a Resource accepted to a file. Dropping it unfinished
+    /// removes the partial file.
+    file: Option<ResourceSpool>,
+    /// Payload bytes assembled so far.
+    received_bytes: usize,
+    /// RequestReceipt.max_response_size, enforced on received bytes too.
+    max_bytes: Option<usize>,
+    /// When the last segment completed while more are due.
+    segment_gap_since: Option<Instant>,
+    /// Longest wait for the next segment's advertisement.
+    segment_gap_timeout: Option<Duration>,
+    /// Largest total of payload bytes accepted for this transfer.
+    size_bound: usize,
 }
 
 struct InboundResourceLifecycle {
     progress_tx: watch::Sender<f64>,
     conclusion_tx: oneshot::Sender<Result<LinkSessionReceivedResource, LinkSessionResourceError>>,
+    spool: Option<ResponseSpool>,
+    /// Directory of a Resource accepted to a file.
+    file_dir: Option<PathBuf>,
+    max_bytes: Option<usize>,
+    segment_gap_timeout: Option<Duration>,
 }
 
 struct InboundResourceSinks<'a> {
@@ -673,12 +863,19 @@ struct SessionResources {
     inbound: HashMap<[u8; 32], SessionInboundResource>,
     inbound_logicals: HashMap<[u8; 32], SessionInboundLogical>,
     rejected_inbound: HashMap<[u8; 32], Instant>,
+    resource_dir: Option<PathBuf>,
+    inbound_reassembly_limit: Option<usize>,
+    /// Python `Link.last_resource_window` / `last_resource_eifr`.
+    last_inbound: Option<(usize, Option<f64>)>,
 }
 
 struct SessionActorState {
     packets: HashSet<[u8; 32]>,
     requests: HashMap<[u8; 16], PendingSessionRequest>,
     channel: LinkChannel,
+    /// Python `Link.get_channel()`: set by the first channel command.
+    channel_open: bool,
+    proof_strategy: ProofStrategy,
     resources: SessionResources,
 }
 
@@ -827,6 +1024,12 @@ impl LinkSessionChannelHandle {
             .await
     }
 
+    /// Channel readiness and the Python Buffer close wait, `link.rtt * len(tx_ring)`.
+    pub(crate) async fn close_wait(&self) -> Result<(bool, Duration), LinkSessionChannelError> {
+        self.invoke(|result_tx| LinkSessionChannelCommand::CloseWait { result_tx })
+            .await
+    }
+
     /// Shut down this Channel and discard buffered messages and handlers.
     /// This does not drain delivery or close the containing Link session.
     pub async fn shutdown(&self) -> Result<(), LinkSessionChannelError> {
@@ -839,6 +1042,7 @@ impl LinkSessionChannelHandle {
 pub struct LinkSessionHandle {
     link_id: [u8; 16],
     mdu: usize,
+    rtt: f64,
     command_tx: mpsc::Sender<LinkSessionCommand>,
     phy_stats_rx: watch::Receiver<LinkPhyStats>,
 }
@@ -850,6 +1054,11 @@ impl LinkSessionHandle {
 
     pub fn mdu(&self) -> usize {
         self.mdu
+    }
+
+    /// Round-trip time in seconds measured when the link proof arrived.
+    pub fn rtt(&self) -> f64 {
+        self.rtt
     }
 
     /// Latest physical-layer measurements observed for this Link.
@@ -906,18 +1115,42 @@ impl LinkSessionHandle {
     /// does not bound queueing, transfer or every transport wait. Apply a caller
     /// deadline when needed. Dropping this future does not cancel an admitted
     /// request or its remote work. At most 64 requests may be pending.
+    /// `data` is sent as a byte string (Python `bytes`); use
+    /// [`Self::request_with_options`] to send another MessagePack value.
     pub async fn request(
         &self,
         path: &str,
         data: &[u8],
         timeout: Option<Duration>,
     ) -> Result<LinkSessionResponse, LinkSessionError> {
+        self.request_with_options(
+            path,
+            rmpv::Value::Binary(data.to_vec()),
+            RequestOptions {
+                timeout,
+                ..RequestOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Send a request whose data is packed by type, as Link.request packs
+    /// `data` (`Value::Nil` for none), and wait for its response.
+    ///
+    /// Once a response Resource is accepted the request timeout no longer
+    /// applies; the Resource's own watchdogs end a stalled transfer.
+    pub async fn request_with_options(
+        &self,
+        path: &str,
+        data: rmpv::Value,
+        options: RequestOptions,
+    ) -> Result<LinkSessionResponse, LinkSessionError> {
         let (result_tx, result_rx) = oneshot::channel();
         self.command_tx
             .send(LinkSessionCommand::Request {
                 path: path.to_string(),
-                data: data.to_vec(),
-                timeout,
+                data,
+                options,
                 result_tx,
             })
             .await
@@ -1011,7 +1244,8 @@ impl LinkSession {
     /// the local identity must be able to sign; success is not remote application
     /// authorization of that identity.
     ///
-    /// The establishment timeout bounds request admission and proof waiting.
+    /// The establishment timeout bounds request admission and proof waiting;
+    /// generating a link request stamp is bounded by `lr_stamp_timeout` before it.
     /// Some transport operations and identification delays are outside it; use
     /// an outer timeout for a deadline on the entire call.
     pub async fn connect(
@@ -1019,10 +1253,13 @@ impl LinkSession {
         identity: Identity,
         config: LinkSessionConfig,
     ) -> Result<Self, LinkSessionError> {
+        let (mut link, request_data) =
+            crate::link_stamp::new_initiator(&transport_tx, config.destination_hash, config.hops)
+                .await?;
+        // Python starts the establishment watchdog after stamping (Link.py).
         let deadline = Instant::now()
             .checked_add(config.establishment_timeout)
             .ok_or_else(|| LinkSessionError::HandshakeFailed("unrepresentable timeout".into()))?;
-        let (mut link, request_data) = Link::new_initiator(config.destination_hash, config.hops);
         link.track_phy_stats(config.track_phy_stats);
         let link_id = link.link_id;
         let (delivery_tx, mut delivery_rx) = mpsc::channel::<DestinationEvent>(EVENT_BUFFER);
@@ -1145,11 +1382,18 @@ impl LinkSession {
         let handle = LinkSessionHandle {
             link_id,
             mdu: link.mdu,
+            rtt: link.rtt_secs(),
             command_tx: command_tx.clone(),
             phy_stats_rx,
         };
         tokio::spawn(run_session_actor(
-            (link, channel),
+            (
+                link,
+                channel,
+                config.proof_strategy,
+                config.resource_dir,
+                config.inbound_reassembly_limit,
+            ),
             attached_interface,
             interface_owner,
             delivery_rx,
@@ -1238,7 +1482,13 @@ pub async fn lookup_destination(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session_actor(
-    link_and_channel: (Link, LinkChannel),
+    link_and_channel: (
+        Link,
+        LinkChannel,
+        ProofStrategy,
+        Option<PathBuf>,
+        Option<usize>,
+    ),
     attached_interface: InterfaceId,
     interface_owner: Option<rns_transport::messages::InterfaceOwnerId>,
     mut delivery_rx: mpsc::Receiver<DestinationEvent>,
@@ -1256,13 +1506,20 @@ async fn run_session_actor(
         resource_offer_tx,
         phy_stats_tx,
     } = channels;
-    let (mut link, channel) = link_and_channel;
+    let (mut link, channel, proof_strategy, resource_dir, inbound_reassembly_limit) =
+        link_and_channel;
     let link_id = link.link_id;
     let mut state = SessionActorState {
         packets: HashSet::new(),
         requests: HashMap::new(),
         channel,
-        resources: SessionResources::default(),
+        channel_open: false,
+        proof_strategy,
+        resources: SessionResources {
+            resource_dir,
+            inbound_reassembly_limit,
+            ..SessionResources::default()
+        },
     };
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     let mut endpoint_closing = false;
@@ -1287,13 +1544,16 @@ async fn run_session_actor(
                     Some(LinkSessionCommand::Request {
                         path,
                         data,
-                        timeout,
+                        options,
                         result_tx,
                     }) => {
                         if state.requests.len() >= MAX_PENDING_REQUESTS {
                             let _ = result_tx.send(Err(LinkSessionError::TooManyPendingRequests));
                             continue;
                         }
+                        let timeout = options
+                            .timeout
+                            .unwrap_or_else(|| link.default_request_timeout());
                         match send_link_request(
                             SessionRequestContext {
                                 transport_tx: &transport_tx,
@@ -1305,15 +1565,17 @@ async fn run_session_actor(
                             },
                             &path,
                             &data,
-                            timeout,
+                            Some(timeout),
                         ).await {
-                            Ok(request_id) => {
+                            Ok((request_id, sent_as_packet)) => {
                                 state.requests.insert(
                                     request_id,
-                                    PendingSessionRequest {
-                                        sent_at: Instant::now(),
+                                    PendingSessionRequest::new(
                                         result_tx,
-                                    },
+                                        options,
+                                        timeout,
+                                        sent_as_packet,
+                                    ),
                                 );
                             }
                             Err(error) => {
@@ -1340,12 +1602,25 @@ async fn run_session_actor(
                             );
                         } else {
                             let _ = link.mark_request_resource_sent(&request_id);
+                            if let Some(pending) = state.requests.get_mut(&request_id) {
+                                pending.started_at.get_or_insert_with(Instant::now);
+                            }
                         }
                     }
                     Some(LinkSessionCommand::RequestResourceReceived {
                         request_id,
                         result,
                     }) => {
+                        // Another response Resource for this request may still
+                        // complete it, as response_resource_concluded allows.
+                        if result.is_err()
+                            && state.resources.inbound_logicals.values().any(|logical| {
+                                logical.is_response
+                                    && logical.request_id.as_deref() == Some(request_id.as_slice())
+                            })
+                        {
+                            continue;
+                        }
                         conclude_request_resource_response(
                             &mut link,
                             &mut state.requests,
@@ -1355,6 +1630,7 @@ async fn run_session_actor(
                         );
                     }
                     Some(LinkSessionCommand::Channel(command)) => {
+                        state.channel_open = true;
                         let transport_failed = handle_channel_command(
                             &transport_tx,
                             attached_interface,
@@ -1465,12 +1741,11 @@ async fn run_session_actor(
                 ).await {
                     break LinkSessionCloseReason::TransportUnavailable;
                 }
-                if state.resources.outbound.is_some() || !state.resources.inbound.is_empty() {
-                    // Resource watchdogs own liveness while a transfer is in
-                    // flight, matching the responder Link manager.
-                    link.record_inbound();
-                }
+                let was_active = link.state == LinkState::Active;
                 let action = link.tick();
+                if was_active && link.state == LinkState::Stale {
+                    let _ = event_tx.send(LinkSessionEvent::Stale).await;
+                }
                 reap_concluded_requests(&link, &mut state.requests, &event_tx);
                 match action {
                     LinkAction::SendKeepalive => {
@@ -1482,7 +1757,6 @@ async fn run_session_actor(
                         }
                     }
                     LinkAction::TransitionedToStale => {
-                        let _ = event_tx.send(LinkSessionEvent::Stale).await;
                         if send_keepalive(&transport_tx, attached_interface, &mut link)
                             .await
                             .is_err()
@@ -1506,6 +1780,10 @@ async fn run_session_actor(
         }
     };
 
+    command_rx.close();
+    while let Ok(command) = command_rx.try_recv() {
+        discard_undelivered_spool(&command);
+    }
     state.channel.shutdown();
     fail_pending_requests(&mut state.requests, &event_tx);
     fail_outbound_resources(&mut link, &mut state.resources, &event_tx);
@@ -1583,6 +1861,11 @@ async fn handle_channel_command(
         LinkSessionChannelCommand::IsDrained { result_tx } => {
             let _ = result_tx.send(Ok(channel.is_drained()));
         }
+        LinkSessionChannelCommand::CloseWait { result_tx } => {
+            let wait = link.rtt_secs() * channel.outstanding_count() as f64;
+            let wait = Duration::try_from_secs_f64(wait).unwrap_or(Duration::from_secs(15));
+            let _ = result_tx.send(Ok((channel.is_ready_to_send(), wait)));
+        }
         LinkSessionChannelCommand::Shutdown { result_tx } => {
             channel.shutdown();
             let _ = result_tx.send(Ok(()));
@@ -1619,7 +1902,7 @@ async fn handle_resource_command(
                 return false;
             };
             let rtt = Duration::from_secs_f64(link.rtt_secs().max(0.001));
-            let segment = match source.next_segment(&keys, rtt) {
+            let segment = match source.next_segment(&keys, rtt, link.resource_sdu()) {
                 Ok(Some(segment)) => segment,
                 Ok(None) => {
                     let _ = result_tx.send(Err(LinkSessionResourceError::Failed(
@@ -1734,10 +2017,13 @@ async fn handle_resource_command(
         }
         LinkSessionResourceCommand::AcceptInbound {
             segment_hash,
+            file_dir,
             progress_tx,
             conclusion_tx,
             result_tx,
         } => {
+            let file_dir = file_dir
+                .map(|dir| dir.unwrap_or_else(|| spool_dir(resources.resource_dir.as_deref())));
             let result = accept_inbound_offer(
                 transport_tx,
                 attached_interface,
@@ -1748,6 +2034,10 @@ async fn handle_resource_command(
                 InboundResourceLifecycle {
                     progress_tx,
                     conclusion_tx,
+                    spool: None,
+                    file_dir,
+                    max_bytes: None,
+                    segment_gap_timeout: None,
                 },
             )
             .await;
@@ -1861,6 +2151,7 @@ async fn begin_outbound_resource(
     if !matches!(link.state, LinkState::Active | LinkState::Stale) {
         return Err(LinkSessionResourceError::LinkNotActive);
     }
+    outbound.transfer.advertisement_mdu = link.mdu;
     let action = outbound.transfer.tick();
     if !matches!(action, TransferAction::SendAdvertisement(_)) {
         return Err(LinkSessionResourceError::Failed(
@@ -2020,7 +2311,28 @@ async fn poll_outbound_resource(
             );
             activate_next_queued(transport_tx, attached_interface, link, resources, event_tx).await
         }
-        retry => match send_resource_action(transport_tx, attached_interface, link, retry).await {
+        retry => match send_resource_action(transport_tx, attached_interface, link, retry.clone())
+            .await
+        {
+            Ok(()) if matches!(retry, TransferAction::SendCancel(_, _)) => {
+                let outbound = resources
+                    .outbound
+                    .take()
+                    .expect("watchdog action requires an outbound resource");
+                link.untrack_resource(&outbound.transfer.resource.resource_hash);
+                let reason = outbound
+                    .transfer
+                    .failure_reason()
+                    .unwrap_or("resource transfer failed")
+                    .to_string();
+                conclude_outbound_resource(
+                    outbound,
+                    event_tx,
+                    Err(LinkSessionResourceError::Failed(reason)),
+                );
+                activate_next_queued(transport_tx, attached_interface, link, resources, event_tx)
+                    .await
+            }
             Ok(()) => false,
             Err(error) => {
                 let transport_failed =
@@ -2077,6 +2389,10 @@ async fn send_resource_action(
             rns_wire::flags::PacketType::Data,
         ),
         TransferAction::SendCancel(cancel_type, resource_hash) => {
+            // Resource.cancel() sends ICL/RCL only on an active Link (Resource.py).
+            if link.state != LinkState::Active {
+                return Ok(());
+            }
             let context = match cancel_type {
                 CancelType::Icl => rns_wire::context::PacketContext::ResourceIcl,
                 CancelType::Rcl => rns_wire::context::PacketContext::ResourceRcl,
@@ -2087,6 +2403,18 @@ async fn send_resource_action(
                 true,
                 rns_wire::flags::PacketType::Data,
             )
+        }
+        TransferAction::QueryProofCache(proof_data) => {
+            return transport_tx
+                .send(TransportMessage::CacheRequest {
+                    packet_hash: rns_protocol::resource::resource_proof_packet_hash(
+                        &link.link_id,
+                        &proof_data,
+                    ),
+                    destination_hash: link.link_id,
+                })
+                .await
+                .map_err(|_| LinkSessionResourceError::TransportUnavailable);
         }
         TransferAction::None | TransferAction::Complete | TransferAction::Failed(_) => {
             return Ok(());
@@ -2222,7 +2550,10 @@ async fn handle_outbound_resource_proof(
             .await;
     };
     let rtt = Duration::from_secs_f64(link.rtt_secs().max(0.001));
-    match outbound.source.next_segment(&keys, rtt) {
+    match outbound
+        .source
+        .next_segment(&keys, rtt, link.resource_sdu())
+    {
         Ok(Some(segment)) => {
             outbound.replace_segment(segment);
             match begin_outbound_resource(
@@ -2265,6 +2596,7 @@ async fn handle_outbound_resource_proof(
             let receipt = LinkSessionResourceReceipt {
                 link_id: link.link_id,
                 resource_id: outbound.resource_id,
+                last_segment_hash: outbound.transfer.resource.resource_hash,
                 data_size: outbound.data_size,
                 total_segments: outbound.total_segments,
             };
@@ -2320,7 +2652,6 @@ fn validate_inbound_advertisement(
     advertisement: &ResourceAdvertisement,
 ) -> Result<(), LinkSessionResourceError> {
     if advertisement.total_segments == 0
-        || advertisement.total_segments > MAX_SEGMENTS
         || advertisement.segment_index == 0
         || advertisement.segment_index > advertisement.total_segments
     {
@@ -2338,8 +2669,10 @@ fn validate_inbound_advertisement(
 
 fn inbound_transfer_from_advertisement(
     advertisement: &ResourceAdvertisement,
-    rtt: Duration,
+    link: &Link,
+    previous: Option<(usize, Option<f64>)>,
 ) -> Result<InboundTransfer, LinkSessionResourceError> {
+    let rtt = Duration::from_secs_f64(link.rtt_secs().max(0.001));
     validate_inbound_advertisement(advertisement)?;
     let mut random_hash = [0u8; RANDOM_HASH_SIZE];
     let random = advertisement
@@ -2355,7 +2688,7 @@ fn inbound_transfer_from_advertisement(
     if advertisement.total_segments > 1 && advertisement.segment_index > 1 {
         flags.has_metadata = false;
     }
-    InboundTransfer::from_advertisement(
+    InboundTransfer::from_advertisement_with_link(
         advertisement.num_parts,
         advertisement.transfer_size,
         advertisement.data_size,
@@ -2363,8 +2696,17 @@ fn inbound_transfer_from_advertisement(
         advertisement.resource_hash,
         flags,
         advertisement.get_map_hashes(),
-        rtt,
+        rns_protocol::resource::InboundLinkFacts {
+            rtt,
+            establishment_cost: link.establishment_cost,
+            previous_window: previous.map(|(window, _)| window),
+            previous_eifr: previous.and_then(|(_, eifr)| eifr),
+        },
     )
+    .map(|mut transfer| {
+        transfer.resource.sdu = link.resource_sdu();
+        transfer
+    })
     .map_err(|error| LinkSessionResourceError::InvalidAdvertisement(error.to_string()))
 }
 
@@ -2386,9 +2728,30 @@ async fn accept_inbound_offer(
     if advertisement.segment_index != 1 || resources.inbound_logicals.contains_key(&resource_id) {
         return Err(LinkSessionResourceError::OfferExpired);
     }
+    // Only a file can take a Resource above the in-memory limit.
+    if lifecycle.spool.is_none()
+        && lifecycle.file_dir.is_none()
+        && let Some(max) = resources.inbound_reassembly_limit
+        && advertisement.data_size > max
+    {
+        send_resource_action(
+            transport_tx,
+            attached_interface,
+            link,
+            TransferAction::SendCancel(CancelType::Rcl, segment_hash),
+        )
+        .await?;
+        resources
+            .rejected_inbound
+            .insert(resource_id, Instant::now());
+        return Err(LinkSessionResourceError::TooLarge {
+            size: advertisement.data_size as u64,
+            max,
+        });
+    }
 
-    let rtt = Duration::from_secs_f64(link.rtt_secs().max(0.001));
-    let mut transfer = inbound_transfer_from_advertisement(&advertisement, rtt)?;
+    let mut transfer =
+        inbound_transfer_from_advertisement(&advertisement, link, resources.last_inbound)?;
     let request = match transfer.request_next() {
         TransferAction::SendRequest(request) => request,
         _ => {
@@ -2408,6 +2771,17 @@ async fn accept_inbound_offer(
     let coordinator = (advertisement.total_segments > 1).then(|| {
         MultiSegmentInbound::new(advertisement.total_segments, advertisement.original_hash)
     });
+    let file = lifecycle
+        .file_dir
+        .as_deref()
+        .map(|dir| ResourceSpool::new(dir, &resource_id));
+    let in_memory_limit = match (&lifecycle.spool, &file) {
+        (None, None) => resources.inbound_reassembly_limit,
+        _ => None,
+    };
+    let size_bound = advertisement
+        .data_size
+        .min(in_memory_limit.unwrap_or(usize::MAX));
     resources.inbound_logicals.insert(
         resource_id,
         SessionInboundLogical {
@@ -2422,6 +2796,13 @@ async fn accept_inbound_offer(
             current_segment: Some(segment_hash),
             reported_bytes: 0,
             reported_progress: 0.0,
+            spool: lifecycle.spool,
+            file,
+            received_bytes: 0,
+            max_bytes: lifecycle.max_bytes,
+            segment_gap_since: None,
+            segment_gap_timeout: lifecycle.segment_gap_timeout,
+            size_bound,
         },
     );
     resources.inbound.insert(
@@ -2493,8 +2874,15 @@ fn conclude_inbound_resource(
     let Some(logical) = resources.inbound_logicals.remove(&resource_id) else {
         return;
     };
+    // A failed spool is removed by its writer's owner once the writer ends;
+    // a failed file is removed when `logical` drops.
     let succeeded = result.is_ok();
-    let _ = logical.conclusion_tx.send(result);
+    if let Err(Ok(received)) = logical.conclusion_tx.send(result)
+        && let Some(path) = received.file
+    {
+        // The handle is gone, so nobody else can remove the file.
+        let _ = std::fs::remove_file(path);
+    }
     let _ = event_tx.try_send(LinkSessionEvent::ResourceConcluded {
         resource_id,
         direction: LinkSessionResourceDirection::Inbound,
@@ -2566,9 +2954,17 @@ async fn accept_followup_inbound_segment(
             advertisement.segment_index
         )));
     }
+    if let Some(max) = logical.max_bytes
+        && advertisement.data_size > max
+    {
+        return Err(LinkSessionResourceError::TooLarge {
+            size: advertisement.data_size as u64,
+            max,
+        });
+    }
 
-    let rtt = Duration::from_secs_f64(link.rtt_secs().max(0.001));
-    let mut transfer = inbound_transfer_from_advertisement(&advertisement, rtt)?;
+    let mut transfer =
+        inbound_transfer_from_advertisement(&advertisement, link, resources.last_inbound)?;
     let request = match transfer.request_next() {
         TransferAction::SendRequest(request) => request,
         _ => {
@@ -2596,6 +2992,7 @@ async fn accept_followup_inbound_segment(
     );
     if let Some(logical) = resources.inbound_logicals.get_mut(&resource_id) {
         logical.current_segment = Some(segment_hash);
+        logical.segment_gap_since = None;
     }
     link.track_incoming_resource(segment_hash);
     Ok(())
@@ -2606,7 +3003,7 @@ async fn process_inbound_resource_advertisement(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    pending_requests: &HashMap<[u8; 16], PendingSessionRequest>,
+    pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
     sinks: InboundResourceSinks<'_>,
     encrypted_advertisement: &[u8],
 ) -> bool {
@@ -2630,8 +3027,7 @@ async fn process_inbound_resource_advertisement(
             Err(LinkSessionResourceError::TransportUnavailable)
         );
     }
-    let rtt = Duration::from_secs_f64(link.rtt_secs().max(0.001));
-    if inbound_transfer_from_advertisement(&advertisement, rtt).is_err() {
+    if inbound_transfer_from_advertisement(&advertisement, link, None).is_err() {
         return matches!(
             send_resource_action(
                 transport_tx,
@@ -2667,6 +3063,15 @@ async fn process_inbound_resource_advertisement(
     }
 
     if resources.inbound_logicals.contains_key(&resource_id) {
+        if advertisement.flags.is_response
+            && let Some(pending) = advertisement
+                .request_id
+                .as_deref()
+                .and_then(|id| <[u8; 16]>::try_from(id).ok())
+                .and_then(|id| pending_requests.get_mut(&id))
+        {
+            pending.add_transfer_size(advertisement.transfer_size);
+        }
         return match accept_followup_inbound_segment(
             transport_tx,
             attached_interface,
@@ -2723,6 +3128,93 @@ async fn process_inbound_resource_advertisement(
         {
             return false;
         }
+        let pending = pending_requests
+            .get_mut(&request_id)
+            .expect("pending request checked above");
+        if let Some(max) = pending.max_response_size
+            && advertisement.data_size > max
+        {
+            let size = advertisement.data_size as u64;
+            let transport_failed = matches!(
+                send_resource_action(
+                    transport_tx,
+                    attached_interface,
+                    link,
+                    TransferAction::SendCancel(CancelType::Rcl, segment_hash),
+                )
+                .await,
+                Err(LinkSessionResourceError::TransportUnavailable)
+            );
+            tracing::debug!(size, max, "rejected response with excessive size");
+            fail_session_request(
+                link,
+                pending_requests,
+                sinks.event_tx,
+                request_id,
+                LinkSessionError::ResponseRejected { size, max },
+            );
+            return transport_failed;
+        }
+        if !link.mark_request_receiving(&request_id) {
+            return false;
+        }
+        pending
+            .response_size
+            .get_or_insert(advertisement.data_size as u64);
+        pending.add_transfer_size(advertisement.transfer_size);
+        pending.started_at.get_or_insert_with(Instant::now);
+        let progress_tx = pending
+            .progress_tx
+            .clone()
+            .unwrap_or_else(|| watch::channel(0.0).0);
+        // A file response is handed over as a file, as Resource.assemble does;
+        // other responses are unpacked in memory unless a spool dir is given.
+        let spool = pending
+            .spool_dir
+            .clone()
+            .or_else(|| {
+                advertisement
+                    .flags
+                    .has_metadata
+                    .then(|| spool_dir(resources.resource_dir.as_deref()))
+            })
+            .and_then(|dir| open_response_spool(&dir, &resource_id));
+        let (spool, writer) = match spool {
+            Some((spool, writer)) => (Some(spool), Some(writer)),
+            None => (None, None),
+        };
+        let spool_path = spool.as_ref().map(|spool| spool.path.clone());
+        if spool.is_none()
+            && let Some(max) = resources.inbound_reassembly_limit
+            && advertisement.data_size > max
+        {
+            let size = advertisement.data_size as u64;
+            let transport_failed = matches!(
+                send_resource_action(
+                    transport_tx,
+                    attached_interface,
+                    link,
+                    TransferAction::SendCancel(CancelType::Rcl, segment_hash),
+                )
+                .await,
+                Err(LinkSessionResourceError::TransportUnavailable)
+            );
+            tracing::debug!(
+                size,
+                max,
+                "rejected response above the inbound reassembly limit"
+            );
+            fail_session_request(
+                link,
+                pending_requests,
+                sinks.event_tx,
+                request_id,
+                LinkSessionError::ResponseRejected { size, max },
+            );
+            return transport_failed;
+        }
+        let max_bytes = pending.max_response_size;
+        let segment_gap_timeout = Some(pending.timeout);
 
         resources.pending_inbound.insert(
             segment_hash,
@@ -2731,7 +3223,6 @@ async fn process_inbound_resource_advertisement(
                 offered_at: Instant::now(),
             },
         );
-        let (progress_tx, _progress_rx) = watch::channel(0.0);
         let (conclusion_tx, conclusion_rx) = oneshot::channel();
         let result = accept_inbound_offer(
             transport_tx,
@@ -2743,6 +3234,10 @@ async fn process_inbound_resource_advertisement(
             InboundResourceLifecycle {
                 progress_tx,
                 conclusion_tx,
+                spool,
+                file_dir: None,
+                max_bytes,
+                segment_gap_timeout,
             },
         )
         .await;
@@ -2751,13 +3246,19 @@ async fn process_inbound_resource_advertisement(
             let result = conclusion_rx
                 .await
                 .unwrap_or(Err(LinkSessionResourceError::SessionClosed));
-            let _ = completion_tx
+            let result = finish_response_spool(result, writer, spool_path).await;
+            if let Err(mpsc::error::SendError(command)) = completion_tx
                 .send(LinkSessionCommand::RequestResourceReceived { request_id, result })
-                .await;
+                .await
+            {
+                discard_undelivered_spool(&command);
+            }
         });
         return matches!(result, Err(LinkSessionResourceError::TransportUnavailable));
     }
 
+    // An offer above the in-memory limit still reaches the application,
+    // which can take it as a file.
     if advertisement.segment_index != 1
         || has_pending_logical
         || resources.pending_inbound.len() >= MAX_PENDING_RESOURCE_OFFERS
@@ -2887,19 +3388,37 @@ async fn complete_inbound_segment(
         rns_link::encryption::link_decrypt(&keys, ciphertext)
             .map_err(|_| rns_protocol::resource::ResourceError::DecryptFailed)
     };
-    let (data, proof) = match inbound.transfer.complete(Some(&decrypt)) {
+    let completion = inbound.transfer.complete(Some(&decrypt));
+    // Link.resource_concluded (Link.py).
+    resources.last_inbound = Some((
+        inbound.transfer.resource.window.window,
+        inbound.transfer.eifr,
+    ));
+    link.resource_concluded(
+        inbound.transfer.resource.total_size,
+        inbound.transfer.started_at.elapsed().as_secs_f64(),
+        true,
+    );
+    let (data, proof) = match completion {
         Ok(completed) => completed,
         Err(error) => {
-            let transport_failed = matches!(
-                send_resource_action(
-                    transport_tx,
-                    attached_interface,
-                    link,
-                    TransferAction::SendCancel(CancelType::Rcl, segment_hash),
-                )
-                .await,
-                Err(LinkSessionResourceError::TransportUnavailable)
+            // Only a decompression overflow is rejected and tears the Link
+            // down; a corrupt assembly sends nothing (Resource.py).
+            let reject = matches!(
+                error,
+                rns_protocol::resource::ResourceError::DecompressedTooLarge
             );
+            let transport_failed = reject
+                && matches!(
+                    send_resource_action(
+                        transport_tx,
+                        attached_interface,
+                        link,
+                        TransferAction::SendCancel(CancelType::Rcl, segment_hash),
+                    )
+                    .await,
+                    Err(LinkSessionResourceError::TransportUnavailable)
+                );
             fail_inbound_logical(
                 link,
                 resources,
@@ -2907,10 +3426,71 @@ async fn complete_inbound_segment(
                 resource_id,
                 LinkSessionResourceError::Failed(error.to_string()),
             );
+            if reject {
+                send_local_teardown(transport_tx, attached_interface, link).await;
+                return true;
+            }
             return transport_failed;
         }
     };
     let metadata = inbound.transfer.resource.metadata.clone();
+    let metadata_size = metadata.as_ref().map_or(0, |metadata| 3 + metadata.len());
+    let overflow = resources
+        .inbound_logicals
+        .get(&resource_id)
+        .and_then(|logical| {
+            let received = logical
+                .received_bytes
+                .saturating_add(data.len())
+                .saturating_add(metadata_size);
+            (received > logical.size_bound).then(|| match logical.max_bytes {
+                Some(max) if received > max => LinkSessionResourceError::TooLarge {
+                    size: received as u64,
+                    max,
+                },
+                _ => LinkSessionResourceError::Failed("received more data than advertised".into()),
+            })
+        });
+    if let Some(error) = overflow {
+        let transport_failed = matches!(
+            send_resource_action(
+                transport_tx,
+                attached_interface,
+                link,
+                TransferAction::SendCancel(CancelType::Rcl, segment_hash),
+            )
+            .await,
+            Err(LinkSessionResourceError::TransportUnavailable)
+        );
+        fail_inbound_logical(link, resources, event_tx, resource_id, error);
+        return transport_failed;
+    }
+    // Resource.assemble writes the segment before Resource.prove: a failed
+    // write sends neither a proof nor a cancel, and the Link stays up.
+    let segment_len = data.len();
+    let data = match resources
+        .inbound_logicals
+        .get_mut(&resource_id)
+        .and_then(|logical| logical.file.as_mut())
+    {
+        Some(file) => {
+            if let Err(error) = file.append(&data) {
+                tracing::error!(%error, "could not write received Resource data");
+                fail_inbound_logical(
+                    link,
+                    resources,
+                    event_tx,
+                    resource_id,
+                    LinkSessionResourceError::Failed(format!(
+                        "could not write Resource data: {error}"
+                    )),
+                );
+                return false;
+            }
+            Vec::new()
+        }
+        None => data,
+    };
     if let Err(error) = send_resource_action(
         transport_tx,
         attached_interface,
@@ -2935,7 +3515,36 @@ async fn complete_inbound_segment(
     let mut coordinator_error = None;
     if let Some(logical) = resources.inbound_logicals.get_mut(&resource_id) {
         logical.current_segment = None;
-        if let Some(coordinator) = logical.coordinator.as_mut() {
+        logical.received_bytes = logical
+            .received_bytes
+            .saturating_add(segment_len)
+            .saturating_add(metadata_size);
+        if let Some(max) = logical.max_bytes
+            && logical.received_bytes > max
+        {
+            let size = logical.received_bytes as u64;
+            tracing::debug!(size, max, "rejected response with excessive received size");
+            fail_inbound_logical(
+                link,
+                resources,
+                event_tx,
+                resource_id,
+                LinkSessionResourceError::TooLarge { size, max },
+            );
+            return false;
+        }
+        // A spooled response keeps only segment order in memory.
+        let data = match logical.spool.as_ref() {
+            Some(spool) => {
+                if spool.segments.send(data).is_err() {
+                    coordinator_error = Some("response spool writer stopped".to_string());
+                }
+                Vec::new()
+            }
+            None => data,
+        };
+        if coordinator_error.is_some() {
+        } else if let Some(coordinator) = logical.coordinator.as_mut() {
             if let Err(error) = coordinator.set_segment_data(segment_index, data) {
                 coordinator_error = Some(error.to_string());
             } else {
@@ -2950,6 +3559,8 @@ async fn complete_inbound_segment(
                         }
                         Err(error) => coordinator_error = Some(error.to_string()),
                     }
+                } else {
+                    logical.segment_gap_since = Some(Instant::now());
                 }
             }
         } else {
@@ -2970,13 +3581,18 @@ async fn complete_inbound_segment(
     let Some(data) = complete_data else {
         return false;
     };
-    let Some(logical) = resources.inbound_logicals.get(&resource_id) else {
+    let Some(logical) = resources.inbound_logicals.get_mut(&resource_id) else {
         return false;
+    };
+    let file = match logical.file.take() {
+        Some(file) => Some(file.finish().0),
+        None => logical.spool.as_ref().map(|spool| spool.path.clone()),
     };
     let received = LinkSessionReceivedResource {
         link_id: link.link_id,
         resource_id,
         data,
+        file,
         metadata: complete_metadata,
         total_segments: logical.total_segments,
         request_id: logical.request_id.clone(),
@@ -3079,7 +3695,8 @@ async fn handle_inbound_resource_part(
         TransferAction::None
         | TransferAction::SendAdvertisement(_)
         | TransferAction::SendPart(_, _)
-        | TransferAction::SendProof(_) => {}
+        | TransferAction::SendProof(_)
+        | TransferAction::QueryProofCache(_) => {}
     }
     if complete {
         complete_inbound_segment(
@@ -3144,7 +3761,9 @@ async fn handle_inbound_resource_hmu(
     false
 }
 
-fn handle_inbound_resource_cancel(
+async fn handle_inbound_resource_cancel(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
     event_tx: &mpsc::Sender<LinkSessionEvent>,
@@ -3161,8 +3780,10 @@ fn handle_inbound_resource_cancel(
     let Some(inbound) = resources.inbound.get_mut(&segment) else {
         return;
     };
-    inbound.transfer.handle_cancel();
+    // Link.py runs Resource.cancel(), which answers with RCL.
+    let action = inbound.transfer.cancel();
     let resource_id = inbound.resource_id;
+    let _ = send_resource_action(transport_tx, attached_interface, link, action).await;
     remove_inbound_segments(link, resources, resource_id);
     conclude_inbound_resource(
         resources,
@@ -3170,6 +3791,15 @@ fn handle_inbound_resource_cancel(
         resource_id,
         Err(LinkSessionResourceError::Cancelled),
     );
+}
+
+/// Advertisement lifetime of a Python request Resource: its timeout is the
+/// request timeout, retried `MAX_ADV_RETRIES` times after the first attempt.
+fn resource_offer_timeout(link: &Link) -> Duration {
+    let attempt = link.rtt_secs() * rns_link::constants::TRAFFIC_TIMEOUT_FACTOR
+        + rns_link::constants::RESPONSE_MAX_GRACE_TIME * 1.125
+        + rns_protocol::resource::PROCESSING_GRACE;
+    Duration::from_secs_f64(attempt * (rns_protocol::resource::MAX_ADV_RETRIES + 1) as f64)
 }
 
 async fn poll_inbound_resources(
@@ -3183,11 +3813,12 @@ async fn poll_inbound_resources(
         .rejected_inbound
         .retain(|_, rejected_at| rejected_at.elapsed() < RESOURCE_REJECTION_TTL);
 
+    let offer_timeout = resource_offer_timeout(link);
     let expired_offers: Vec<[u8; 32]> = resources
         .pending_inbound
         .iter()
         .filter_map(|(segment_hash, pending)| {
-            (pending.offered_at.elapsed() >= RESOURCE_OFFER_TIMEOUT).then_some(*segment_hash)
+            (pending.offered_at.elapsed() >= offer_timeout).then_some(*segment_hash)
         })
         .collect();
     for segment_hash in expired_offers {
@@ -3210,6 +3841,26 @@ async fn poll_inbound_resources(
         ) {
             return true;
         }
+    }
+
+    // A sender that stops between segments of a split response: no Resource
+    // watchdog runs then, so the request timeout bounds each gap.
+    let stalled: Vec<[u8; 32]> = resources
+        .inbound_logicals
+        .iter()
+        .filter_map(|(resource_id, logical)| {
+            let since = logical.segment_gap_since?;
+            (since.elapsed() > logical.segment_gap_timeout?).then_some(*resource_id)
+        })
+        .collect();
+    for resource_id in stalled {
+        fail_inbound_logical(
+            link,
+            resources,
+            event_tx,
+            resource_id,
+            LinkSessionResourceError::Failed("next response segment was not advertised".into()),
+        );
     }
 
     let watchdog_actions: Vec<([u8; 32], [u8; 32], TransferAction)> = resources
@@ -3297,7 +3948,7 @@ async fn send_channel_message(
     channel: &mut LinkChannel,
     message: PackedChannelMessage,
 ) -> Result<LinkSessionChannelReceipt, LinkSessionChannelError> {
-    if !matches!(link.state, LinkState::Active | LinkState::Stale) {
+    if link.state != LinkState::Active {
         return Err(LinkSessionChannelError::LinkNotActive);
     }
     let prepared = channel.prepare_send_tracked(&message)?;
@@ -3354,9 +4005,9 @@ async fn resend_timed_out_channel_messages(
 async fn send_link_request(
     context: SessionRequestContext<'_>,
     path: &str,
-    data: &[u8],
+    data: &rmpv::Value,
     timeout: Option<Duration>,
-) -> Result<[u8; 16], LinkSessionError> {
+) -> Result<([u8; 16], bool), LinkSessionError> {
     let SessionRequestContext {
         transport_tx,
         attached_interface,
@@ -3370,7 +4021,7 @@ async fn send_link_request(
     }
     let timeout = timeout.unwrap_or_else(|| link.default_request_timeout());
     let (packed, initial_request_id) = link
-        .prepare_request(path, Some(data), timeout)
+        .prepare_request_value(path, data, timeout)
         .map_err(|_| LinkSessionError::LinkCrypto)?;
 
     if packed.len() > link.mdu {
@@ -3391,8 +4042,8 @@ async fn send_link_request(
             return Err(LinkSessionError::LinkCrypto);
         };
         let rtt = Duration::from_secs_f64(link.rtt_secs().max(0.001));
-        let segment = source
-            .next_segment(&keys, rtt)
+        let mut segment = source
+            .next_segment(&keys, rtt, link.resource_sdu())
             .map_err(|error| {
                 link.fail_pending_request(&initial_request_id);
                 LinkSessionError::RequestResourceFailed(error.to_string())
@@ -3403,6 +4054,8 @@ async fn send_link_request(
                     "request Resource source produced no segment".into(),
                 )
             })?;
+        // Link.request passes its timeout to the request Resource.
+        segment.transfer.advertisement_timeout = Some(timeout);
         let (progress_tx, _progress_rx) = watch::channel(0.0);
         let (conclusion_tx, conclusion_rx) = oneshot::channel();
         let mut outbound =
@@ -3441,7 +4094,7 @@ async fn send_link_request(
                 })
                 .await;
         });
-        return Ok(initial_request_id);
+        return Ok((initial_request_id, false));
     }
 
     let encrypted = match link.encrypt(&packed) {
@@ -3467,7 +4120,7 @@ async fn send_link_request(
         return Err(error);
     }
     link.record_tx(encrypted.len());
-    Ok(request_id)
+    Ok((request_id, true))
 }
 
 fn reap_concluded_requests(
@@ -3510,6 +4163,7 @@ fn conclude_request_resource_response(
     result: Result<LinkSessionReceivedResource, LinkSessionResourceError>,
 ) {
     if !pending_requests.contains_key(&request_id) {
+        remove_spooled_response(&result);
         return;
     }
     let received = match result {
@@ -3521,6 +4175,7 @@ fn conclude_request_resource_response(
             received
         }
         Ok(_) => {
+            remove_spooled_response(&result);
             fail_session_request(
                 link,
                 pending_requests,
@@ -3529,6 +4184,16 @@ fn conclude_request_resource_response(
                 LinkSessionError::RequestResourceFailed(
                     "response Resource metadata did not match the pending request".into(),
                 ),
+            );
+            return;
+        }
+        Err(LinkSessionResourceError::TooLarge { size, max }) => {
+            fail_session_request(
+                link,
+                pending_requests,
+                event_tx,
+                request_id,
+                LinkSessionError::ResponseRejected { size, max },
             );
             return;
         }
@@ -3544,11 +4209,18 @@ fn conclude_request_resource_response(
         }
     };
 
-    let (response_data, metadata) = if received.metadata.is_some() {
-        (received.data, received.metadata)
+    let body = if received.metadata.is_some() {
+        // Link.response_resource_concluded: metadata marks a file response.
+        ResponseBody {
+            data: received.data,
+            value: rmpv::Value::Nil,
+            metadata: received.metadata,
+            file: received.file,
+        }
     } else {
-        let Ok((packed_request_id, response_data)) = Link::parse_response_plaintext(&received.data)
-        else {
+        // A spooled response was read back off the actor.
+        let packed = received.data;
+        let Ok((packed_request_id, value)) = Link::parse_response_value(&packed) else {
             fail_session_request(
                 link,
                 pending_requests,
@@ -3572,10 +4244,71 @@ fn conclude_request_resource_response(
             );
             return;
         }
-        (response_data, None)
+        ResponseBody {
+            data: rns_link::link::value_bytes_view(&value).unwrap_or_default(),
+            value,
+            metadata: None,
+            file: None,
+        }
     };
 
-    if !link.deliver_response_data(&request_id, response_data.clone()) {
+    deliver_session_response(link, pending_requests, event_tx, request_id, body);
+}
+
+/// Link.handle_response for a single-packet response, with the
+/// max_response_size check applied to `len(packb(response)) - 2`.
+fn conclude_packet_response(
+    link: &mut Link,
+    pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
+    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    request_id: [u8; 16],
+    value: rmpv::Value,
+) {
+    let Some(pending) = pending_requests.get_mut(&request_id) else {
+        return;
+    };
+    let mut packed = Vec::new();
+    let _ = rmpv::encode::write_value(&mut packed, &value);
+    let size = packed.len().saturating_sub(2);
+    pending.response_size = Some(size as u64);
+    pending.add_transfer_size(size);
+    if let Some(max) = pending.max_response_size
+        && size > max
+    {
+        tracing::debug!(size, max, "rejected response with excessive size");
+        fail_session_request(
+            link,
+            pending_requests,
+            event_tx,
+            request_id,
+            LinkSessionError::ResponseRejected {
+                size: size as u64,
+                max,
+            },
+        );
+        return;
+    }
+    let body = ResponseBody {
+        data: rns_link::link::value_bytes_view(&value).unwrap_or_default(),
+        value,
+        metadata: None,
+        file: None,
+    };
+    deliver_session_response(link, pending_requests, event_tx, request_id, body);
+}
+
+fn deliver_session_response(
+    link: &mut Link,
+    pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
+    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    request_id: [u8; 16],
+    body: ResponseBody,
+) {
+    // The response goes to the caller directly; the receipt keeps no copy.
+    if !link.deliver_response_data(&request_id, Vec::new()) {
+        if let Some(path) = &body.file {
+            let _ = std::fs::remove_file(path);
+        }
         fail_session_request(
             link,
             pending_requests,
@@ -3586,19 +4319,118 @@ fn conclude_request_resource_response(
         return;
     }
     let Some(pending) = pending_requests.remove(&request_id) else {
+        if let Some(path) = &body.file {
+            let _ = std::fs::remove_file(path);
+        }
         return;
     };
-    let response = LinkSessionResponse {
-        request_id,
-        data: response_data,
-        metadata,
-        response_time: pending.sent_at.elapsed(),
-    };
-    let _ = pending.result_tx.send(Ok(response));
+    if let Some(progress_tx) = &pending.progress_tx {
+        progress_tx.send_replace(1.0);
+    }
+    let (result_tx, response) = pending.into_response(request_id, body);
+    if let Err(Ok(response)) = result_tx.send(Ok(response))
+        && let Some(path) = response.file
+    {
+        // The requester is gone, so nobody else can remove the file.
+        let _ = std::fs::remove_file(path);
+    }
     let _ = event_tx.try_send(LinkSessionEvent::RequestConcluded {
         request_id,
         succeeded: true,
     });
+}
+
+type SpoolWriter = oneshot::Receiver<std::io::Result<()>>;
+
+fn open_response_spool(
+    dir: &std::path::Path,
+    resource_id: &[u8; 32],
+) -> Option<(ResponseSpool, SpoolWriter)> {
+    // The id is chosen by the peer and the directory may be shared: never
+    // reuse or follow an existing entry.
+    let nonce = rns_crypto::random::random_bytes(8);
+    let path = dir.join(format!(
+        "{}-{}",
+        hex::encode(resource_id),
+        hex::encode(nonce)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "response spool unavailable; receiving in memory");
+            return None;
+        }
+    };
+    let (segments, segment_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (written_tx, written) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let mut result = Ok(());
+        for segment in segment_rx {
+            if result.is_ok() {
+                result = file.write_all(&segment);
+            }
+        }
+        let _ = written_tx.send(result);
+    });
+    Some((ResponseSpool { path, segments }, written))
+}
+
+/// Wait for the spool writer, then hand over the file, read a spooled
+/// MessagePack response back into memory, or remove a failed spool. The file
+/// work runs on the blocking pool.
+async fn finish_response_spool(
+    result: Result<LinkSessionReceivedResource, LinkSessionResourceError>,
+    writer: Option<SpoolWriter>,
+    path: Option<PathBuf>,
+) -> Result<LinkSessionReceivedResource, LinkSessionResourceError> {
+    let (Some(writer), Some(path)) = (writer, path) else {
+        return result;
+    };
+    let written = writer
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("response spool writer stopped")));
+    let result = match (result, written) {
+        (Ok(_), Err(error)) => Err(LinkSessionResourceError::Failed(format!(
+            "response spool write failed: {error}"
+        ))),
+        (result, _) => result,
+    };
+    tokio::task::spawn_blocking(move || match result {
+        Ok(mut received) if received.metadata.is_none() => {
+            let read = std::fs::read(&path);
+            let _ = std::fs::remove_file(&path);
+            received.data = read.map_err(|error| {
+                LinkSessionResourceError::Failed(format!("response spool read failed: {error}"))
+            })?;
+            received.file = None;
+            Ok(received)
+        }
+        Ok(received) => Ok(received),
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            Err(error)
+        }
+    })
+    .await
+    .unwrap_or(Err(LinkSessionResourceError::SessionClosed))
+}
+
+fn remove_spooled_response(result: &Result<LinkSessionReceivedResource, LinkSessionResourceError>) {
+    if let Ok(received) = result
+        && let Some(path) = &received.file
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn discard_undelivered_spool(command: &LinkSessionCommand) {
+    if let LinkSessionCommand::RequestResourceReceived { result, .. } = command {
+        remove_spooled_response(result);
+    }
 }
 
 fn fail_session_request(
@@ -3709,6 +4541,9 @@ async fn process_destination_event(
             if header.destination_hash != link.link_id || raw.len() < data_offset {
                 return Ok(None);
             }
+            if header.context != rns_wire::context::PacketContext::Keepalive {
+                link.record_inbound_data();
+            }
             update_link_phy_stats(link, metrics);
             publish_link_phy_stats(link, phy_stats_tx);
             let body = &raw[data_offset..];
@@ -3794,20 +4629,17 @@ async fn process_destination_event(
                 rns_wire::context::PacketContext::Response => {
                     link.record_inbound();
                     link.record_rx(body.len());
-                    if let Ok((request_id, data)) = link.handle_response(body)
-                        && let Some(request) = state.requests.remove(&request_id)
+                    if let Ok(plaintext) = link.decrypt(body)
+                        && let Ok((request_id, value)) = Link::parse_response_value(&plaintext)
+                        && state.requests.contains_key(&request_id)
                     {
-                        let response = LinkSessionResponse {
+                        conclude_packet_response(
+                            link,
+                            &mut state.requests,
+                            event_tx,
                             request_id,
-                            data,
-                            metadata: None,
-                            response_time: request.sent_at.elapsed(),
-                        };
-                        let _ = request.result_tx.send(Ok(response));
-                        let _ = event_tx.try_send(LinkSessionEvent::RequestConcluded {
-                            request_id,
-                            succeeded: true,
-                        });
+                            value,
+                        );
                     }
                 }
                 rns_wire::context::PacketContext::None => {
@@ -3817,7 +4649,10 @@ async fn process_destination_event(
                         return Ok(None);
                     };
                     let packet_hash = rns_wire::hash::packet_hash(&raw, header.flags.header_type);
-                    send_packet_proof(transport_tx, attached_interface, link, &packet_hash).await?;
+                    if state.proof_strategy == ProofStrategy::ProveAll {
+                        send_packet_proof(transport_tx, attached_interface, link, &packet_hash)
+                            .await?;
+                    }
                     event_tx
                         .send(LinkSessionEvent::Packet {
                             data: plaintext,
@@ -3829,6 +4664,13 @@ async fn process_destination_event(
                 rns_wire::context::PacketContext::Channel => {
                     link.record_inbound();
                     link.record_rx(body.len());
+                    if !state.channel_open {
+                        tracing::debug!(
+                            link_id = hex::encode(link.link_id),
+                            "channel data received without open channel"
+                        );
+                        return Ok(None);
+                    }
                     let packet_hash = rns_wire::hash::packet_hash(&raw, header.flags.header_type);
                     send_packet_proof(transport_tx, attached_interface, link, &packet_hash).await?;
                     let _ = state.channel.receive_data(body);
@@ -3859,7 +4701,7 @@ async fn process_destination_event(
                         attached_interface,
                         link,
                         &mut state.resources,
-                        &state.requests,
+                        &mut state.requests,
                         InboundResourceSinks {
                             event_tx,
                             command_tx,
@@ -3907,7 +4749,15 @@ async fn process_destination_event(
                 rns_wire::context::PacketContext::ResourceIcl => {
                     link.record_inbound();
                     link.record_rx(body.len());
-                    handle_inbound_resource_cancel(link, &mut state.resources, event_tx, body);
+                    handle_inbound_resource_cancel(
+                        transport_tx,
+                        attached_interface,
+                        link,
+                        &mut state.resources,
+                        event_tx,
+                        body,
+                    )
+                    .await;
                 }
                 rns_wire::context::PacketContext::ResourceRcl => {
                     link.record_inbound();
@@ -3945,11 +4795,8 @@ async fn send_packet_proof(
     let Ok(proof) = link.prove_packet_with_local_signer(packet_hash) else {
         return Ok(());
     };
-    let proof_raw = build_proof_packet(
-        link.link_id,
-        rns_wire::context::PacketContext::LinkProof,
-        &proof,
-    );
+    let proof_raw =
+        build_proof_packet(link.link_id, rns_wire::context::PacketContext::None, &proof);
     send_raw(transport_tx, attached_interface, link.link_id, proof_raw).await?;
     link.record_tx(proof.len());
     Ok(())
@@ -4234,6 +5081,7 @@ mod tests {
             .next_segment(
                 &initiator.session_keys().unwrap(),
                 Duration::from_millis(100),
+                initiator.resource_sdu(),
             )
             .unwrap()
             .unwrap();
@@ -4283,7 +5131,7 @@ mod tests {
             segment_hash,
             PendingInboundResourceOffer {
                 advertisement,
-                offered_at: Instant::now() - RESOURCE_OFFER_TIMEOUT,
+                offered_at: Instant::now() - resource_offer_timeout(&initiator),
             },
         );
         let (transport_tx, mut transport_rx) = test_transport_channel(1);
@@ -4306,6 +5154,280 @@ mod tests {
             responder.decrypt(&rejection.raw[offset..]).unwrap(),
             segment_hash
         );
+    }
+
+    /// An ordinary inbound Resource of `data` advertising `advertised` bytes,
+    /// offered to a session with the given reassembly limit and accepted when
+    /// offered, into a file when `file_dir` is given. Returns the control
+    /// packet contexts sent and the conclusion, or why it was not accepted.
+    async fn drive_session_inbound(
+        data: Vec<u8>,
+        advertised: usize,
+        limit: Option<usize>,
+        file_dir: Option<PathBuf>,
+    ) -> (
+        Vec<rns_wire::context::PacketContext>,
+        Option<Result<LinkSessionReceivedResource, LinkSessionResourceError>>,
+    ) {
+        let destination_hash = [0xAE; 16];
+        let server_signing = Ed25519PrivateKey::generate();
+        let server_public = server_signing.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (mut responder, proof_data) =
+            Link::new_responder(&request_data, &server_signing, destination_hash, 1).unwrap();
+        let rtt_data = initiator
+            .validate_proof(&proof_data, &server_public, &server_public.to_bytes())
+            .unwrap();
+        responder.receive_rtt_packet(&rtt_data).unwrap();
+
+        let mut sender = OutboundTransfer::new_encrypted(
+            data,
+            false,
+            Duration::from_secs_f64(responder.rtt_secs().max(0.001)),
+            responder.session_keys().unwrap(),
+        )
+        .unwrap();
+        sender.resource.advertisement_data_size = advertised;
+        let TransferAction::SendAdvertisement(advertisement) = sender.tick() else {
+            panic!("expected an advertisement");
+        };
+        let segment_hash = sender.resource.resource_hash;
+
+        let mut resources = SessionResources {
+            inbound_reassembly_limit: limit,
+            ..Default::default()
+        };
+        let mut pending_requests = HashMap::new();
+        let (transport_tx, mut transport_rx) = test_transport_channel(16);
+        let (command_tx, _command_rx) = mpsc::channel::<LinkSessionCommand>(8);
+        let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(16);
+        let (offer_tx, mut offer_rx) = mpsc::channel::<LinkSessionResourceOffer>(1);
+        process_inbound_resource_advertisement(
+            &transport_tx,
+            1,
+            &mut initiator,
+            &mut resources,
+            &mut pending_requests,
+            InboundResourceSinks {
+                event_tx: &event_tx,
+                command_tx: &command_tx,
+                offer_tx: &offer_tx,
+            },
+            &responder.encrypt(&advertisement).unwrap(),
+        )
+        .await;
+
+        let mut conclusion = None;
+        if offer_rx.try_recv().is_ok() {
+            let (progress_tx, _progress_rx) = watch::channel(0.0);
+            let (conclusion_tx, mut conclusion_rx) = oneshot::channel();
+            let accepted = accept_inbound_offer(
+                &transport_tx,
+                1,
+                &mut initiator,
+                &mut resources,
+                &event_tx,
+                segment_hash,
+                InboundResourceLifecycle {
+                    progress_tx,
+                    conclusion_tx,
+                    spool: None,
+                    file_dir,
+                    max_bytes: None,
+                    segment_gap_timeout: None,
+                },
+            )
+            .await;
+            match accepted {
+                Ok(()) => {
+                    for part in sender.resource.parts.clone() {
+                        handle_inbound_resource_part(
+                            &transport_tx,
+                            1,
+                            &mut initiator,
+                            &mut resources,
+                            &event_tx,
+                            &part,
+                        )
+                        .await;
+                    }
+                    conclusion = conclusion_rx.try_recv().ok();
+                }
+                Err(error) => conclusion = Some(Err(error)),
+            }
+        }
+        drop(transport_tx);
+        let mut contexts = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), transport_rx.recv()).await
+        {
+            match message {
+                TransportMessage::BindLinkEndpoint {
+                    lifecycle_tx,
+                    result_tx,
+                    ..
+                } => {
+                    let _ = result_tx.send(rns_transport::messages::LinkEndpointBindResult::Bound);
+                    std::mem::forget(lifecycle_tx);
+                }
+                TransportMessage::SendLinkEndpoint {
+                    request, result_tx, ..
+                }
+                | TransportMessage::SendLinkEndpointAndUnbind {
+                    request, result_tx, ..
+                } => {
+                    let _ = result_tx.send(rns_transport::messages::LinkEndpointSendResult::Sent);
+                    contexts.push(
+                        rns_wire::header::PacketHeader::unpack(&request.raw)
+                            .unwrap()
+                            .0
+                            .context,
+                    );
+                }
+                _ => {}
+            }
+        }
+        (contexts, conclusion)
+    }
+
+    #[tokio::test]
+    async fn inbound_resource_above_session_reassembly_limit_needs_a_file() {
+        let data = vec![0x5C; 4000];
+        let limit = Some(data.len() - 1);
+        let (contexts, conclusion) =
+            drive_session_inbound(data.clone(), data.len(), limit, None).await;
+        assert_eq!(
+            contexts,
+            vec![rns_wire::context::PacketContext::ResourceRcl]
+        );
+        assert!(
+            matches!(
+                conclusion,
+                Some(Err(LinkSessionResourceError::TooLarge {
+                    size: 4000,
+                    max: 3999
+                }))
+            ),
+            "accepting into memory above the limit is refused: {conclusion:?}"
+        );
+
+        let (_, conclusion) = drive_session_inbound(data.clone(), data.len(), None, None).await;
+        assert_eq!(conclusion.unwrap().unwrap().data, data);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (contexts, conclusion) =
+            drive_session_inbound(data.clone(), data.len(), limit, Some(dir.path().into())).await;
+        assert_eq!(
+            contexts.last(),
+            Some(&rns_wire::context::PacketContext::ResourcePrf)
+        );
+        let received = conclusion.unwrap().unwrap();
+        assert!(received.data.is_empty());
+        let path = received
+            .file
+            .expect("the Resource is handed over as a file");
+        assert!(path.starts_with(dir.path()));
+        assert!(std::fs::read(&path).unwrap() == data);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_resource_accepted_to_a_file_leaves_nothing_behind_on_failure() {
+        let data = vec![0x5E; 4000];
+
+        // More data than advertised: cancelled, not proved.
+        let dir = tempfile::tempdir().unwrap();
+        let (contexts, conclusion) =
+            drive_session_inbound(data.clone(), 3999, Some(0), Some(dir.path().into())).await;
+        assert!(matches!(
+            conclusion,
+            Some(Err(LinkSessionResourceError::Failed(_)))
+        ));
+        assert!(!contexts.contains(&rns_wire::context::PacketContext::ResourcePrf));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // A directory that cannot be written: Resource.assemble marks the
+        // Resource corrupt, which sends neither a proof nor a cancel.
+        let missing = dir.path().join("absent");
+        let (contexts, conclusion) =
+            drive_session_inbound(data.clone(), data.len(), Some(0), Some(missing)).await;
+        assert!(matches!(
+            conclusion,
+            Some(Err(LinkSessionResourceError::Failed(_)))
+        ));
+        assert!(
+            contexts
+                .iter()
+                .all(|context| *context == rns_wire::context::PacketContext::ResourceReq),
+            "only part requests are sent: {contexts:?}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // The handle is gone before the transfer ends: nobody can take the file.
+        let (progress_tx, _progress_rx) = watch::channel(0.0);
+        let (conclusion_tx, conclusion_rx) = oneshot::channel();
+        drop(conclusion_rx);
+        let mut file = ResourceSpool::new(dir.path(), &[9; 32]);
+        file.append(&data).unwrap();
+        let path = file.finish().0;
+        let mut resources = SessionResources::default();
+        resources.inbound_logicals.insert(
+            [9; 32],
+            SessionInboundLogical {
+                data_size: data.len(),
+                total_segments: 1,
+                request_id: None,
+                is_request: false,
+                is_response: false,
+                progress_tx,
+                conclusion_tx,
+                coordinator: None,
+                current_segment: None,
+                reported_bytes: 0,
+                reported_progress: 0.0,
+                spool: None,
+                file: None,
+                received_bytes: 0,
+                max_bytes: None,
+                segment_gap_since: None,
+                segment_gap_timeout: None,
+                size_bound: data.len(),
+            },
+        );
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        conclude_inbound_resource(
+            &mut resources,
+            &event_tx,
+            [9; 32],
+            Ok(LinkSessionReceivedResource {
+                link_id: [0; 16],
+                resource_id: [9; 32],
+                data: Vec::new(),
+                file: Some(path.clone()),
+                metadata: None,
+                total_segments: 1,
+                request_id: None,
+                is_request: false,
+                is_response: false,
+            }),
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn inbound_resource_sending_more_than_advertised_is_cut_off() {
+        let data = vec![0x5D; 4000];
+        let (contexts, conclusion) = drive_session_inbound(data, 3999, None, None).await;
+        assert!(matches!(
+            conclusion,
+            Some(Err(LinkSessionResourceError::Failed(_)))
+        ));
+        assert_eq!(
+            contexts.last(),
+            Some(&rns_wire::context::PacketContext::ResourceRcl)
+        );
+        assert!(!contexts.contains(&rns_wire::context::PacketContext::ResourcePrf));
     }
 
     #[tokio::test]
@@ -4363,7 +5485,7 @@ mod tests {
         let (command_tx, _command_rx) = mpsc::channel::<LinkSessionCommand>(4);
         let mut resources = SessionResources::default();
 
-        let request_id = send_link_request(
+        let (request_id, _) = send_link_request(
             SessionRequestContext {
                 transport_tx: &transport_tx,
                 attached_interface: 1,
@@ -4373,7 +5495,7 @@ mod tests {
                 command_tx: &command_tx,
             },
             "/large",
-            &payload,
+            &rmpv::Value::Binary(payload.clone()),
             Some(Duration::from_secs(1)),
         )
         .await
@@ -4414,18 +5536,28 @@ mod tests {
         responder.receive_rtt_packet(&rtt_data).unwrap();
 
         let (_packed_request, request_id) = initiator
-            .prepare_request("/large-response", Some(b""), Duration::from_secs(5))
+            .prepare_request_value(
+                "/large-response",
+                &rmpv::Value::Binary(Vec::new()),
+                Duration::from_secs(5),
+            )
             .unwrap();
         let (result_tx, result_rx) = oneshot::channel();
         let mut pending_requests = HashMap::from([(
             request_id,
-            PendingSessionRequest {
-                sent_at: Instant::now(),
+            PendingSessionRequest::new(
                 result_tx,
-            },
+                RequestOptions::default(),
+                Duration::from_secs(5),
+                true,
+            ),
         )]);
 
-        let packed_response = Link::pack_response(&request_id, b"resource response").unwrap();
+        let packed_response = Link::pack_response_value(
+            &request_id,
+            &rmpv::Value::Binary(b"resource response".to_vec()),
+        )
+        .unwrap();
         let mut response_sender = OutboundTransfer::new_encrypted(
             packed_response,
             false,
@@ -4451,7 +5583,7 @@ mod tests {
                 1,
                 &mut initiator,
                 &mut resources,
-                &pending_requests,
+                &mut pending_requests,
                 InboundResourceSinks {
                     event_tx: &event_tx,
                     command_tx: &command_tx,
@@ -4524,6 +5656,362 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_resource_larger_than_advertised_is_rejected_on_received_bytes() {
+        let destination_hash = [0xBF; 16];
+        let server_signing = Ed25519PrivateKey::generate();
+        let server_public = server_signing.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (mut responder, proof_data) =
+            Link::new_responder(&request_data, &server_signing, destination_hash, 1).unwrap();
+        let rtt_data = initiator
+            .validate_proof(&proof_data, &server_public, &server_public.to_bytes())
+            .unwrap();
+        responder.receive_rtt_packet(&rtt_data).unwrap();
+
+        let (_packed_request, request_id) = initiator
+            .prepare_request_value(
+                "/large-response",
+                &rmpv::Value::Binary(Vec::new()),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let (result_tx, result_rx) = oneshot::channel();
+        let mut pending_requests = HashMap::from([(
+            request_id,
+            PendingSessionRequest::new(
+                result_tx,
+                RequestOptions {
+                    max_response_size: Some(10),
+                    ..RequestOptions::default()
+                },
+                Duration::from_secs(5),
+                true,
+            ),
+        )]);
+
+        let packed_response = Link::pack_response_value(
+            &request_id,
+            &rmpv::Value::Binary(b"resource response".to_vec()),
+        )
+        .unwrap();
+        let mut response_sender = OutboundTransfer::new_encrypted(
+            packed_response,
+            false,
+            Duration::from_secs_f64(responder.rtt_secs().max(0.001)),
+            responder.session_keys().unwrap(),
+        )
+        .unwrap();
+        response_sender.resource.flags.is_response = true;
+        response_sender.resource.request_id = Some(request_id.to_vec());
+        let advertisement = match response_sender.tick() {
+            TransferAction::SendAdvertisement(advertisement) => advertisement,
+            other => panic!("unexpected responder Resource action: {other:?}"),
+        };
+        // The sender under-reports its size to pass the advertisement check.
+        let mut lying = ResourceAdvertisement::unpack(&advertisement).unwrap();
+        lying.data_size = 8;
+        let advertisement = lying.pack();
+
+        let mut resources = SessionResources::default();
+        let (transport_tx, mut transport_rx) = test_transport_channel(8);
+        let (command_tx, mut command_rx) = mpsc::channel::<LinkSessionCommand>(8);
+        let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(8);
+        let (offer_tx, mut offer_rx) = mpsc::channel::<LinkSessionResourceOffer>(1);
+        assert!(
+            !process_inbound_resource_advertisement(
+                &transport_tx,
+                1,
+                &mut initiator,
+                &mut resources,
+                &mut pending_requests,
+                InboundResourceSinks {
+                    event_tx: &event_tx,
+                    command_tx: &command_tx,
+                    offer_tx: &offer_tx,
+                },
+                &responder.encrypt(&advertisement).unwrap(),
+            )
+            .await
+        );
+        assert!(
+            offer_rx.try_recv().is_err(),
+            "response Resources must not be surfaced as application offers"
+        );
+
+        let request = next_initiator_endpoint(&mut transport_rx).await;
+        let (request_header, request_offset) =
+            rns_wire::header::PacketHeader::unpack(&request.raw).unwrap();
+        assert_eq!(
+            request_header.context,
+            rns_wire::context::PacketContext::ResourceReq
+        );
+        let request_plaintext = responder.decrypt(&request.raw[request_offset..]).unwrap();
+        let request_hash =
+            rns_wire::hash::packet_hash(&request.raw, request_header.flags.header_type);
+        let actions = response_sender.handle_request_packet(request_hash, &request_plaintext);
+        assert!(!actions.is_empty());
+        for action in actions {
+            let TransferAction::SendPart(_, part) = action else {
+                continue;
+            };
+            assert!(
+                !handle_inbound_resource_part(
+                    &transport_tx,
+                    1,
+                    &mut initiator,
+                    &mut resources,
+                    &event_tx,
+                    &part,
+                )
+                .await
+            );
+        }
+
+        let command = tokio::time::timeout(Duration::from_secs(1), command_rx.recv())
+            .await
+            .expect("response Resource conclusion timeout")
+            .expect("response Resource command channel closed");
+        let LinkSessionCommand::RequestResourceReceived {
+            request_id: concluded_id,
+            result,
+        } = command
+        else {
+            panic!("unexpected Link session command");
+        };
+        assert_eq!(concluded_id, request_id);
+        conclude_request_resource_response(
+            &mut initiator,
+            &mut pending_requests,
+            &event_tx,
+            concluded_id,
+            result,
+        );
+
+        let result = result_rx.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(LinkSessionError::ResponseRejected { max: 10, .. })
+            ),
+            "{result:?}"
+        );
+        assert!(pending_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_responses_and_request_limits_between_runtime_peers() {
+        use crate::destination_runtime::{DestinationRuntimeOptions, RegisteredDestination};
+        use crate::link_manager::RequestOutcome;
+        use rns_identity::destination::AllowPolicy;
+
+        let (actor, transport_tx) = rns_transport::actor::TransportActor::new();
+        let actor_task = tokio::spawn(actor.run());
+        let server_identity = Identity::new();
+        let server_public_key = server_identity.get_public_key();
+        let registration = RegisteredDestination::register(
+            transport_tx.clone(),
+            server_identity,
+            "example.runtime.requests",
+            DestinationRuntimeOptions::default(),
+        )
+        .await
+        .unwrap();
+        // Two segments: the second one is read while the first transfers.
+        let file: Vec<u8> = (0..rns_protocol::resource::MAX_EFFICIENT_SIZE + 4096)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let metadata = vec![0x81, 0xa4, b'n', b'a', b'm', b'e', 0xc4, 0x01, b'f'];
+        let (served, served_metadata) = (file.clone(), metadata.clone());
+        let handle = &registration.handle;
+        handle
+            .register_request_handler("/file", AllowPolicy::AllowAll, vec![], false, move |_| {
+                RequestOutcome::ReplyFile {
+                    source: Box::new(Cursor::new(served.clone())),
+                    metadata: Some(served_metadata.clone()),
+                }
+            })
+            .await
+            .unwrap();
+        handle
+            .register_request_handler("/big", AllowPolicy::AllowAll, vec![], false, |_| {
+                RequestOutcome::ReplyBytes(vec![0x55; 2000])
+            })
+            .await
+            .unwrap();
+        handle.set_max_request_size(Some(100)).await.unwrap();
+
+        let session = LinkSession::connect(
+            transport_tx.clone(),
+            Identity::new(),
+            LinkSessionConfig {
+                destination_hash: handle.destination_hash(),
+                remote_public_key: server_public_key,
+                hops: 1,
+                establishment_timeout: Duration::from_secs(2),
+                client_label: "test.requests".into(),
+                identify: false,
+                track_phy_stats: false,
+                proof_strategy: ProofStrategy::ProveNone,
+                resource_dir: None,
+                inbound_reassembly_limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let spool = std::env::temp_dir().join(format!(
+            "rns-request-spool-{}",
+            hex::encode(rns_crypto::random::random_bytes(8))
+        ));
+        std::fs::create_dir(&spool).unwrap();
+
+        let response = session
+            .handle
+            .request_with_options(
+                "/file",
+                rmpv::Value::Nil,
+                RequestOptions {
+                    timeout: Some(Duration::from_secs(60)),
+                    spool_dir: Some(spool.clone()),
+                    ..RequestOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.metadata, Some(metadata));
+        let path = response.file.expect("a file response is spooled");
+        assert!(path.starts_with(&spool));
+        assert!(std::fs::read(&path).unwrap() == file);
+        std::fs::remove_file(path).unwrap();
+
+        // Destination.max_request_size: a larger request is ignored.
+        let ignored = session
+            .handle
+            .request_with_options(
+                "/big",
+                rmpv::Value::Binary(vec![0; 200]),
+                RequestOptions {
+                    timeout: Some(Duration::from_secs(1)),
+                    ..RequestOptions::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(ignored, Err(LinkSessionError::Timeout(_))),
+            "{ignored:?}"
+        );
+
+        // RequestReceipt.max_response_size: a larger response is rejected.
+        let rejected = session
+            .handle
+            .request_with_options(
+                "/big",
+                rmpv::Value::Nil,
+                RequestOptions {
+                    timeout: Some(Duration::from_secs(10)),
+                    max_response_size: Some(1000),
+                    ..RequestOptions::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                rejected,
+                Err(LinkSessionError::ResponseRejected { max: 1000, .. })
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+        std::fs::remove_dir(&spool).unwrap();
+
+        session.handle.close().await;
+        registration.close().await.unwrap();
+        transport_tx.send(TransportMessage::Shutdown).await.unwrap();
+        actor_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spooled_response_is_removed_unless_a_requester_receives_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "rns-response-spool-{}",
+            hex::encode(rns_crypto::random::random_bytes(8))
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        let (queued, _) = open_response_spool(&dir, &[7; 32]).unwrap();
+        let (orphaned, _) = open_response_spool(&dir, &[7; 32]).unwrap();
+        assert_ne!(queued.path, orphaned.path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&queued.path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A completion still queued when the session ends.
+        discard_undelivered_spool(&LinkSessionCommand::RequestResourceReceived {
+            request_id: [1; 16],
+            result: Ok(LinkSessionReceivedResource {
+                link_id: [0; 16],
+                resource_id: [7; 32],
+                data: Vec::new(),
+                file: Some(queued.path.clone()),
+                metadata: Some(vec![0x80]),
+                total_segments: 1,
+                request_id: Some(vec![1; 16]),
+                is_request: false,
+                is_response: true,
+            }),
+        });
+        assert!(!queued.path.exists());
+
+        // A requester that stopped waiting.
+        let destination_hash = [0xBE; 16];
+        let server_signing = Ed25519PrivateKey::generate();
+        let server_public = server_signing.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (_responder, proof_data) =
+            Link::new_responder(&request_data, &server_signing, destination_hash, 1).unwrap();
+        initiator
+            .validate_proof(&proof_data, &server_public, &server_public.to_bytes())
+            .unwrap();
+        let (_packed, request_id) = initiator
+            .prepare_request_value("/file", &rmpv::Value::Nil, Duration::from_secs(5))
+            .unwrap();
+        let (result_tx, result_rx) = oneshot::channel();
+        drop(result_rx);
+        let (progress_tx, progress_rx) = watch::channel(0.0);
+        let options = RequestOptions {
+            progress: Some(progress_tx),
+            ..RequestOptions::default()
+        };
+        let mut pending_requests = HashMap::from([(
+            request_id,
+            PendingSessionRequest::new(result_tx, options, Duration::from_secs(5), true),
+        )]);
+        let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(8);
+        deliver_session_response(
+            &mut initiator,
+            &mut pending_requests,
+            &event_tx,
+            request_id,
+            ResponseBody {
+                data: Vec::new(),
+                value: rmpv::Value::Nil,
+                metadata: Some(vec![0x80]),
+                file: Some(orphaned.path.clone()),
+            },
+        );
+        assert!(!orphaned.path.exists());
+        assert!(pending_requests.is_empty());
+        assert_eq!(*progress_rx.borrow(), 1.0);
+
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn session_actor_recovers_and_answers_data_received_after_stale() {
         let destination_hash = [0xBD; 16];
         let server_signing = Ed25519PrivateKey::generate();
@@ -4541,7 +6029,7 @@ mod tests {
         // application packet models a peer heartbeat arriving during the
         // recoverable stale grace period.
         initiator.keepalive.stale_time = Duration::ZERO;
-        initiator.keepalive.keepalive_interval = Duration::from_secs(60);
+        initiator.keepalive.keepalive_interval = Duration::ZERO;
 
         let link_id = initiator.link_id;
         let mdu = initiator.mdu;
@@ -4561,6 +6049,7 @@ mod tests {
         let handle = LinkSessionHandle {
             link_id,
             mdu,
+            rtt: 0.0,
             command_tx: command_tx.clone(),
             phy_stats_rx,
         };
@@ -4572,7 +6061,7 @@ mod tests {
         registration.endpoint_bound();
 
         tokio::spawn(run_session_actor(
-            (initiator, channel),
+            (initiator, channel, ProofStrategy::ProveNone, None, None),
             7,
             None,
             delivery_rx,
@@ -4594,7 +6083,11 @@ mod tests {
                 .unwrap(),
             Some(LinkSessionEvent::Stale)
         );
-        let _stale_keepalive = next_initiator_endpoint(&mut transport_rx).await;
+        let keepalive = next_initiator_endpoint(&mut transport_rx).await;
+        assert_eq!(
+            keepalive.raw.last(),
+            Some(&rns_link::constants::KEEPALIVE_REQUEST)
+        );
 
         let inbound_ciphertext = responder.encrypt(b"ping").unwrap();
         let inbound_packet = build_data_packet(
@@ -4629,7 +6122,6 @@ mod tests {
             .await
             .unwrap();
 
-        let _inbound_proof = next_initiator_endpoint(&mut transport_rx).await;
         assert!(matches!(
             event_rx.recv().await,
             Some(LinkSessionEvent::Packet { ref data, .. }) if data == b"ping"
@@ -4674,6 +6166,27 @@ mod tests {
         );
     }
 
+    async fn answer_no_link_cost(rx: &mut mpsc::Receiver<TransportMessage>) {
+        match rx.recv().await.unwrap() {
+            TransportMessage::Rpc {
+                query: TransportQuery::RecallLinkCost { .. },
+                response_tx,
+            } => {
+                let _ = response_tx.send(TransportQueryResponse::FloatResult(None));
+            }
+            other => panic!("expected link cost recall, got {other:?}"),
+        }
+        match rx.recv().await.unwrap() {
+            TransportMessage::Rpc {
+                query: TransportQuery::GetNextHopHardwareMtu { .. },
+                response_tx,
+            } => {
+                let _ = response_tx.send(TransportQueryResponse::IntResult(-1));
+            }
+            other => panic!("expected next-hop MTU query, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn capacity_rejection_finishes_handshake_before_proof_timeout() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -4688,8 +6201,12 @@ mod tests {
                 client_label: "capacity".into(),
                 identify: false,
                 track_phy_stats: false,
+                proof_strategy: ProofStrategy::ProveNone,
+                resource_dir: None,
+                inbound_reassembly_limit: None,
             },
         ));
+        answer_no_link_cost(&mut rx).await;
         let link_id = match rx.recv().await.unwrap() {
             TransportMessage::RegisterDestination { hash, .. } => hash,
             other => panic!("unexpected registration: {other:?}"),
@@ -4736,9 +6253,13 @@ mod tests {
                 client_label: "test.cancelled-link-session".into(),
                 identify: false,
                 track_phy_stats: false,
+                proof_strategy: ProofStrategy::ProveNone,
+                resource_dir: None,
+                inbound_reassembly_limit: None,
             },
         ));
 
+        answer_no_link_cost(&mut transport_rx).await;
         let link_id = match transport_rx.recv().await.unwrap() {
             TransportMessage::RegisterDestination { hash, .. } => hash,
             other => panic!("unexpected transport message: {other:?}"),
@@ -4778,9 +6299,13 @@ mod tests {
                 client_label: "test.post-bind-failure".into(),
                 identify: false,
                 track_phy_stats: false,
+                proof_strategy: ProofStrategy::ProveNone,
+                resource_dir: None,
+                inbound_reassembly_limit: None,
             },
         ));
 
+        answer_no_link_cost(&mut transport_rx).await;
         let (link_id, delivery_tx) = match transport_rx.recv().await.unwrap() {
             TransportMessage::RegisterDestination {
                 hash,
@@ -4884,8 +6409,12 @@ mod tests {
                 client_label: "test.hostile-lrrtt".into(),
                 identify: false,
                 track_phy_stats: false,
+                proof_strategy: ProofStrategy::ProveNone,
+                resource_dir: None,
+                inbound_reassembly_limit: None,
             },
         ));
+        answer_no_link_cost(&mut transport_rx).await;
         let delivery_tx = match transport_rx.recv().await.unwrap() {
             TransportMessage::RegisterDestination {
                 delivery_tx: Some(tx),
@@ -4976,9 +6505,13 @@ mod tests {
                 client_label: "test.link-session".into(),
                 identify: true,
                 track_phy_stats: true,
+                proof_strategy: ProofStrategy::ProveAll,
+                resource_dir: None,
+                inbound_reassembly_limit: None,
             },
         ));
 
+        answer_no_link_cost(&mut transport_rx).await;
         let delivery_tx = match transport_rx.recv().await.unwrap() {
             TransportMessage::RegisterDestination {
                 hash,
@@ -5112,7 +6645,7 @@ mod tests {
         let request_id =
             rns_wire::hash::truncated_packet_hash(&request.raw, request_header.flags.header_type);
         let response = responder
-            .create_response(&request_id, b"response body")
+            .create_response_value(&request_id, &rmpv::Value::Binary(b"response body".to_vec()))
             .unwrap();
         delivery_tx
             .send(DestinationEvent::InboundPacket {
@@ -5418,6 +6951,7 @@ mod tests {
         responder_channel.delivered(inbound_stream_prepared.sequence, responder.rtt_secs());
 
         buffer.write_all(b"buffer outbound").await.unwrap();
+        buffer.flush().await.unwrap();
         let outbound_stream_packet = next_initiator_endpoint(&mut transport_rx).await;
         let (outbound_stream_header, outbound_stream_offset) =
             rns_wire::header::PacketHeader::unpack(&outbound_stream_packet.raw).unwrap();
@@ -5536,10 +7070,7 @@ mod tests {
             proof_header.flags.packet_type,
             rns_wire::flags::PacketType::Proof
         );
-        assert_eq!(
-            proof_header.context,
-            rns_wire::context::PacketContext::LinkProof
-        );
+        assert_eq!(proof_header.context, rns_wire::context::PacketContext::None);
         responder
             .validate_peer_packet_proof(&inbound_hash, &proof.raw[proof_offset..])
             .expect("initiator ordinary proof must use the LINKREQUEST transient key");

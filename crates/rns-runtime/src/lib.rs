@@ -7,6 +7,7 @@ pub mod constants;
 mod deferred_request;
 pub mod destination_resolver;
 pub mod destination_runtime;
+pub mod destination_stamper;
 mod inbound_link_packet;
 pub mod interface_factory;
 mod interface_registry;
@@ -16,10 +17,13 @@ pub mod link_client;
 mod link_endpoint;
 pub mod link_manager;
 pub mod link_session;
+pub mod link_stamp;
+mod ntpath;
 pub mod platform;
 pub mod probe;
 pub mod remote_management;
 pub mod resource_source;
+mod resource_spool;
 pub mod reticulum;
 pub mod rncp;
 pub mod rnsh;
@@ -41,14 +45,14 @@ pub mod prelude {
     };
     pub use crate::lifecycle::ShutdownSignal;
     pub use crate::link_manager::{
-        DestinationAnnounceOptions, DestinationRequest, RequestOutcome, pack_file_name_metadata,
+        DeferredAdmission, DestinationAnnounceOptions, DestinationRequest, RequestOutcome,
     };
     pub use crate::link_session::{
         LinkSession, LinkSessionChannelError, LinkSessionChannelHandle, LinkSessionCloseReason,
         LinkSessionError, LinkSessionEvent, LinkSessionHandle, LinkSessionResourceError,
-        LinkSessionResourceOffer, LinkSessionResponse,
+        LinkSessionResourceOffer, LinkSessionResponse, RequestOptions,
     };
-    pub use crate::resource_source::{ResourceOptions, ResourceSource};
+    pub use crate::resource_source::{AutoCompress, ResourceOptions, ResourceSource};
     pub use crate::reticulum::{
         AnnounceSubscription, ControlError, InitOptions, InterfaceStats, LinkConnectError,
         LinkConnectOptions, OutboundPacket, PacketReceiptHandle, PacketReceiptStatus,

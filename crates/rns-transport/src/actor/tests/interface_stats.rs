@@ -1,6 +1,6 @@
 //! Python 1.5.5 per-interface counters in interface stats: announce and path
 //! request counts, protocol and IFAC violations, packet filter hits and
-//! dropped transmit bytes (Interface.py:303-338, Reticulum.py:1640-1663).
+//! dropped transmit bytes (Interface.py, Reticulum.py).
 use super::*;
 use rns_wire::context::PacketContext;
 use rns_wire::flags::{DestinationType, HeaderType, PacketFlags, PacketType, TransportType};
@@ -83,7 +83,7 @@ fn packet(
 }
 
 /// `rest` follows the destination: a tag, or a requestor transport id and a
-/// tag (Transport.py:1832-1835).
+/// tag (Transport.py).
 fn path_request(destination: [u8; 16], rest: &[u8]) -> Bytes {
     let pr_destination = rns_identity::destination::Destination::hash_from_name_and_identity(
         "rnstransport.path.request",
@@ -283,7 +283,7 @@ fn malformed_and_invalid_packets_count_as_protocol_violations() {
     assert_eq!(
         stats(&mut actor, 1).protocol_violations,
         6,
-        "a tag longer than 16 bytes is truncated and counted (Transport.py:1843-1845)"
+        "a 36-byte request is outside the 32/48/64 whitelist (Transport.py:2084-2086@1.6.0)"
     );
     assert_eq!(stats(&mut actor, 1).packet_filter_hits, 0);
     assert_eq!(stats(&mut actor, 1).ifac_violations, 0);
@@ -305,7 +305,7 @@ fn a_full_transmit_queue_counts_dropped_bytes() {
 }
 
 /// Python counts a path request once its destination and tag pass the
-/// duplicate gate (Transport.py:1847-1858), so a repeat sent through another
+/// duplicate gate (Transport.py), so a repeat sent through another
 /// requestor neither counts nor brings the ingress limit closer.
 #[test]
 fn a_repeated_path_request_tag_is_not_counted() {
@@ -373,4 +373,154 @@ fn an_accepted_client_names_its_listener() {
 
     assert_eq!(stats(&mut actor, 2).parent_id, Some(1));
     assert_eq!(stats(&mut actor, 1).parent_id, None);
+    assert_eq!(
+        stats(&mut actor, 2).parent_interface_name.as_deref(),
+        Some("stats_1")
+    );
+    assert_eq!(stats(&mut actor, 1).parent_interface_name, None);
+}
+
+/// Python publishes an interface's IFAC only when it has one: the size,
+/// signature, and network name together, and none of them for a size that
+/// is configured without a key (Reticulum.py).
+#[test]
+fn stats_report_ifac_only_for_an_interface_that_has_it() {
+    let mut actor = hub();
+    attach_ifac(&mut actor, 1, [0x5a; 64]);
+    actor.interfaces.get_mut(&1).unwrap().ifac_netname = Some("testnet".into());
+    let (mut plain, _rx) = make_test_interface("plain");
+    plain.ifac_size = 16;
+    plain.ifac_netname = Some("unused".into());
+    actor.interfaces.insert(2, plain);
+
+    let with = stats(&mut actor, 1);
+    assert_eq!(with.ifac_size, Some(8));
+    assert_eq!(
+        with.ifac_signature,
+        rns_identity::ifac::ifac_signature(&[0x5a; 64]).map(Vec::from)
+    );
+    assert!(with.ifac_signature.is_some());
+    assert_eq!(with.ifac_netname.as_deref(), Some("testnet"));
+
+    let without = stats(&mut actor, 2);
+    assert_eq!(
+        (
+            without.ifac_size,
+            without.ifac_signature,
+            without.ifac_netname
+        ),
+        (None, None, None)
+    );
+}
+
+/// The signature follows the key when an interface is given another.
+#[test]
+fn the_ifac_signature_follows_a_changed_key() {
+    let mut actor = hub();
+    attach_ifac(&mut actor, 1, [0x5a; 64]);
+    let first = stats(&mut actor, 1).ifac_signature;
+    assert_eq!(stats(&mut actor, 1).ifac_signature, first);
+    actor.interfaces.get_mut(&1).unwrap().ifac_key = Some([0x6b; 64].into());
+    assert_eq!(
+        stats(&mut actor, 1).ifac_signature,
+        rns_identity::ifac::ifac_signature(&[0x6b; 64]).map(Vec::from)
+    );
+    assert_ne!(stats(&mut actor, 1).ifac_signature, first);
+}
+
+/// An auto-connected interface names the network identity that announced it.
+#[test]
+fn stats_carry_the_autoconnect_source() {
+    let mut actor = hub();
+    let _rx = attach(&mut actor, 1);
+    actor.interfaces.get_mut(&1).unwrap().autoconnect_source = Some("5a".repeat(16));
+    let _other = attach(&mut actor, 2);
+    assert_eq!(
+        stats(&mut actor, 1).autoconnect_source,
+        Some("5a".repeat(16))
+    );
+    assert_eq!(stats(&mut actor, 2).autoconnect_source, None);
+}
+
+fn totals(actor: &mut TransportActor) -> crate::messages::TrafficTotalsRpcEntry {
+    let TransportQueryResponse::TrafficTotals(totals) =
+        actor.handle_query(TransportQuery::GetTrafficTotals)
+    else {
+        panic!("unexpected traffic totals response");
+    };
+    totals
+}
+
+/// Spawned children add their announce bytes and samples, not counts, to the
+/// parent (Interface.py, TCPInterface.py).
+#[test]
+fn a_parent_takes_its_childrens_announce_bytes_but_not_their_counts() {
+    let mut actor = hub();
+    let _parent = attach(&mut actor, 1);
+    for id in [2, 3] {
+        let (mut child, _rx) = make_test_interface(&format!("stats_1/client_{id}"));
+        child.parent_id = Some(1);
+        actor.interfaces.insert(id, child);
+    }
+    let mut sizes = 0;
+    for (id, name) in [(2, "stats.rollup.a"), (3, "stats.rollup.b")] {
+        let (announce, _) = make_valid_announce(name, 0);
+        sizes += announce.len() as u64;
+        inbound(&mut actor, announce, id);
+    }
+    let parent = stats(&mut actor, 1);
+    assert_eq!(parent.announce_rx_bytes, sizes, "arxb");
+    assert_eq!(parent.announces_received, 0, "arxc");
+    assert_eq!(stats(&mut actor, 2).announces_received, 1);
+}
+
+/// Totals sum top-level interfaces other than the shared-instance server and
+/// keep what they counted when an interface leaves (Transport.py).
+#[test]
+fn traffic_totals_are_cumulative_over_top_level_interfaces() {
+    let mut actor = hub();
+    let counters: Vec<Arc<AtomicU64>> = (0..3).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    for (id, role) in [
+        (1, InterfaceRole::Normal),
+        (2, InterfaceRole::Normal),
+        (3, InterfaceRole::SharedServer),
+    ] {
+        let (mut entry, _rx) = make_test_interface(&format!("totals_{id}"));
+        entry.role = role;
+        entry.rxb = Some(counters[id as usize - 1].clone());
+        if id == 2 {
+            entry.parent_id = Some(1);
+        }
+        actor.interfaces.insert(id, entry);
+    }
+    actor.count_traffic(1_000.0);
+    for counter in &counters {
+        counter.fetch_add(100, std::sync::atomic::Ordering::Relaxed);
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    actor.count_traffic(1_001.0);
+    let measured = totals(&mut actor);
+    assert!(measured.measured);
+    assert_eq!(measured.rxb, 100, "only the top-level non-shared interface");
+    assert!(measured.rxs > 0.0);
+
+    actor.deregister_interface(1);
+    actor.count_traffic(1_002.0);
+    assert_eq!(totals(&mut actor).rxb, 100, "totals survive deregistration");
+}
+
+/// `unupcount` counts paths never used and `actpcount` the rest
+/// (Transport.py, Reticulum.py).
+#[test]
+fn traffic_totals_count_never_used_paths() {
+    let mut actor = hub();
+    for (byte, used) in [(1u8, 0.0), (2, 0.0), (3, 1_000.0)] {
+        let mut entry =
+            crate::path_table::PathEntry::new(None, 1, 1, crate::constants::InterfaceMode::Full);
+        entry.used = used;
+        actor.path_table.insert([byte; 16], entry);
+    }
+    let measured = totals(&mut actor);
+    assert_eq!(measured.path_count, 3);
+    assert_eq!(measured.unused_path_count, 2);
 }

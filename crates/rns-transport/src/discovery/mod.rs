@@ -7,12 +7,11 @@
 //! the runtime owns actual connections. Blackhole manifest codecs and update
 //! cursors support the separate `rnstransport.info.blackhole` service.
 //!
-//! Discovery accepts a [`DiscoveryStamper`] so transport need not depend on
-//! LXMF. An embedding application can supply the concrete implementation from
-//! `lxmf-core::discovery_stamper`. [`NullStamper`] generates no work and rejects
-//! inbound stamps; it does not disable the separate blackhole helpers or erase
-//! previously stored discovery records.
+//! Stamps use [`RnsDiscoveryStamper`], upstream's `RNS.Stamps` construction;
+//! the [`DiscoveryStamper`] trait lets an embedder substitute another.
+//! [`NullStamper`] generates no work and rejects inbound stamps.
 
+pub mod address;
 pub mod announcer;
 pub mod app_data;
 pub mod autoconnect;
@@ -25,14 +24,10 @@ pub mod storage;
 
 pub use announcer::{AnnounceRequest, Announcer, DiscoveryInterfaceConfig, SkipReason};
 pub use blackhole_manifest::{
-    BlackholeManifestEntry, ManifestError, apply_manifest, build_local_manifest, decode_manifest,
+    BlackholeManifestEntry, ManifestError, apply_manifest, build_manifest, decode_manifest,
+    decode_published_manifest,
 };
-pub use blackhole_subscriber::{
-    INITIAL_WAIT as BLACKHOLE_INITIAL_WAIT, JOB_INTERVAL as BLACKHOLE_JOB_INTERVAL,
-    SOURCE_TIMEOUT as BLACKHOLE_SOURCE_TIMEOUT, SubscriberState as BlackholeSubscriberState,
-    UPDATE_INTERVAL as BLACKHOLE_UPDATE_INTERVAL,
-};
-pub use constants::*;
+pub use blackhole_subscriber::SubscriberState as BlackholeSubscriberState;
 pub use receiver::{DiscoveryDecryptor, Outcome, Reason, ReceiverConfig};
-pub use stamper::{DiscoveryStamper, NullStamper};
+pub use stamper::{DiscoveryStamper, NullStamper, RnsDiscoveryStamper};
 pub use storage::{DiscoveredInterface, DiscoveryStatus, DiscoveryStore, discovery_hash};

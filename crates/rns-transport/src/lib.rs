@@ -19,14 +19,32 @@ pub fn now_f64() -> f64 {
         .as_secs_f64()
 }
 
+/// Events Python logs at `LOG_PATHING` (7): debug events on the `rns::pathing` target.
+macro_rules! pathing {
+    ($($arg:tt)*) => { tracing::debug!(target: "rns::pathing", $($arg)*) };
+}
+
+/// Events Python logs at `LOG_NOTICE` (3): info events on the `rns::notice`
+/// target, which the tools show from loglevel 3 while plain `info!` needs 4.
+#[macro_export]
+macro_rules! notice {
+    ($($arg:tt)*) => { $crate::__tracing::info!(target: "rns::notice", $($arg)*) };
+}
+
+#[doc(hidden)]
+pub use tracing as __tracing;
+
 pub mod actor;
-pub mod announce;
+pub(crate) mod announce;
+pub(crate) mod announce_validation;
 pub mod await_path;
 pub mod blackhole;
 pub mod constants;
+pub mod destination_filter;
 pub mod discovery;
 pub mod hashlist;
 pub mod ifac;
+pub mod inbound_queues;
 pub mod ingress;
 pub mod interface_ownership;
 pub use interface_ownership::{
@@ -35,15 +53,17 @@ pub use interface_ownership::{
 };
 pub mod link_endpoint_dispatch;
 pub mod link_messages;
-pub mod link_table;
+pub(crate) mod link_table;
 pub mod messages;
 pub mod path_discovery;
 pub mod path_recovery;
 pub mod path_table;
 pub mod persistence;
-pub mod rate_limit;
-pub mod reverse_table;
-pub mod traffic;
+pub mod pr_stamper;
+pub(crate) mod rate_limit;
+pub(crate) mod reverse_table;
+pub mod stamps;
+pub mod store;
 pub mod tunnel;
 
 #[cfg(test)]

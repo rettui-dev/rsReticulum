@@ -1,6 +1,6 @@
 # Reticulum runtime examples
 
-These examples use the 1.4 source API and `rns_runtime::prelude`. Run them from
+These examples use `rns_runtime::prelude`. Run them from
 the rsReticulum repository root after installing the [build prerequisites](../../../README.md#build-it).
 They demonstrate application ownership; they are not ready-made services.
 
@@ -46,9 +46,9 @@ below follow the `--`; networked examples also accept `--config DIRECTORY`.
 | `identify` | `server`, or `client HASH`. Demonstrates initiator identification on a Link. |
 | `request` | `server`, or `client HASH [MESSAGE]`. Requests `/echo`; the example handler allows all callers. |
 | `channel` | `server`, or `client HASH [MESSAGE]`. Exchanges a custom Channel message. |
-| `buffer` | `server`, or `client HASH [MESSAGE]`. Exchanges a short UTF-8 string using Buffer/stream frames. Use the default short message; this example adds a reply prefix per received frame and is not an arbitrary-length echo protocol. |
+| `buffer` | `server`, or `client HASH [MESSAGE]`. Exchanges a short UTF-8 string using Buffer/stream frames and interoperates with upstream `Examples/Buffer.py`. Use the default short message; the server replies `I received "<text>" over the buffer` per received frame and is not an arbitrary-length echo protocol. |
 | `resource` | `server`, or `client HASH [MESSAGE]`. Transfers a Resource with progress reporting. |
-| `filetransfer` | `server NEW_OUTPUT_FILE`, or `client HASH INPUT_FILE`. Writes the first completed Resource to a new file and refuses to replace an existing file. |
+| `filetransfer` | `server NEW_OUTPUT_FILE`, or `client HASH INPUT_FILE`. Writes the first completed Resource to a new file and refuses to replace an existing file. A Resource of 1 MiB or more is received as a file of any size. |
 | `speedtest` | `server`, or `client HASH [BYTE_COUNT]`. Queues Link packets; the default is 2 MiB. |
 | `ratchets` | `IDENTITY_FILE RATCHET_FILE [MESSAGE]`. Local key persistence and encrypt/decrypt composition; it does not start a network runtime. |
 
@@ -79,5 +79,5 @@ that key alone does not demonstrate key retirement or forward secrecy.
 
 Python's `ExampleInterface.py` loads Python classes at runtime. Rust integrates
 third-party interfaces at compile time through `rns_interface::InterfaceHandle`
-and the interface factory. Custom drivers on the 1.4 line must also follow the
+and the interface factory. Custom drivers must also follow the
 [interface ownership and capacity contract](../../../api/migrations/capacity-and-receipts.md).

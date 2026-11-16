@@ -21,13 +21,14 @@ pub const BLACKHOLE_ASPECT_FILTER: &str = "rnstransport.info.blackhole";
 /// Default publication interval in seconds (60), used by the Backbone config helper.
 pub const ANNOUNCE_JOB_INTERVAL_SECS: u64 = 60;
 
-/// Default discovery work target/requirement (16 leading zero bits). Sender
-/// generation targets and receiver requirements are configured independently.
-pub const DEFAULT_STAMP_VALUE: u8 = 16;
+/// Default discovery stamp value (`InterfaceAnnouncer.DEFAULT_STAMP_VALUE`).
+/// Used for generation when an interface's value is unset or 0, and for
+/// validation when `required_discovery_value` is unset or not positive.
+pub const DEFAULT_STAMP_VALUE: f64 = 16.0;
 
 /// Discovery stamp-workblock expansion rounds (20). A custom stamper must use
 /// the compatible algorithm; the trait does not enforce this constant itself.
-pub const WORKBLOCK_EXPAND_ROUNDS: u32 = 20;
+pub const WORKBLOCK_EXPAND_ROUNDS: usize = 20;
 
 /// Fixed discovery stamp length in bytes (32).
 pub const STAMP_SIZE: usize = 32;
@@ -72,11 +73,10 @@ pub const IMPLEMENTATION_NAME: &str = "rsRNS";
 /// This transport crate's package version, emitted in discovery info (`0xFC`).
 pub const IMPLEMENTATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Advertised-version floors for automatic connections. `RNS` has a `1.5.2`
-/// floor; `rsRNS` has none and requires the unverified-implementation opt-in.
-/// This policy checks sender claims, not authenticated software provenance.
+/// Advertised-version floors for auto-connect without the unverified opt-in
+/// (sender claims). Upstream trusts only `RNS`; `rsRNS` is a deliberate addition.
 pub const AUTOCONNECT_MINIMUM_VERSIONS: &[(&str, Option<&str>)] =
-    &[("RNS", Some("1.5.2")), (IMPLEMENTATION_NAME, None)];
+    &[("RNS", Some("1.5.7")), (IMPLEMENTATION_NAME, Some("1.5.0"))];
 
 /// Age in seconds above which a record becomes `Unknown` (24 hours).
 /// Equality remains `Available`.
@@ -93,14 +93,16 @@ pub const MONITOR_INTERVAL_SECS: u64 = 5;
 /// helpers do not implement a detachment monitor.
 pub const DETACH_THRESHOLD_TICKS: u64 = 12;
 
-/// Default blackhole subscriber initial wait, in seconds.
-pub const BLACKHOLE_INITIAL_WAIT_SECS: u64 = 20;
-/// Default blackhole subscriber sweep interval, in seconds.
-pub const BLACKHOLE_JOB_INTERVAL_SECS: u64 = 60;
-/// Default per-source blackhole update interval, in seconds.
-pub const BLACKHOLE_UPDATE_INTERVAL_SECS: u64 = 60 * 60;
-/// Default blackhole source-query timeout budget, in seconds.
-pub const BLACKHOLE_SOURCE_TIMEOUT_SECS: u64 = 25;
+/// Runtime delay before the first blackhole subscriber sweep (20 seconds).
+pub const BLACKHOLE_INITIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Blackhole subscriber scheduling interval (60 seconds), after processing
+/// the current sweep's sources; request time can extend the observed interval.
+pub const BLACKHOLE_JOB_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Default minimum elapsed time after a source's last successful update
+/// (one hour). `SubscriberState::with_update_interval` overrides it.
+pub const BLACKHOLE_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Timeout budget the runtime gives each blackhole `/list` query (25 seconds).
+pub const BLACKHOLE_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Numeric MessagePack map keys for discovery info. These are wire identifiers;
 /// renumbering them changes the protocol.
@@ -109,6 +111,8 @@ pub mod key {
     pub const TRANSPORT_ID: u8 = 0xFE;
     pub const TRANSPORT_IMPL: u8 = 0xFD;
     pub const TRANSPORT_VERS: u8 = 0xFC;
+    pub const DST_COST: u8 = 0xFB;
+    pub const PR_COST: u8 = 0xFA;
     pub const INTERFACE_TYPE: u8 = 0x00;
     pub const TRANSPORT: u8 = 0x01;
     pub const REACHABLE_ON: u8 = 0x02;
@@ -124,4 +128,5 @@ pub mod key {
     pub const CODING_RATE: u8 = 0x0C;
     pub const MODULATION: u8 = 0x0D;
     pub const CHANNEL: u8 = 0x0E;
+    pub const OP_ADDR: u8 = 0xF0;
 }

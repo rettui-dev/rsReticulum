@@ -32,6 +32,27 @@ const MIN_TRANSFER_TIMEOUT: Duration = Duration::from_millis(1);
 const USB_READER_BOUNDARY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const USB_PACKET_WRITE_DEADLINE: Duration = Duration::from_secs(2);
 pub(crate) const USB_PROTOCOL_READINESS_DEADLINE: Duration = Duration::from_secs(10);
+/// Python Android `RNodeInterface.PORT_IO_TIMEOUT`.
+pub(crate) const PORT_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PortIoAction {
+    None,
+    Detect,
+    Unresponsive,
+}
+
+/// Python Android `RNodeInterface.readLoop`: past one timeout without port
+/// I/O it sends DETECT, past three it treats the port as unresponsive.
+pub(crate) fn port_io_action(idle: Duration) -> PortIoAction {
+    if idle > PORT_IO_TIMEOUT * 3 {
+        PortIoAction::Unresponsive
+    } else if idle > PORT_IO_TIMEOUT {
+        PortIoAction::Detect
+    } else {
+        PortIoAction::None
+    }
+}
 
 /// Stable identity retained across Android's transient `/dev/bus/usb` names.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -488,13 +509,17 @@ impl UsbTxGate {
             state.permit = false;
         }
         state.ready = ready;
-        // Decode every valid READY, including an identical repeated positive
-        // response: the diagnostic reducer may call it NoChange after we used
-        // the prior permit. Malformed widths never grant or revoke permission.
-        match RNodeProtocolFrame::decode(command, frame) {
-            Ok(RNodeProtocolFrame::FlowPermission(permitted)) => state.permit = permitted,
-            Ok(RNodeProtocolFrame::Reset) => state.permit = false,
-            _ => {}
+        // Python runs process_queue for any READY, whatever its payload. The
+        // diagnostic reducer may call a repeated READY NoChange, so decide here.
+        if command == rnode::CMD_READY {
+            if !frame.is_empty() {
+                state.permit = true;
+            }
+        } else if matches!(
+            RNodeProtocolFrame::decode(command, frame),
+            Ok(RNodeProtocolFrame::Reset)
+        ) {
+            state.permit = false;
         }
         self.online.store(state.ready, Ordering::Release);
         drop(state);
@@ -578,6 +603,7 @@ struct UsbWriteQueueInner {
     state: Mutex<UsbWriteQueueState>,
     wake: Condvar,
     slots: Arc<Semaphore>,
+    last_write: Mutex<Instant>,
 }
 
 #[derive(Clone)]
@@ -597,6 +623,7 @@ impl UsbWriteQueue {
                     worker_closed: false,
                 }),
                 wake: Condvar::new(),
+                last_write: Mutex::new(Instant::now()),
                 slots: Arc::new(Semaphore::new(capacity)),
             }),
         }
@@ -806,8 +833,7 @@ pub(crate) enum UsbIoEvent {
 
 pub(crate) struct UsbInboundState {
     deframer: kiss::RawKissDeframer,
-    last_rssi: Option<f32>,
-    last_snr: Option<f32>,
+    signal: rnode::RNodeSignalStats,
     projection: Option<UsbRNodeProjection>,
     tx_gate: Option<Arc<UsbTxGate>>,
 }
@@ -821,8 +847,7 @@ impl UsbInboundState {
     pub(crate) fn new() -> Self {
         Self {
             deframer: kiss::RawKissDeframer::new(),
-            last_rssi: None,
-            last_snr: None,
+            signal: rnode::RNodeSignalStats::default(),
             projection: None,
             tx_gate: None,
         }
@@ -969,12 +994,16 @@ async fn forward_usb_read_chunk_inner(
     }
     for (command, frame) in state.deframer.feed(bytes) {
         state.project_frame(command, &frame);
+        let spreading_factor = state
+            .projection
+            .as_ref()
+            .and_then(|projection| projection.protocol.evidence().spreading_factor);
         match rnode::process_rnode_response(
             command,
             &frame,
             id,
-            &mut state.last_rssi,
-            &mut state.last_snr,
+            &mut state.signal,
+            spreading_factor,
         ) {
             rnode::RNodeResponse::Packet(message) => {
                 // Preserve legacy Android USB/BLE accounting: a recognized
@@ -1004,7 +1033,7 @@ async fn forward_usb_read_chunk_inner(
                     return UsbInboundOutcome::TransportClosed;
                 }
             }
-            rnode::RNodeResponse::Ready(_) | rnode::RNodeResponse::None => {}
+            rnode::RNodeResponse::Ready | rnode::RNodeResponse::None => {}
         }
     }
     UsbInboundOutcome::Complete
@@ -1212,6 +1241,13 @@ where
         } else {
             write_request(&mut backend, &request, default_timeout)
         };
+        if result.is_ok() {
+            *queue
+                .inner
+                .last_write
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+        }
         if result.is_ok()
             && let Some(background) = &request.background
         {
@@ -1328,6 +1364,17 @@ pub(crate) struct UsbWriterHandle {
 }
 
 impl UsbWriterHandle {
+    /// When the last write request completed, Python's `last_port_io` stamp
+    /// in `write_mux`.
+    pub(crate) fn last_write(&self) -> Instant {
+        *self
+            .queue
+            .inner
+            .last_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) async fn request_before(
         &self,
         phase: UsbWritePhase,
@@ -2497,6 +2544,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn idle_port_sends_detect_then_fails_as_unresponsive() {
+        assert_eq!(port_io_action(Duration::from_secs(3)), PortIoAction::None);
+        assert_eq!(
+            port_io_action(Duration::from_millis(3_001)),
+            PortIoAction::Detect
+        );
+        assert_eq!(port_io_action(Duration::from_secs(9)), PortIoAction::Detect);
+        assert_eq!(
+            port_io_action(Duration::from_millis(9_001)),
+            PortIoAction::Unresponsive
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_writes_refresh_the_port_io_stamp() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let io = test_io(ScriptedWriter::new(vec![Ok(4)]), events);
+        let before = io.writer.last_write();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        io.writer
+            .request_before(
+                UsbWritePhase::Detect,
+                vec![1, 2, 3, 4],
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("scripted write completes");
+        assert!(io.writer.last_write() > before);
+    }
+
     fn test_io(
         writer: ScriptedWriter,
         events: Arc<Mutex<Vec<&'static str>>>,
@@ -2609,7 +2687,6 @@ mod tests {
                 "CMD_READY alone is not protocol Ready"
             );
 
-            inbound.project_frame(rnode::CMD_READY, &[0]);
             let (_stop_tx, mut inbound_stop) = mpsc::channel(1);
             let (transport, _transport_rx) = mpsc::channel(1);
             let mut evidence = required_protocol_frames(USB_TEST_TARGET);
@@ -2636,20 +2713,15 @@ mod tests {
             );
             assert!(online.load(Ordering::Acquire));
             if flow_control {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                assert_eq!(counter.load(Ordering::Relaxed), 0);
-                inbound.project_frame(rnode::CMD_READY, &[1]);
                 wait_for_count(&counter, 2).await;
-                inbound.project_frame(rnode::CMD_READY, &[1, 1]);
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 assert_eq!(
                     counter.load(Ordering::Relaxed),
                     2,
-                    "malformed grant must not release packet two"
+                    "one permit must not release packet two"
                 );
-                // Repeated valid READY=1 must replenish a consumed permit even
-                // when the diagnostic reducer classifies it as NoChange.
-                inbound.project_frame(rnode::CMD_READY, &[1]);
+                // Like Python, a READY carrying 0x00 still releases the queue.
+                inbound.project_frame(rnode::CMD_READY, &[0]);
             }
             wait_for_count(&counter, 5).await;
             assert_eq!(
@@ -2717,7 +2789,7 @@ mod tests {
         let gate = UsbTxGate::new(true, online.clone());
         let (mut inbound, _driver) = projected_inbound();
         inbound.attach_tx_gate(gate.clone());
-        inbound.project_frame(rnode::CMD_READY, &[0]);
+        inbound.project_frame(rnode::CMD_RESET, &[0xF8]);
         let counter = Arc::new(AtomicU64::new(0));
         let (stop_tx, stop_rx) = oneshot::channel();
         let mut pump = Box::pin(run_usb_tx_pump(
@@ -4226,6 +4298,48 @@ mod tests {
         assert_eq!(received.load(Ordering::Relaxed), 0);
     }
 
+    /// Python RNodeInterface.py: the last RSSI, SNR and quality stay
+    /// on the interface, so every later packet carries them.
+    #[tokio::test]
+    async fn usb_packets_carry_the_last_signal_report() {
+        let (mut inbound, _driver) = projected_inbound();
+        let mut frames = required_protocol_frames(USB_TEST_TARGET).to_vec();
+        frames.extend([
+            (rnode::CMD_STAT_RSSI, vec![92]),
+            (rnode::CMD_STAT_SNR, vec![0xF4]),
+            (kiss::CMD_DATA, b"first".to_vec()),
+            (kiss::CMD_DATA, b"second".to_vec()),
+        ]);
+        let (_stop_tx, mut stop_rx) = mpsc::channel(1);
+        let (transport_tx, mut transport_rx) = mpsc::channel(2);
+
+        assert_eq!(
+            forward_usb_read_chunk(
+                &mut inbound,
+                &framed_protocol_frames(frames),
+                7,
+                &AtomicU64::new(0),
+                &crate::traits::test_registered_sender(7, transport_tx.clone()),
+                &mut stop_rx,
+            )
+            .await,
+            UsbInboundOutcome::Complete
+        );
+        for expected in [&b"first"[..], b"second"] {
+            let TransportMessage::Inbound(packet) =
+                crate::traits::test_event_body(transport_rx.try_recv().unwrap())
+            else {
+                panic!("expected an inbound packet");
+            };
+            assert_eq!(packet.raw.as_ref(), expected);
+            // SF 7: ((-3.0 - -9) / 15) * 100.
+            assert_eq!(
+                (packet.rssi, packet.snr, packet.q),
+                (Some(-65.0), Some(-3.0), Some(40.0))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cmd_ready_diagnostics_do_not_substitute_for_protocol_readiness() {
         let (mut inbound, driver) = projected_inbound();
@@ -5655,10 +5769,10 @@ mod tests {
         let (mut inbound, _driver) = projected_inbound();
         let gate = UsbTxGate::new(true, Arc::new(AtomicBool::new(false)));
         inbound.attach_tx_gate(gate.clone());
+        inbound.project_frame(rnode::CMD_RESET, &[0xF8]);
         for (command, frame) in required_protocol_frames(USB_TEST_TARGET) {
             inbound.project_frame(command, &frame);
         }
-        inbound.project_frame(rnode::CMD_READY, &[0]);
         let transmitted = Arc::new(AtomicU64::new(0));
         let (stop, stopped) = oneshot::channel();
         let pump = tokio::spawn(run_usb_tx_pump(

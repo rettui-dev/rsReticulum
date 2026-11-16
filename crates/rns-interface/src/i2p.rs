@@ -14,10 +14,13 @@ use tokio::sync::mpsc;
 
 use crate::hdlc;
 use crate::traits::{
-    InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, TunnelIdentity,
+    ByteCounter, InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, TunnelIdentity,
     handoff_accepted_interface, open_client_connection,
 };
-use rns_transport::messages::{InboundPacket, TransportMessage};
+use rns_transport::messages::{
+    InboundPacket, InterfaceIdentity, InterfaceInspectionSnapshot, InterfaceInspectionSource,
+    TransportMessage,
+};
 
 pub const DEFAULT_SAM_ADDRESS: &str = "127.0.0.1";
 pub const DEFAULT_SAM_PORT: u16 = 7656;
@@ -35,7 +38,12 @@ pub const I2P_READ_TIMEOUT: u64 = (I2P_PROBE_INTERVAL * I2P_PROBES + I2P_PROBE_A
 
 pub const TUNNEL_KEEPALIVE: u64 = 300;
 pub const RECONNECT_WAIT: u64 = 15;
-pub const RECONNECT_WAIT_MAX: u64 = 300;
+/// Retry interval for SAM session (tunnel) setup (I2PInterface.py tunnel_job).
+pub const TUNNEL_SETUP_RETRY: u64 = 8;
+
+pub const TUNNEL_STATE_INIT: u8 = 0x00;
+pub const TUNNEL_STATE_ACTIVE: u8 = 0x01;
+pub const TUNNEL_STATE_STALE: u8 = 0x02;
 
 pub const SAM_VERSION: &str = "3.1";
 
@@ -258,6 +266,40 @@ async fn sam_session_create<R: AsyncRead + Unpin>(
     }
 }
 
+/// i2plib `stream_connect` resolves a destination ending in `.i2p` with
+/// `NAMING LOOKUP` on its own SAM connection and connects to the full key
+/// (RNS/vendor/i2plib/aiosam.py).
+async fn sam_resolve_destination(
+    sam_host: &str,
+    sam_port: u16,
+    destination: &str,
+) -> Result<String, SamError> {
+    if !destination.ends_with(".i2p") {
+        return Ok(destination.to_string());
+    }
+    let (mut reader, mut writer) = connect_to_sam(sam_host, sam_port).await?.into_split();
+    sam_hello(&mut writer, &mut reader).await?;
+    writer
+        .write_all(format!("NAMING LOOKUP NAME={destination}\n").as_bytes())
+        .await?;
+    writer.flush().await?;
+    let reply = read_sam_reply(&mut reader).await?;
+    let pairs = parse_sam_reply(&reply);
+    if !sam_reply_has_token(&pairs, "NAMING") || !sam_reply_has_token(&pairs, "REPLY") {
+        return Err(SamError::UnexpectedReply(reply.to_string()));
+    }
+    match (
+        sam_reply_get(&pairs, "RESULT"),
+        sam_reply_get(&pairs, "VALUE"),
+    ) {
+        (Some("OK"), Some(value)) => Ok(value.to_string()),
+        (result, _) => Err(SamError::StreamFailed(format!(
+            "NAMING LOOKUP RESULT={}",
+            result.unwrap_or("none")
+        ))),
+    }
+}
+
 /// SAM STREAM CONNECT — needs its own TCP connection (SAM forbids sharing
 /// the session control socket). On OK the socket becomes the data stream.
 async fn sam_stream_connect(
@@ -346,14 +388,8 @@ async fn connect_to_sam(sam_host: &str, sam_port: u16) -> Result<TcpStream, SamE
     let addr = format!("{}:{}", sam_host, sam_port);
     let stream = TcpStream::connect(&addr).await.map_err(SamError::Io)?;
     let _ = stream.set_nodelay(true);
-    // Python i2p_tunneled tuning: longer probes/timeout to absorb I2P latency.
-    crate::socket_tuning::set_keepalive_tuned(
-        &stream,
-        std::time::Duration::from_secs(I2P_PROBE_AFTER),
-        std::time::Duration::from_secs(I2P_PROBE_INTERVAL),
-        I2P_PROBES as u32,
-        std::time::Duration::from_secs(I2P_TCP_USER_TIMEOUT as u64),
-    );
+    // Python's per-platform I2P peer timeouts (I2PInterface.py).
+    crate::tcp::set_tcp_keepalive_tuned(&stream, true);
     Ok(stream)
 }
 
@@ -416,7 +452,7 @@ impl I2PServerConfig {
 }
 
 /// i2plib's signature type for new destinations, EdDSA-SHA512-Ed25519
-/// (RNS/vendor/i2plib/sam.py:91-93).
+/// (RNS/vendor/i2plib/sam.py).
 const NEW_DESTINATION_SIGNATURE_TYPE: u8 = 7;
 
 /// The stored key, `None` when there is none yet, read into buffers that are
@@ -447,7 +483,7 @@ fn store_private_key(path: &std::path::Path, key: &str) -> std::io::Result<()> {
 
 /// The b32 address of the destination in a SAM private key: the hash of its
 /// first 387 bytes plus its certificate (i2plib `Destination.base32`,
-/// RNS/vendor/i2plib/sam.py:113-129).
+/// RNS/vendor/i2plib/sam.py).
 pub fn destination_b32(private_key: &str) -> Option<String> {
     let key = i2p_base64_decode(private_key)?;
     let certificate = usize::from(u16::from_be_bytes(key.get(385..387)?.try_into().ok()?));
@@ -532,13 +568,13 @@ impl I2PClientConfig {
         }
     }
 
-    /// Python `str(I2PInterfacePeer)` (I2PInterface.py:714-715).
+    /// Python `str(I2PInterfacePeer)` (I2PInterface.py).
     pub fn python_name(&self) -> String {
         format!("I2PInterfacePeer[{}]", self.name)
     }
 }
 
-/// Connect via SAM streaming session, run HDLC-framed I/O; exponential reconnect.
+/// Connect via SAM streaming session, run HDLC-framed I/O; reconnect at a fixed interval.
 pub async fn spawn_i2p_client(
     config: I2PClientConfig,
     id: InterfaceId,
@@ -561,13 +597,12 @@ pub async fn spawn_i2p_client(
     let task_txb = shared_txb.clone();
 
     let python_name = config.python_name();
+    let tunnel_state = Arc::new(std::sync::atomic::AtomicU8::new(TUNNEL_STATE_INIT));
+    let task_tunnel_state = tunnel_state.clone();
+    let identity = InterfaceIdentity::new(&python_name, &config.name, "I2PInterfacePeer");
     let read_task = tokio::spawn(async move {
         let mut pacer = ReconnectPacer::new(config.reconnect_delay, config.max_reconnect_tries);
-        // Every attempt after the first follows a failure or an outage.
-        let mut attempted = false;
-
         loop {
-            let after_outage = std::mem::replace(&mut attempted, true);
             let session_id = generate_session_id();
 
             let session_stream = match connect_to_sam(&config.sam_host, config.sam_port).await {
@@ -585,7 +620,7 @@ pub async fn spawn_i2p_client(
                             .await;
                         return;
                     }
-                    pacer.wait().await;
+                    pacer.wait_tunnel().await;
                     continue;
                 }
             };
@@ -606,7 +641,7 @@ pub async fn spawn_i2p_client(
                         .await;
                     return;
                 }
-                pacer.wait().await;
+                pacer.wait_tunnel().await;
                 continue;
             }
 
@@ -615,7 +650,7 @@ pub async fn spawn_i2p_client(
                 &mut session_reader,
                 &session_id,
                 None,
-                None,
+                Some(NEW_DESTINATION_SIGNATURE_TYPE),
             )
             .await
             {
@@ -632,6 +667,33 @@ pub async fn spawn_i2p_client(
                         name = %config.name,
                         error = %e,
                         "I2P client: SESSION CREATE failed"
+                    );
+                    if pacer.give_up() {
+                        tracing::warn!(name = %config.name, "I2P client: max reconnect tries reached");
+                        let _ = transport_tx
+                            .send(TransportMessage::DeregisterInterface { id })
+                            .await;
+                        return;
+                    }
+                    pacer.wait_tunnel().await;
+                    continue;
+                }
+            };
+
+            let peer_destination = match sam_resolve_destination(
+                &config.sam_host,
+                config.sam_port,
+                &config.peer_destination,
+            )
+            .await
+            {
+                Ok(destination) => destination,
+                Err(e) => {
+                    tracing::warn!(
+                        name = %config.name,
+                        peer = %config.peer_destination,
+                        error = %e,
+                        "I2P client: NAMING LOOKUP failed"
                     );
                     if pacer.give_up() {
                         tracing::warn!(name = %config.name, "I2P client: max reconnect tries reached");
@@ -690,7 +752,7 @@ pub async fn spawn_i2p_client(
                 &mut stream_writer,
                 &mut stream_buf_reader,
                 &session_id,
-                &config.peer_destination,
+                &peer_destination,
             )
             .await
             {
@@ -718,56 +780,35 @@ pub async fn spawn_i2p_client(
             );
 
             pacer.reset();
-            // Python synthesizes on every connection (I2PInterface.py:503,
+            // Python synthesizes on every connection (I2PInterface.py,
             // :533).
             let synthesis = config
                 .tunnel_identity
                 .as_ref()
                 .and_then(|identity| identity.synthesis(&python_name));
-            open_client_connection(&rx, after_outage, &transport_tx, synthesis, &online_task).await;
+            open_client_connection(&rx, &transport_tx, synthesis, &online_task).await;
 
             // BufReader may have prefetched past the handshake; flush its tail first.
             let buffered = stream_buf_reader.buffer().to_vec();
             let raw_reader = stream_buf_reader.into_inner();
-
-            let (conn_tx, mut conn_rx) = mpsc::channel::<Bytes>(256);
-            let online_w = online_task.clone();
-            let txb_w = task_txb.clone();
-            let write_handle = tokio::spawn(async move {
-                while let Some(data) = conn_rx.recv().await {
-                    if !online_w.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let framed = hdlc::frame(&data);
-                    txb_w.fetch_add(framed.len() as u64, Ordering::Relaxed);
-                    if let Err(e) = stream_writer.write_all(&framed).await {
-                        tracing::warn!(error = %e, "I2P client: write error");
-                        break;
-                    }
-                }
-                online_w.store(false, Ordering::SeqCst);
-            });
-
-            let rx_ref = rx.clone();
-            let fwd_handle = tokio::spawn(async move {
-                let mut guard = rx_ref.lock().await;
-                while let Some(data) = guard.recv().await {
-                    if conn_tx.send(data).await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            let online_r = online_task.clone();
-            let rxb_r = task_rxb.clone();
-            i2p_read_loop(raw_reader, &buffered, id, &transport_tx, &online_r, &rxb_r).await;
-
+            {
+                let mut outbound = rx.lock().await;
+                i2p_connection(
+                    raw_reader,
+                    &buffered,
+                    stream_writer,
+                    &mut outbound,
+                    id,
+                    &transport_tx,
+                    &online_task,
+                    &ByteCounter::new(task_rxb.clone(), None),
+                    &ByteCounter::new(task_txb.clone(), None),
+                    &python_name,
+                    &task_tunnel_state,
+                )
+                .await;
+            }
             online_task.store(false, Ordering::SeqCst);
-
-            fwd_handle.abort();
-            let _ = fwd_handle.await;
-            write_handle.abort();
-            let _ = write_handle.await;
 
             if pacer.give_up() {
                 tracing::warn!(name = %config.name, "I2P client: max reconnect tries reached");
@@ -778,7 +819,7 @@ pub async fn spawn_i2p_client(
             }
             tracing::info!(
                 name = %config.name,
-                delay = pacer.backoff,
+                delay = pacer.delay,
                 "I2P client: reconnecting"
             );
             pacer.wait().await;
@@ -803,7 +844,7 @@ pub async fn spawn_i2p_client(
         online,
         rxb: Some(shared_rxb),
         txb: Some(shared_txb),
-        inspection: None,
+        inspection: Some(tunnel_inspection(tunnel_state).with_identity(identity)),
         tx,
         read_task,
     })
@@ -827,6 +868,12 @@ pub async fn spawn_i2p_server(
 
     // Server handle tx is unused; per-peer handles carry traffic.
     let (tx, _rx) = mpsc::channel::<Bytes>(1);
+    let server_rxb = Arc::new(AtomicU64::new(0));
+    let server_txb = Arc::new(AtomicU64::new(0));
+    let parent_rxb = server_rxb.clone();
+    let parent_txb = server_txb.clone();
+    let server_identity = InterfaceIdentity::bracketed("I2PInterface", &name);
+    let b32 = config.b32.as_ref().map(|b32| b32.subscribe());
 
     let online_task = online.clone();
 
@@ -920,6 +967,12 @@ pub async fn spawn_i2p_server(
             }
             online_task.store(true, Ordering::SeqCst);
 
+            // A child copies its parent's registration (IFAC, ingress control), so accept once it exists.
+            if !transport_tx.ready().await {
+                online_task.store(false, Ordering::SeqCst);
+                return;
+            }
+
             // Each STREAM ACCEPT needs its own SAM TCP connection.
             loop {
                 let accept_conn = match connect_to_sam(&config.sam_host, config.sam_port).await {
@@ -966,16 +1019,12 @@ pub async fn spawn_i2p_server(
                 };
 
                 let client_id = id_gen.fetch_add(1, Ordering::SeqCst);
-                let truncated_dest = if peer_dest.len() > 16 {
-                    format!("{}...", &peer_dest[..16])
-                } else {
-                    peer_dest.clone()
-                };
-                let client_name = format!("{}/peer_{}", config.name, truncated_dest);
+                let client_name = format!("Connected peer on {}", config.name);
 
                 tracing::info!(
                     name = %client_name,
                     client_id,
+                    peer_len = peer_dest.len(),
                     "I2P server: accepted incoming stream"
                 );
 
@@ -985,40 +1034,38 @@ pub async fn spawn_i2p_server(
                 let c_online = Arc::new(AtomicBool::new(true));
                 let c_rxb = Arc::new(AtomicU64::new(0));
                 let c_txb = Arc::new(AtomicU64::new(0));
-                let (c_tx, c_rx) = mpsc::channel::<Bytes>(256);
-
-                let c_online_w = c_online.clone();
-                let c_txb_w = c_txb.clone();
-                tokio::spawn(async move {
-                    let mut rx = c_rx;
-                    while let Some(data) = rx.recv().await {
-                        let framed = hdlc::frame(&data);
-                        c_txb_w.fetch_add(framed.len() as u64, Ordering::Relaxed);
-                        if let Err(e) = accept_writer.write_all(&framed).await {
-                            tracing::warn!(error = %e, "I2P server peer: write error");
-                            break;
-                        }
-                    }
-                    c_online_w.store(false, Ordering::SeqCst);
-                });
+                let (c_tx, mut c_rx) = mpsc::channel::<Bytes>(256);
 
                 let c_online_r = c_online.clone();
-                let c_rxb_r = c_rxb.clone();
+                let c_rxb_r = ByteCounter::new(c_rxb.clone(), Some(parent_rxb.clone()));
+                let c_txb_w = ByteCounter::new(c_txb.clone(), Some(parent_txb.clone()));
                 let transport_tx2 =
                     InterfaceTransportSender::new(client_id, transport_tx.actor_sender());
                 let child_owner = transport_tx2.owner();
-                let peer_name = client_name.clone();
+                let peer_name = format!("I2PInterfacePeer[{client_name}]");
+                let c_tunnel_state = Arc::new(std::sync::atomic::AtomicU8::new(TUNNEL_STATE_INIT));
+                let task_c_tunnel_state = c_tunnel_state.clone();
+                let child_identity =
+                    InterfaceIdentity::new(&peer_name, &client_name, "I2PInterfacePeer");
                 let c_read_task = tokio::spawn(async move {
-                    i2p_read_loop(
+                    i2p_connection(
                         raw_reader,
                         &buffered,
+                        accept_writer,
+                        &mut c_rx,
                         client_id,
                         &transport_tx2,
                         &c_online_r,
                         &c_rxb_r,
+                        &c_txb_w,
+                        &peer_name,
+                        &task_c_tunnel_state,
                     )
                     .await;
                     tracing::info!(name = %peer_name, "I2P server: peer disconnected");
+                    let _ = transport_tx2
+                        .send(TransportMessage::DeregisterInterface { id: client_id })
+                        .await;
                 });
 
                 let handle = InterfaceHandle {
@@ -1039,7 +1086,9 @@ pub async fn spawn_i2p_server(
                     online: c_online,
                     rxb: Some(c_rxb),
                     txb: Some(c_txb),
-                    inspection: None,
+                    inspection: Some(
+                        tunnel_inspection(c_tunnel_state).with_identity(child_identity),
+                    ),
                     tx: c_tx,
                     read_task: c_read_task,
                 };
@@ -1080,9 +1129,17 @@ pub async fn spawn_i2p_server(
         bitrate: BITRATE_GUESS,
         mtu: HW_MTU,
         online,
-        rxb: Some(Arc::new(AtomicU64::new(0))),
-        txb: Some(Arc::new(AtomicU64::new(0))),
-        inspection: None,
+        rxb: Some(server_rxb),
+        txb: Some(server_txb),
+        // Rust runs the listener only when `connectable` is set.
+        inspection: Some(
+            InterfaceInspectionSource::new(move || InterfaceInspectionSnapshot {
+                i2p_connectable: Some(true),
+                i2p_b32: b32.as_ref().and_then(|b32| b32.borrow().clone()),
+                ..InterfaceInspectionSnapshot::default()
+            })
+            .with_identity(server_identity),
+        ),
         tx,
         read_task,
     })
@@ -1098,17 +1155,18 @@ async fn i2p_read_loop(
     interface_id: InterfaceId,
     transport_tx: &InterfaceTransportSender,
     online: &AtomicBool,
-    rxb: &AtomicU64,
+    rxb: &ByteCounter,
+    last_read: &std::sync::Mutex<tokio::time::Instant>,
 ) {
-    let mut deframer = hdlc::HdlcDeframer::new();
+    let mut deframer = hdlc::HdlcByteDeframer::new(HW_MTU as usize);
     let mut buf = [0u8; 4096];
 
     if !initial_data.is_empty() {
-        rxb.fetch_add(initial_data.len() as u64, Ordering::Relaxed);
         for frame in deframer.feed(initial_data) {
             if frame.is_empty() {
                 continue;
             }
+            rxb.add(frame.len());
             let msg = TransportMessage::Inbound(InboundPacket {
                 raw: Bytes::from(frame),
                 interface_id,
@@ -1131,11 +1189,12 @@ async fn i2p_read_loop(
                 break;
             }
             Ok(n) => {
-                rxb.fetch_add(n as u64, Ordering::Relaxed);
+                *last_read.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
                 for frame in deframer.feed(&buf[..n]) {
                     if frame.is_empty() {
                         continue;
                     }
+                    rxb.add(frame.len());
                     let msg = TransportMessage::Inbound(InboundPacket {
                         raw: Bytes::from(frame),
                         interface_id,
@@ -1159,21 +1218,109 @@ async fn i2p_read_loop(
     online.store(false, Ordering::SeqCst);
 }
 
-/// Reconnect pacing for the SAM client loop: bounded tries + exponential
-/// backoff, reset on every successful connect.
+/// HDLC writer plus the read watchdog (I2PInterface.py read_watchdog): every
+/// second it updates the tunnel state, sends an empty-frame keepalive after
+/// `I2P_PROBE_AFTER` s without an outbound packet, and returns (closing the
+/// stream) after `I2P_READ_TIMEOUT` s without a read.
+async fn i2p_write_loop(
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    rx: &mut mpsc::Receiver<Bytes>,
+    txb: &ByteCounter,
+    last_read: &std::sync::Mutex<tokio::time::Instant>,
+    name: &str,
+    shown_state: &std::sync::atomic::AtomicU8,
+) {
+    let probe_after = std::time::Duration::from_secs(I2P_PROBE_AFTER);
+    let read_timeout = std::time::Duration::from_secs(I2P_READ_TIMEOUT);
+    let second = std::time::Duration::from_secs(1);
+    let mut last_write = tokio::time::Instant::now();
+    let mut tunnel_state = TUNNEL_STATE_INIT;
+    let mut tick = tokio::time::interval_at(last_write + second, second);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                let Some(data) = item else { return };
+                let framed = hdlc::frame(&data);
+                if let Err(e) = writer.write_all(&framed).await {
+                    tracing::warn!(name = %name, error = %e, "I2P: write error");
+                    return;
+                }
+                txb.add(framed.len());
+                last_write = tokio::time::Instant::now();
+            }
+            _ = tick.tick() => {
+                let read_age = last_read.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                if read_age > probe_after * 2 {
+                    if tunnel_state != TUNNEL_STATE_STALE {
+                        tracing::debug!(name = %name, "I2P tunnel became unresponsive");
+                    }
+                    tunnel_state = TUNNEL_STATE_STALE;
+                } else {
+                    tunnel_state = TUNNEL_STATE_ACTIVE;
+                }
+                shown_state.store(tunnel_state, Ordering::Relaxed);
+                // Keepalives do not count as writes, as upstream: they repeat every tick.
+                if last_write.elapsed() > probe_after
+                    && let Err(e) = writer.write_all(&[hdlc::FLAG, hdlc::FLAG]).await
+                {
+                    tracing::warn!(name = %name, error = %e, "I2P: error while sending keepalive");
+                    return;
+                }
+                if read_age > read_timeout {
+                    tracing::warn!(name = %name, "I2P socket is unresponsive, restarting...");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Reports Python's `i2p_tunnel_state` for an I2P peer.
+fn tunnel_inspection(state: Arc<std::sync::atomic::AtomicU8>) -> InterfaceInspectionSource {
+    InterfaceInspectionSource::new(move || InterfaceInspectionSnapshot {
+        i2p_tunnel_state: Some(state.load(Ordering::Relaxed)),
+        ..InterfaceInspectionSnapshot::default()
+    })
+}
+
+/// Run one I2P stream; the reader, writer and watchdog share a task, so either
+/// side ending, or the task being aborted, closes the stream.
+#[allow(clippy::too_many_arguments)]
+async fn i2p_connection(
+    reader: tokio::net::tcp::OwnedReadHalf,
+    initial_data: &[u8],
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    rx: &mut mpsc::Receiver<Bytes>,
+    interface_id: InterfaceId,
+    transport_tx: &InterfaceTransportSender,
+    online: &AtomicBool,
+    rxb: &ByteCounter,
+    txb: &ByteCounter,
+    name: &str,
+    tunnel_state: &std::sync::atomic::AtomicU8,
+) {
+    let last_read = std::sync::Mutex::new(tokio::time::Instant::now());
+    tokio::select! {
+        _ = i2p_read_loop(reader, initial_data, interface_id, transport_tx, online, rxb, &last_read) => {}
+        _ = i2p_write_loop(writer, rx, txb, &last_read, name, tunnel_state) => {}
+    }
+    online.store(false, Ordering::SeqCst);
+}
+
+/// Reconnect pacing for the SAM client loop: bounded tries and fixed waits,
+/// reset on every successful connect.
 struct ReconnectPacer {
     tries: usize,
-    backoff: u64,
-    initial: u64,
+    delay: u64,
     max_tries: Option<usize>,
 }
 
 impl ReconnectPacer {
-    fn new(initial: u64, max_tries: Option<usize>) -> Self {
+    fn new(delay: u64, max_tries: Option<usize>) -> Self {
         Self {
             tries: 0,
-            backoff: initial,
-            initial,
+            delay,
             max_tries,
         }
     }
@@ -1188,22 +1335,18 @@ impl ReconnectPacer {
         }
     }
 
-    /// Current delay, advancing the doubling (capped) for the next failure.
-    fn next_backoff(&mut self) -> u64 {
-        let current = self.backoff;
-        self.backoff = (self.backoff * 2).min(RECONNECT_WAIT_MAX);
-        current
+    /// Sleep the reconnect wait (I2PInterfacePeer.reconnect).
+    async fn wait(&self) {
+        tokio::time::sleep(std::time::Duration::from_secs(self.delay)).await;
     }
 
-    /// Sleep the current backoff, then double it (capped).
-    async fn wait(&mut self) {
-        let delay = self.next_backoff();
-        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+    /// Sleep the tunnel setup retry interval.
+    async fn wait_tunnel(&self) {
+        tokio::time::sleep(std::time::Duration::from_secs(TUNNEL_SETUP_RETRY)).await;
     }
 
     fn reset(&mut self) {
         self.tries = 0;
-        self.backoff = self.initial;
     }
 }
 
@@ -1353,7 +1496,7 @@ mod tests {
     }
 
     /// Only the destination, keys plus certificate, names the address
-    /// (i2plib sam.py:113-129); the golden is checked against i2plib in tests.
+    /// (i2plib sam.py); the golden is checked against i2plib in tests.
     #[test]
     fn the_b32_address_hashes_only_the_destination() {
         let ed25519 = [5, 0, 4, 0, 7, 0, 0];
@@ -1401,20 +1544,20 @@ mod tests {
         assert_eq!(pacer.tries, 3);
     }
 
-    #[test]
-    fn test_pacer_backoff_doubles_capped_and_resets() {
-        let mut pacer = ReconnectPacer::new(15, Some(10));
-        assert_eq!(pacer.next_backoff(), 15);
-        assert_eq!(pacer.backoff, 30);
-        for _ in 0..10 {
-            pacer.next_backoff();
+    #[tokio::test(start_paused = true)]
+    async fn test_pacer_waits_are_fixed_and_reset_clears_tries() {
+        let mut pacer = ReconnectPacer::new(RECONNECT_WAIT, Some(10));
+        for _ in 0..4 {
+            let start = tokio::time::Instant::now();
+            pacer.wait().await;
+            assert_eq!(start.elapsed().as_secs(), RECONNECT_WAIT);
+            let start = tokio::time::Instant::now();
+            pacer.wait_tunnel().await;
+            assert_eq!(start.elapsed().as_secs(), TUNNEL_SETUP_RETRY);
+            let _ = pacer.give_up();
         }
-        assert_eq!(pacer.backoff, RECONNECT_WAIT_MAX);
-
-        let _ = pacer.give_up();
         pacer.reset();
         assert_eq!(pacer.tries, 0);
-        assert_eq!(pacer.backoff, 15);
     }
 
     #[test]

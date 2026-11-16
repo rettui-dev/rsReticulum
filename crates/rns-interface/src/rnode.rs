@@ -122,6 +122,21 @@ pub const REQUIRED_FW_VER_MIN: u8 = 52;
 
 pub const RSSI_OFFSET: i32 = 157;
 
+pub const PLATFORM_AVR: u8 = 0x90;
+pub const PLATFORM_ESP32: u8 = 0x80;
+pub const PLATFORM_NRF52: u8 = 0x70;
+
+pub const ERROR_INITRADIO: u8 = 0x01;
+pub const ERROR_TXFAILED: u8 = 0x02;
+pub const ERROR_EEPROM_LOCKED: u8 = 0x03;
+pub const ERROR_QUEUE_FULL: u8 = 0x04;
+pub const ERROR_MEMORY_LOW: u8 = 0x05;
+pub const ERROR_MODEM_TIMEOUT: u8 = 0x06;
+
+pub const Q_SNR_MIN_BASE: f32 = -9.0;
+pub const Q_SNR_MAX: f32 = 6.0;
+pub const Q_SNR_STEP: f32 = 2.0;
+
 pub const RECONNECT_WAIT: u64 = 5;
 
 pub const RADIO_STATE_ON: u8 = 0x01;
@@ -365,16 +380,17 @@ impl RNodeSpawnError {
 const RNODE_READ_TIMEOUT_MS: u64 = 100;
 #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
 const RNODE_TCP_CONNECT_TIMEOUT_SECS: u64 = 5;
-#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "ios"),
+    any(feature = "serial", feature = "rnode-tcp")
+))]
 const RNODE_TCP_KEEPIDLE_SECS: u64 = 5;
-#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+#[cfg(all(target_os = "linux", any(feature = "serial", feature = "rnode-tcp")))]
 const RNODE_TCP_KEEPINTVL_SECS: u64 = 2;
-#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+#[cfg(all(target_os = "linux", any(feature = "serial", feature = "rnode-tcp")))]
 const RNODE_TCP_KEEPCNT: u32 = 12;
-#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+#[cfg(all(target_os = "linux", any(feature = "serial", feature = "rnode-tcp")))]
 const RNODE_TCP_USER_TIMEOUT_SECS: u64 = 24;
-#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
-const RNODE_TCP_BUFFER_BYTES: usize = 131_072;
 
 /// Local transport category for the generic RNode driver.
 ///
@@ -530,6 +546,9 @@ pub struct RNodeRuntimeSnapshot {
     pub reconnect_total: u64,
     /// Unplanned active-session losses that entered retry.
     pub disconnect_total: u64,
+    /// Session losses that Python's read loop treats as unrecoverable: a
+    /// device-reported hardware error or reset, or a failed serial port.
+    pub hardware_failure_total: u64,
     pub detection: RNodeDetectionState,
     pub firmware_compatibility: RNodeFirmwareCompatibility,
     pub configuration: RNodeConfigurationState,
@@ -564,6 +583,7 @@ impl RNodeRuntimeSnapshot {
             reconnect_attempt: 0,
             reconnect_total: 0,
             disconnect_total: 0,
+            hardware_failure_total: 0,
             detection: RNodeDetectionState::Unknown,
             firmware_compatibility: RNodeFirmwareCompatibility::Unknown,
             configuration: RNodeConfigurationState::Unknown,
@@ -1056,10 +1076,28 @@ impl RNodeSnapshotPublisher {
         target_os = "android"
     ))]
     pub(crate) fn connection_lost(&self) {
+        self.session_lost(false);
+    }
+
+    #[cfg(any(feature = "serial", feature = "rnode-tcp", target_os = "android"))]
+    pub(crate) fn connection_failed(&self) {
+        self.session_lost(true);
+    }
+
+    #[cfg(any(
+        feature = "serial",
+        feature = "rnode-tcp",
+        feature = "ble",
+        target_os = "android"
+    ))]
+    fn session_lost(&self, hardware_failure: bool) {
         self.update(|snapshot| {
             snapshot.phase = RNodeRuntimePhase::ReconnectBackoff;
             snapshot.connection_generation = 0;
             snapshot.disconnect_total = snapshot.disconnect_total.saturating_add(1);
+            if hardware_failure {
+                snapshot.hardware_failure_total = snapshot.hardware_failure_total.saturating_add(1);
+            }
             snapshot.reason = Some(RNodeRuntimeReason::ConnectionLost);
             snapshot.port_failure = None;
             snapshot.reset_protocol_observations();
@@ -1299,6 +1337,16 @@ const RNODE_TCP_IDLE_PROBE_INTERVAL: Duration = Duration::from_millis(3_500);
 const RNODE_STARTUP_STAGE_DEADLINE: Duration = Duration::from_secs(5);
 #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
 const RNODE_DETACH_DEADLINE: Duration = Duration::from_millis(500);
+/// Python `configure_device` sleeps 2 s after opening, for boards reset by DTR.
+#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+const RNODE_STARTUP_SETTLE: Duration = Duration::from_secs(2);
+/// Python serial startup waits 0.2 s for detect and 0.25 s for validation;
+/// the margin covers this driver's queued writes and polled reads.
+#[cfg(feature = "serial")]
+const RNODE_SERIAL_READINESS_DEADLINE: Duration = Duration::from_millis(1_500);
+/// Python TCP startup: 5 s detect timeout, then a 1.5 s validation wait.
+#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+const RNODE_TCP_READINESS_DEADLINE: Duration = Duration::from_millis(6_500);
 #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
 const RNODE_WRITER_JOIN_DEADLINE: Duration = Duration::from_millis(500);
 
@@ -1531,15 +1579,6 @@ struct RNodeGenerationWriter {
 impl RNodeGenerationWriter {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-    }
-}
-
-#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
-fn apply_rnode_ready_permit(ready: &AtomicBool, frame: &[u8], is_ready: bool) {
-    // Keep the shared response decoder (also used by BLE) unchanged while the
-    // serial/TCP writer accepts operational grants only at the exact width.
-    if frame.len() == 1 {
-        ready.store(is_ready, Ordering::SeqCst);
     }
 }
 
@@ -1965,7 +2004,7 @@ fn spawn_rnode_generation_writer(
             id: options.id,
             flow_control: config.flow_control,
             // Upstream flow control starts with one permissive packet token;
-            // exact-width CMD_READY frames replenish or revoke that token.
+            // any CMD_READY frame replenishes that token.
             // This token is independent of the exact protocol-readiness gate.
             ready: Arc::new(AtomicBool::new(true)),
             carrier_online: options.carrier_online,
@@ -2027,6 +2066,18 @@ async fn finish_rnode_writer(writer: RNodeGenerationWriter) -> RNodeWriterFinish
             RNodeWriterFinish::NonQuiesced
         }
     }
+}
+
+/// Whether a session ended the way Python's `readLoop` raises: a hardware
+/// error or reset reported by the device, or a failed serial port. A dropped
+/// TCP connection only makes Python's loop exit.
+#[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+fn rnode_session_hardware_failure(
+    transport: RNodeTransportClass,
+    device_fault: bool,
+    io_failed: bool,
+) -> bool {
+    device_fault || (io_failed && transport == RNodeTransportClass::Serial)
 }
 
 #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
@@ -2165,12 +2216,13 @@ async fn initialise_reconnecting_rnode_writer(
 async fn send_detach_request(
     control_tx: &mpsc::Sender<RNodeControlWriteRequest>,
     id: InterfaceId,
+    platform: Option<u8>,
 ) -> Result<(), RNodeWriteFailure> {
     let deadline = tokio::time::Instant::now() + RNODE_DETACH_DEADLINE;
     let result = request_rnode_control_write_before(
         control_tx,
         RNodeWritePhase::Detach,
-        build_detach_sequence(),
+        build_detach_sequence_for_platform(platform),
         deadline,
     )
     .await;
@@ -2372,10 +2424,10 @@ impl RNodeStream {
     /// Open a serial device at `baud` with the shared read timeout.
     #[cfg(feature = "serial")]
     pub fn open_serial(path: &str, baud: u32) -> std::io::Result<Self> {
-        let port = serialport::new(path, baud)
-            .timeout(Duration::from_millis(RNODE_READ_TIMEOUT_MS))
-            .open()
-            .map_err(std::io::Error::other)?;
+        let port = crate::serial::open_port(
+            serialport::new(path, baud).timeout(Duration::from_millis(RNODE_READ_TIMEOUT_MS)),
+        )
+        .map_err(std::io::Error::other)?;
         Ok(Self {
             link: Box::new(SerialLink(port)),
         })
@@ -2407,6 +2459,9 @@ impl RNodeStream {
         // the same read timeout as a serial port.
         stream.set_read_timeout(Some(Duration::from_millis(RNODE_READ_TIMEOUT_MS)))?;
         stream.set_nodelay(true)?;
+        // RNodeInterface.py: the full set on Linux only,
+        // keepalive with the idle time on Apple, nothing elsewhere.
+        #[cfg(target_os = "linux")]
         crate::socket_tuning::set_keepalive_tuned(
             &stream,
             Duration::from_secs(RNODE_TCP_KEEPIDLE_SECS),
@@ -2414,7 +2469,14 @@ impl RNodeStream {
             RNODE_TCP_KEEPCNT,
             Duration::from_secs(RNODE_TCP_USER_TIMEOUT_SECS),
         );
-        crate::socket_tuning::set_socket_buffers(&stream, RNODE_TCP_BUFFER_BYTES);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(RNODE_TCP_KEEPIDLE_SECS));
+            if let Err(e) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
+                tracing::warn!(error = %e, "set_tcp_keepalive failed");
+            }
+        }
         Ok(Self {
             link: Box::new(stream),
         })
@@ -2535,13 +2597,13 @@ async fn open_configured_rnode_stream(
     let port = match port_cfg {
         #[cfg(feature = "serial")]
         PortConfig::Serial { path, baud } => {
-            tracing::info!(name = %config.name, port = %path, baud = *baud, "opening RNode serial port");
+            rns_transport::notice!(name = %config.name, port = %path, baud = *baud, "opening RNode serial port");
             RNodeStream::open_serial(path, *baud).map_err(|error| {
                 RNodePortOpenError::new(serial_port_failure(&error), "rnode serial open", error)
             })?
         }
         PortConfig::Tcp { addr } => {
-            tracing::info!(name = %config.name, addr = %addr, "connecting to RNode over TCP");
+            rns_transport::notice!(name = %config.name, addr = %addr, "connecting to RNode over TCP");
             let target = addr.clone();
             let unavailable = |context: &str, error: &dyn std::fmt::Display| {
                 RNodePortOpenError::new(RNodePortFailureClass::Unavailable, context, error)
@@ -2913,10 +2975,10 @@ pub struct RNodeConfig {
     pub flow_control: bool,
     /// Short-term airtime cap, percent (0.0..=100.0). `None` sends no command
     /// and leaves the device's corresponding setting unchanged.
-    pub st_alock: Option<f32>,
+    pub st_alock: Option<f64>,
     /// Long-term airtime cap, percent (0.0..=100.0). `None` sends no command
     /// and leaves the device's corresponding setting unchanged.
-    pub lt_alock: Option<f32>,
+    pub lt_alock: Option<f64>,
     /// Station-ID beacon: seconds between IDs, armed by data TX
     /// (Python `id_interval`/`id_callsign`, callsign max 32 bytes).
     pub id_interval: Option<u64>,
@@ -2967,7 +3029,7 @@ pub enum RNodeConfigValidationError {
         maximum: f64,
     },
     #[error("must be finite, got {value}")]
-    NonFinite { field: RNodeConfigField, value: f32 },
+    NonFinite { field: RNodeConfigField, value: f64 },
 }
 
 impl RNodeConfigValidationError {
@@ -3046,7 +3108,7 @@ where
 
 fn validate_airtime(
     field: RNodeConfigField,
-    value: Option<f32>,
+    value: Option<f64>,
 ) -> Result<(), RNodeConfigValidationError> {
     let Some(value) = value else {
         return Ok(());
@@ -3057,7 +3119,7 @@ fn validate_airtime(
     if !(0.0..=100.0).contains(&value) {
         return Err(RNodeConfigValidationError::OutOfRange {
             field,
-            value: f64::from(value),
+            value,
             minimum: 0.0,
             maximum: 100.0,
         });
@@ -3107,20 +3169,20 @@ pub(crate) fn build_persist_bluetooth_enabled_sequence() -> Vec<u8> {
     build_command_stage(CMD_BT_CTRL, &[0x01])
 }
 
-/// Airtime-lock commands. Percent is encoded as `(percent * 100)` big-endian u16.
+/// Airtime-lock command word: Python `int(percent * 100)` in double
+/// precision, truncated toward zero, sent as a big-endian u16.
+pub(crate) fn airtime_lock_word(percent: f64) -> u16 {
+    (percent * 100.0) as u16
+}
+
+/// Airtime-lock commands, one `CMD_ST_ALOCK`/`CMD_LT_ALOCK` frame per limit.
 pub fn build_airtime_sequence(config: &RNodeConfig) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     if let Some(st) = config.st_alock {
-        let at = (st * 100.0) as u16;
-        let c1 = (at >> 8) as u8;
-        let c2 = (at & 0xFF) as u8;
-        kiss::frame_with_command_into(CMD_ST_ALOCK, &[c1, c2], &mut out);
+        kiss::frame_with_command_into(CMD_ST_ALOCK, &airtime_lock_word(st).to_be_bytes(), &mut out);
     }
     if let Some(lt) = config.lt_alock {
-        let at = (lt * 100.0) as u16;
-        let c1 = (at >> 8) as u8;
-        let c2 = (at & 0xFF) as u8;
-        kiss::frame_with_command_into(CMD_LT_ALOCK, &[c1, c2], &mut out);
+        kiss::frame_with_command_into(CMD_LT_ALOCK, &airtime_lock_word(lt).to_be_bytes(), &mut out);
     }
     out
 }
@@ -3212,13 +3274,13 @@ pub(crate) fn build_ble_radio_reassertion_stages(config: &RNodeConfig) -> Vec<Ve
     if let Some(st) = config.st_alock {
         stages.push(build_command_stage(
             CMD_ST_ALOCK,
-            &((st * 100.0) as u16).to_be_bytes(),
+            &airtime_lock_word(st).to_be_bytes(),
         ));
     }
     if let Some(lt) = config.lt_alock {
         stages.push(build_command_stage(
             CMD_LT_ALOCK,
-            &((lt * 100.0) as u16).to_be_bytes(),
+            &airtime_lock_word(lt).to_be_bytes(),
         ));
     }
 
@@ -3242,13 +3304,41 @@ pub fn build_radio_off_sequence() -> Vec<u8> {
     out
 }
 
-/// KISS sequence matching upstream RNodeInterface.detach(): radio off, then
-/// leave host-controlled mode so device UI state is reset before disconnect.
+/// KISS sequence matching upstream RNodeInterface.detach() for a device
+/// without a display: radio off, then leave host-controlled mode.
 pub fn build_detach_sequence() -> Vec<u8> {
-    let mut out = Vec::with_capacity(8);
+    build_detach_sequence_for_platform(None)
+}
+
+/// Upstream detach() for the detected platform: ESP32 and NRF52 devices have
+/// a display, so the external framebuffer is disabled first.
+pub fn build_detach_sequence_for_platform(platform: Option<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    if matches!(platform, Some(PLATFORM_ESP32 | PLATFORM_NRF52)) {
+        kiss::frame_with_command_into(CMD_FB_EXT, &[0x00], &mut out);
+    }
     kiss::frame_with_command_into(CMD_RADIO_STATE, &[RADIO_STATE_OFF], &mut out);
     kiss::frame_with_command_into(CMD_LEAVE, &[0xFF], &mut out);
     out
+}
+
+/// Python signal quality: SNR mapped onto the spreading factor's usable range,
+/// as a percentage rounded to one decimal and clamped to 0..=100.
+pub fn signal_quality(snr: f32, spreading_factor: u8) -> f32 {
+    let q_snr_min = Q_SNR_MIN_BASE - (f32::from(spreading_factor) - 7.0) * Q_SNR_STEP;
+    let quality = ((snr - q_snr_min) / (Q_SNR_MAX - q_snr_min) * 1000.0).round() / 10.0;
+    quality.clamp(0.0, 100.0)
+}
+
+/// Python readLoop's CMD_ERROR handling: the failure that takes the interface
+/// down, or `None` for the codes it only records.
+pub fn rnode_hardware_failure(code: u8) -> Option<&'static str> {
+    match code {
+        ERROR_INITRADIO => Some("Radio initialisation failure"),
+        ERROR_TXFAILED => Some("Hardware transmit failure"),
+        ERROR_MEMORY_LOW | ERROR_MODEM_TIMEOUT => None,
+        _ => Some("Unknown hardware failure"),
+    }
 }
 
 // Hot-path interface adapters pass this enum around directly; boxing the
@@ -3256,8 +3346,179 @@ pub fn build_detach_sequence() -> Vec<u8> {
 #[allow(clippy::large_enum_variant)]
 pub enum RNodeResponse {
     Packet(TransportMessage),
-    Ready(bool),
+    /// Python runs `process_queue` for a READY frame, whatever its payload.
+    Ready,
     None,
+}
+
+/// The last signal report of an RNode. Python keeps `r_stat_rssi`,
+/// `r_stat_snr` and `r_stat_q` on the interface, so they outlive packets and
+/// reconnects.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RNodeSignalStats {
+    pub rssi: Option<f32>,
+    pub snr: Option<f32>,
+    pub q: Option<f32>,
+}
+
+/// What an RNode last reported about its radio, kept as Python keeps the
+/// `r_*` attributes that `get_interface_stats()` reads (Reticulum.py).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RNodeRadioStats {
+    pub frequency: Option<u32>,
+    pub bandwidth: Option<u32>,
+    pub txpower: Option<i64>,
+    pub sf: Option<u8>,
+    pub cr: Option<u8>,
+    pub rssi: Option<i64>,
+    pub snr: Option<f64>,
+    pub q: Option<f64>,
+    pub airtime_short: f64,
+    pub airtime_long: f64,
+    pub channel_load_short: f64,
+    pub channel_load_long: f64,
+    pub noise_floor: Option<i64>,
+    pub interference: Option<i64>,
+    pub interference_last: Option<(f64, i64)>,
+    pub cpu_temp: Option<i64>,
+    pub battery_state: u8,
+    pub battery_percent: u8,
+}
+
+/// Which upstream class the report belongs to: their attributes differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RNodeRadioKind {
+    /// `RNodeInterface` (RNodeInterface.py).
+    Single,
+    /// `RNodeSubInterface`: its own radio settings and signal, airtime fixed
+    /// at 0.0 because the parent keeps channel time (RNodeMultiInterface.py).
+    Sub,
+}
+
+impl RNodeRadioStats {
+    /// Apply one deframed report from the device.
+    pub fn observe(&mut self, kind: RNodeRadioKind, command: u8, frame: &[u8]) {
+        let u32_at =
+            |f: &[u8]| (f.len() >= 4).then(|| u32::from_be_bytes([f[0], f[1], f[2], f[3]]));
+        let u16_at = |f: &[u8], i: usize| f64::from(u16::from_be_bytes([f[i], f[i + 1]]));
+        let offset = |byte: u8| i64::from(byte) - i64::from(RSSI_OFFSET);
+        match command {
+            CMD_FREQUENCY => self.frequency = u32_at(frame).or(self.frequency),
+            CMD_BANDWIDTH => self.bandwidth = u32_at(frame).or(self.bandwidth),
+            CMD_TXPOWER => {
+                if let Some(&byte) = frame.first() {
+                    // The multi-radio parent reads it signed (RNodeMultiInterface.py).
+                    self.txpower = Some(match kind {
+                        RNodeRadioKind::Single => i64::from(byte),
+                        RNodeRadioKind::Sub => i64::from(byte as i8),
+                    });
+                }
+            }
+            CMD_SF => self.sf = frame.first().copied().or(self.sf),
+            CMD_CR => self.cr = frame.first().copied().or(self.cr),
+            CMD_STAT_RSSI => {
+                if let Some(&byte) = frame.first() {
+                    self.rssi = Some(offset(byte));
+                }
+            }
+            CMD_STAT_SNR => {
+                if let Some(&byte) = frame.first() {
+                    let snr = f64::from(byte as i8) * 0.25;
+                    self.snr = Some(snr);
+                    if let Some(sf) = self.sf {
+                        // Python rounds the quality to one decimal in f64.
+                        let q = f64::from(signal_quality(snr as f32, sf));
+                        self.q = Some((q * 10.0).round() / 10.0);
+                    }
+                }
+            }
+            CMD_STAT_CHTM if kind == RNodeRadioKind::Single && frame.len() >= 11 => {
+                self.airtime_short = u16_at(frame, 0) / 100.0;
+                self.airtime_long = u16_at(frame, 2) / 100.0;
+                self.channel_load_short = u16_at(frame, 4) / 100.0;
+                self.channel_load_long = u16_at(frame, 6) / 100.0;
+                self.noise_floor = Some(offset(frame[9]));
+                if frame[10] == 0xFF {
+                    self.interference = None;
+                } else {
+                    let dbm = offset(frame[10]);
+                    self.interference = Some(dbm);
+                    self.interference_last = Some((rns_transport::now_f64(), dbm));
+                }
+            }
+            CMD_STAT_BAT if kind == RNodeRadioKind::Single => {
+                if let Some((state, percent)) = decode_battery_status(frame) {
+                    self.battery_state = state;
+                    self.battery_percent = percent;
+                }
+            }
+            CMD_STAT_TEMP if kind == RNodeRadioKind::Single => {
+                if let Some(&byte) = frame.first() {
+                    self.cpu_temp = decode_temperature_byte(byte).map(i64::from);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The keys Python's `get_interface_stats()` gives this interface.
+    pub fn stat_keys(
+        &self,
+        kind: RNodeRadioKind,
+    ) -> Vec<(&'static str, rns_transport::messages::InterfaceStatValue)> {
+        use rns_transport::messages::InterfaceStatValue as V;
+        let int = |v: Option<i64>| v.map_or(V::None, V::Int);
+        let float = |v: Option<f64>| v.map_or(V::None, V::Float);
+        let mut keys = vec![
+            ("rssi", int(self.rssi)),
+            ("snr", float(self.snr)),
+            ("signal_quality", float(self.q)),
+            ("frequency", int(self.frequency.map(i64::from))),
+            ("bandwidth", int(self.bandwidth.map(i64::from))),
+            ("txpower", int(self.txpower)),
+            ("sf", int(self.sf.map(i64::from))),
+            ("cr", int(self.cr.map(i64::from))),
+            ("airtime_short", V::Float(self.airtime_short)),
+            ("airtime_long", V::Float(self.airtime_long)),
+            ("channel_load_short", V::Float(self.channel_load_short)),
+            ("channel_load_long", V::Float(self.channel_load_long)),
+        ];
+        if kind == RNodeRadioKind::Single {
+            keys.push(("noise_floor", int(self.noise_floor)));
+            keys.push(("interference", int(self.interference)));
+            keys.push(("cpu_temp", int(self.cpu_temp)));
+            if let Some((ts, dbm)) = self.interference_last {
+                keys.push(("interference_last_ts", V::Float(ts)));
+                keys.push(("interference_last_dbm", V::Int(dbm)));
+            }
+            // RNodeInterface.get_battery_state_string (RNodeInterface.py).
+            match self.battery_state {
+                0x00 => {}
+                0x01 => keys.push(("battery_state", V::Str("discharging".into()))),
+                0x02 => keys.push(("battery_state", V::Str("charging".into()))),
+                0x03 => keys.push(("battery_state", V::Str("charged".into()))),
+                _ => keys.push(("battery_state", V::Str("unknown".into()))),
+            }
+            keys.push(("battery_percent", V::Int(i64::from(self.battery_percent))));
+        }
+        keys
+    }
+
+    /// An inspection callback reporting the shared radio state.
+    pub fn inspection(
+        stats: Arc<std::sync::Mutex<Self>>,
+        kind: RNodeRadioKind,
+    ) -> rns_transport::messages::InterfaceInspectionSource {
+        rns_transport::messages::InterfaceInspectionSource::new(move || {
+            rns_transport::messages::InterfaceInspectionSnapshot {
+                radio: stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stat_keys(kind),
+                ..Default::default()
+            }
+        })
+    }
 }
 
 /// Python: raw unsigned RSSI byte minus `RSSI_OFFSET` (157) → dBm.
@@ -3283,46 +3544,51 @@ pub fn decode_temperature_byte(byte: u8) -> Option<i8> {
         .then_some(temperature_c as i8)
 }
 
-/// Dispatch decoded KISS frame; shared by serial and BLE transports.
+/// Dispatch one decoded KISS frame; shared by the serial, TCP, BLE and Android
+/// USB transports. `spreading_factor` is the one the device last reported.
 pub fn process_rnode_response(
     cmd: u8,
     frame: &[u8],
     id: InterfaceId,
-    last_rssi: &mut Option<f32>,
-    last_snr: &mut Option<f32>,
+    signal: &mut RNodeSignalStats,
+    spreading_factor: Option<u8>,
 ) -> RNodeResponse {
     match cmd {
         kiss::CMD_DATA => {
             if frame.is_empty() {
                 return RNodeResponse::None;
             }
-            let msg = TransportMessage::Inbound(InboundPacket {
+            RNodeResponse::Packet(TransportMessage::Inbound(InboundPacket {
                 raw: Bytes::copy_from_slice(frame),
                 interface_id: id,
-                rssi: *last_rssi,
-                snr: *last_snr,
-                q: None,
-            });
-            // RSSI/SNR stats attach to the next data frame; clear once consumed.
-            *last_rssi = None;
-            *last_snr = None;
-            RNodeResponse::Packet(msg)
+                rssi: signal.rssi,
+                snr: signal.snr,
+                q: signal.q,
+            }))
         }
         CMD_STAT_RSSI => {
-            if !frame.is_empty() {
-                *last_rssi = Some(decode_rssi_byte(frame[0]));
+            if let Some(&byte) = frame.first() {
+                signal.rssi = Some(decode_rssi_byte(byte));
             }
             RNodeResponse::None
         }
         CMD_STAT_SNR => {
-            if !frame.is_empty() {
-                *last_snr = Some(decode_snr_byte(frame[0]));
+            if let Some(&byte) = frame.first() {
+                let snr = decode_snr_byte(byte);
+                signal.snr = Some(snr);
+                // Python keeps the old quality until the device has reported its SF.
+                if let Some(spreading_factor) = spreading_factor {
+                    signal.q = Some(signal_quality(snr, spreading_factor));
+                }
             }
             RNodeResponse::None
         }
         CMD_READY => {
-            let is_ready = frame.first().copied().unwrap_or(0) != 0;
-            RNodeResponse::Ready(is_ready)
+            if frame.is_empty() {
+                RNodeResponse::None
+            } else {
+                RNodeResponse::Ready
+            }
         }
         CMD_DETECT => {
             if frame.first().copied() == Some(DETECT_RESP) {
@@ -3332,7 +3598,7 @@ pub fn process_rnode_response(
         }
         CMD_RADIO_STATE => {
             if frame.first().copied() == Some(RADIO_STATE_ON) {
-                tracing::info!(id, "RNode radio online");
+                rns_transport::notice!(id, "RNode radio online");
             } else {
                 tracing::warn!(id, "RNode radio offline");
             }
@@ -3530,8 +3796,12 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
     let background = crate::background_announce::register(&tx)?;
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let name = config.name.clone();
+    let python_identity =
+        rns_transport::messages::InterfaceIdentity::bracketed("RNodeInterface", &name);
+    let radio_stats = Arc::new(std::sync::Mutex::new(RNodeRadioStats::default()));
+    let task_radio_stats = radio_stats.clone();
     let mode = config.mode;
-    // Python RNodeInterface.py:333-343: oversized callsigns disable beaconing.
+    // Python RNodeInterface.py: oversized callsigns disable beaconing.
     let beacon: Option<(Duration, Bytes)> = config
         .id_interval
         .zip(config.id_callsign.clone())
@@ -3553,6 +3823,9 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
     // bounded capability admission after detect and before any init bytes.
     // Only a deterministic capability rejection fails spawn; transient startup
     // failures join the same periodic retry as an unavailable port.
+    if opened.is_some() {
+        tokio::time::sleep(RNODE_STARTUP_SETTLE).await;
+    }
     let initial_generation = match opened {
         Some(port) if options.requires_capability_admission() => {
             match start_strict_rnode_generation(
@@ -3575,7 +3848,11 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                     },
                 )),
                 Err(RNodeSpawnError::CapabilityAdmission(error))
-                    if !matches!(error, RNodeCapabilityAdmissionError::ResponseTimedOut) =>
+                    if !matches!(
+                        error,
+                        RNodeCapabilityAdmissionError::ResponseTimedOut
+                            | RNodeCapabilityAdmissionError::DeviceError
+                    ) =>
                 {
                     return Err(RNodeSpawnError::CapabilityAdmission(error));
                 }
@@ -3636,10 +3913,16 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
     let task_config = config.clone();
     let task_port_cfg = port_cfg.clone();
     let task_name = config.name.clone();
+    let readiness_deadline = match &port_cfg {
+        #[cfg(feature = "serial")]
+        PortConfig::Serial { .. } => RNODE_SERIAL_READINESS_DEADLINE,
+        PortConfig::Tcp { .. } => RNODE_TCP_READINESS_DEADLINE,
+    };
     let read_task = tokio::spawn(async move {
         let mut snapshot_publisher = initial_snapshot_publisher;
         let _stop_guard = stop_guard;
         let mut next_generation = initial_generation;
+        let mut signal = RNodeSignalStats::default();
         if next_generation.is_none() {
             tokio::select! {
                 _ = stop_rx.recv() => {
@@ -3697,6 +3980,16 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                         }
                     };
 
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.recv() => {
+                            tracing::info!(name = %task_name, "RNode stop requested during reconnect settle");
+                            snapshot_publisher.shutting_down(RNodeRuntimeReason::StopRequested);
+                            snapshot_publisher.stopped(RNodeRuntimeReason::StopRequested);
+                            return;
+                        }
+                        _ = tokio::time::sleep(RNODE_STARTUP_SETTLE) => {}
+                    }
                     let reconnect_writer = match spawn_rnode_generation_writer(
                         &opened,
                         &task_config,
@@ -3766,14 +4059,16 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                                     "RNode stop requested during admitted reconnect init"
                                 );
                                 snapshot_publisher.shutting_down(RNodeRuntimeReason::StopRequested);
-                                let _ = send_detach_request(&reconnect_writer.control_tx, id).await;
+                                let _ = send_detach_request(&reconnect_writer.control_tx, id, None)
+                                    .await;
                                 reconnect_writer.cancel();
                                 let _ = finish_rnode_writer(reconnect_writer).await;
                                 snapshot_publisher.stopped(RNodeRuntimeReason::StopRequested);
                                 return;
                             }
                             Err(RNodeStrictPreflightError::Capability(
-                                RNodeCapabilityAdmissionError::ResponseTimedOut,
+                                RNodeCapabilityAdmissionError::ResponseTimedOut
+                                | RNodeCapabilityAdmissionError::DeviceError,
                             )) => {
                                 carrier_online_r.store(false, Ordering::SeqCst);
                                 online_r.store(false, Ordering::SeqCst);
@@ -3867,7 +4162,8 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                                     "RNode stop requested during reconnect startup"
                                 );
                                 snapshot_publisher.shutting_down(RNodeRuntimeReason::StopRequested);
-                                let _ = send_detach_request(&reconnect_writer.control_tx, id).await;
+                                let _ = send_detach_request(&reconnect_writer.control_tx, id, None)
+                                    .await;
                                 reconnect_writer.cancel();
                                 let _ = finish_rnode_writer(reconnect_writer).await;
                                 snapshot_publisher.stopped(RNodeRuntimeReason::StopRequested);
@@ -3907,6 +4203,8 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
 
             carrier_online_r.store(true, Ordering::SeqCst);
             online_r.store(false, Ordering::SeqCst);
+            let readiness_by = matches!(protocol_seed, RNodeGenerationProtocolSeed::Legacy)
+                .then(|| tokio::time::Instant::now() + readiness_deadline);
             let mut protocol_state = match protocol_seed {
                 RNodeGenerationProtocolSeed::Legacy => {
                     let state = RNodeProtocolState::with_effective_settings(protocol_target);
@@ -3944,11 +4242,13 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
 
             let mut deframer = kiss::RawKissDeframer::new();
             let mut buf = [0u8; 1024];
-            let mut last_rssi: Option<f32> = None;
-            let mut last_snr: Option<f32> = None;
+            let mut platform: Option<u8> = None;
+            let mut became_ready = false;
             let mut transport_closed = false;
             let mut stop_requested = false;
             let mut read_task_failed = false;
+            let mut hardware_failure = false;
+            let mut io_failed = false;
             let mut configuration_rejected = None;
 
             loop {
@@ -3956,12 +4256,22 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                     tracing::info!(name = %task_name, "RNode stop requested");
                     online_r.store(false, Ordering::SeqCst);
                     snapshot_publisher.shutting_down(RNodeRuntimeReason::StopRequested);
-                    let _ = send_detach_request(&control_tx, id).await;
+                    let _ = send_detach_request(&control_tx, id, platform).await;
                     stop_requested = true;
                     break;
                 }
                 if generation_writer.task.is_finished() || !carrier_online_r.load(Ordering::SeqCst)
                 {
+                    io_failed = true;
+                    break;
+                }
+                became_ready |= online_r.load(Ordering::SeqCst);
+                if !became_ready && readiness_by.is_some_and(|by| tokio::time::Instant::now() >= by)
+                {
+                    tracing::warn!(
+                        name = %task_name,
+                        "Could not detect and configure RNode, reconnecting"
+                    );
                     break;
                 }
                 let result =
@@ -3973,17 +4283,51 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                         buf = b;
                         if n > 0 {
                             for (cmd, frame) in deframer.feed(&buf[..n]) {
+                                match (cmd, frame.as_slice()) {
+                                    (CMD_PLATFORM, [value]) => platform = Some(*value),
+                                    (CMD_RESET, _) => {
+                                        // Python acts on a reset only from an online ESP32.
+                                        if frame.as_slice() == [0xF8]
+                                            && platform == Some(PLATFORM_ESP32)
+                                            && online_r.load(Ordering::SeqCst)
+                                        {
+                                            tracing::error!(
+                                                name = %task_name,
+                                                "Detected reset while device was online, reinitialising device"
+                                            );
+                                            hardware_failure = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    (CMD_ERROR, [code, ..]) => {
+                                        if let Some(failure) = rnode_hardware_failure(*code) {
+                                            tracing::error!(
+                                                name = %task_name,
+                                                error_code = *code,
+                                                "RNode hardware error: {failure}"
+                                            );
+                                            hardware_failure = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 let effect = protocol_state.apply_frame(cmd, &frame);
                                 // Publish Ready only after the public handle and
                                 // packet gate reflect the same reducer state.
                                 sync_rnode_interface_online(&online_r, &protocol_state);
                                 snapshot_publisher.protocol_effect(&protocol_state, effect);
+                                task_radio_stats
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .observe(RNodeRadioKind::Single, cmd, &frame);
                                 match process_rnode_response(
                                     cmd,
                                     &frame,
                                     id,
-                                    &mut last_rssi,
-                                    &mut last_snr,
+                                    &mut signal,
+                                    protocol_state.evidence().spreading_factor,
                                 ) {
                                     RNodeResponse::Packet(msg) => {
                                         rxb_r.fetch_add(
@@ -3996,13 +4340,11 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                                             break;
                                         }
                                     }
-                                    RNodeResponse::Ready(is_ready) => {
-                                        apply_rnode_ready_permit(&ready, &frame, is_ready);
-                                    }
+                                    RNodeResponse::Ready => ready.store(true, Ordering::SeqCst),
                                     RNodeResponse::None => {}
                                 }
                             }
-                            if transport_closed {
+                            if transport_closed || hardware_failure {
                                 break;
                             }
                             // Settings the radio cannot use only fail again, and
@@ -4014,7 +4356,7 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                                     "RNode rejected the configured settings"
                                 );
                                 online_r.store(false, Ordering::SeqCst);
-                                let _ = send_detach_request(&control_tx, id).await;
+                                let _ = send_detach_request(&control_tx, id, platform).await;
                                 configuration_rejected = Some(rejected);
                                 break;
                             }
@@ -4022,6 +4364,7 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                     }
                     Ok(Err((_port, e))) => {
                         tracing::warn!(error = %e, "RNode read error");
+                        io_failed = true;
                         break;
                     }
                     Err(e) => {
@@ -4058,7 +4401,11 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
                 return;
             }
 
-            snapshot_publisher.connection_lost();
+            if rnode_session_hardware_failure(transport, hardware_failure, io_failed) {
+                snapshot_publisher.connection_failed();
+            } else {
+                snapshot_publisher.connection_lost();
+            }
             tracing::info!(name = %task_name, "RNode reconnecting");
             tokio::select! {
                 _ = stop_rx.recv() => {
@@ -4090,7 +4437,10 @@ pub async fn spawn_rnode_interface_with_driver_and_options(
         online,
         rxb: Some(shared_rxb),
         txb: Some(shared_txb),
-        inspection: None,
+        inspection: Some(
+            RNodeRadioStats::inspection(radio_stats, RNodeRadioKind::Single)
+                .with_identity(python_identity),
+        ),
         tx,
         read_task,
     };
@@ -4476,14 +4826,12 @@ mod tests {
 
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     fn apply_scripted_ready_frame(ready: &AtomicBool, frame: &[u8]) {
-        let mut last_rssi = None;
-        let mut last_snr = None;
-        let RNodeResponse::Ready(is_ready) =
-            process_rnode_response(CMD_READY, frame, 0x5C71, &mut last_rssi, &mut last_snr)
-        else {
-            panic!("CMD_READY must produce a readiness response");
-        };
-        apply_rnode_ready_permit(ready, frame, is_ready);
+        let mut signal = RNodeSignalStats::default();
+        if let RNodeResponse::Ready =
+            process_rnode_response(CMD_READY, frame, 0x5C71, &mut signal, None)
+        {
+            ready.store(true, Ordering::SeqCst);
+        }
     }
 
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
@@ -4713,21 +5061,21 @@ mod tests {
         assert_invalid_config_field(&config, RNodeConfigField::TxPower);
         config.tx_power = 14;
 
-        config.st_alock = Some(-f32::EPSILON);
+        config.st_alock = Some(-f64::EPSILON);
         assert_invalid_config_field(&config, RNodeConfigField::ShortTermAirtime);
-        config.st_alock = Some(100.0 + f32::EPSILON * 100.0);
+        config.st_alock = Some(100.0 + f64::EPSILON * 100.0);
         assert_invalid_config_field(&config, RNodeConfigField::ShortTermAirtime);
         config.st_alock = None;
 
-        config.lt_alock = Some(-f32::EPSILON);
+        config.lt_alock = Some(-f64::EPSILON);
         assert_invalid_config_field(&config, RNodeConfigField::LongTermAirtime);
-        config.lt_alock = Some(100.0 + f32::EPSILON * 100.0);
+        config.lt_alock = Some(100.0 + f64::EPSILON * 100.0);
         assert_invalid_config_field(&config, RNodeConfigField::LongTermAirtime);
     }
 
     #[test]
     fn test_rnode_config_validation_rejects_non_finite_airtime() {
-        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut config = RNodeConfig::new("rnode0", "/dev/ttyACM0");
             config.st_alock = Some(invalid);
             assert_invalid_config_field(&config, RNodeConfigField::ShortTermAirtime);
@@ -4754,7 +5102,7 @@ mod tests {
         assert!(!message.contains("port parse"), "{message}");
     }
 
-    /// Python parity (RNodeInterface.py:878,880): RSSI = raw byte − 157,
+    /// Python parity (RNodeInterface.py): RSSI = raw byte − 157,
     /// SNR = signed byte × 0.25.
     #[test]
     fn test_rssi_snr_decode_matches_python() {
@@ -4764,11 +5112,10 @@ mod tests {
         assert_eq!(decode_snr_byte(20), 5.0);
         assert_eq!(decode_snr_byte(0xF6), -2.5); // -10 as i8
 
-        let mut rssi = None;
-        let mut snr = None;
-        let resp = process_rnode_response(CMD_STAT_RSSI, &[67], 0, &mut rssi, &mut snr);
+        let mut signal = RNodeSignalStats::default();
+        let resp = process_rnode_response(CMD_STAT_RSSI, &[67], 0, &mut signal, None);
         assert!(matches!(resp, RNodeResponse::None));
-        assert_eq!(rssi, Some(-90.0));
+        assert_eq!(signal.rssi, Some(-90.0));
     }
 
     #[test]
@@ -4909,7 +5256,7 @@ mod tests {
         );
     }
 
-    /// Byte-exact vs Python `setSTALock`/`setLTALock` (RNodeInterface.py:612-630):
+    /// Byte-exact vs Python `setSTALock`/`setLTALock` (RNodeInterface.py):
     /// `at = int(pct * 100)` big-endian u16, KISS-escaped, framed per command.
     #[test]
     fn test_airtime_sequence_matches_python_encoding() {
@@ -5240,7 +5587,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
             release.release_flush();
         });
-        send_detach_request(&writer.control_tx, 0x5C71)
+        send_detach_request(&writer.control_tx, 0x5C71, None)
             .await
             .expect("retained reconnect writer must detach");
         assert_eq!(
@@ -5634,6 +5981,7 @@ mod tests {
                     .writes()
                     .iter()
                     .any(|write| write == &framed_payload)
+                    && txb.load(Ordering::Relaxed) == payload.len() as u64
             },
             "permitted flow-stalled payload did not complete",
         )
@@ -5834,11 +6182,8 @@ mod tests {
             (first.len() + second.len()) as u64
         );
 
-        // Malformed frames have no operational effect, while an exact-width
-        // zero frame explicitly retains the blocked state.
+        // An empty READY has no operational effect.
         apply_scripted_ready_frame(&ready, &[]);
-        apply_scripted_ready_frame(&ready, &[0x01, 0x00]);
-        apply_scripted_ready_frame(&ready, &[0x00]);
         tokio::time::sleep(RNODE_FLOW_POLL_INTERVAL * 3).await;
         assert_eq!(
             scripted.writes(),
@@ -5849,7 +6194,8 @@ mod tests {
             (first.len() + second.len()) as u64
         );
 
-        apply_scripted_ready_frame(&ready, &[0x01]);
+        // Like Python, a READY carrying 0x00 still releases the queue.
+        apply_scripted_ready_frame(&ready, &[0x00]);
         wait_for_scripted_writer(&scripted, |state| state.flush_calls == 4).await;
         assert_eq!(
             scripted.writes(),
@@ -5866,7 +6212,7 @@ mod tests {
         );
         assert!(!ready.load(Ordering::SeqCst));
 
-        send_detach_request(&writer.control_tx, 0x5C71)
+        send_detach_request(&writer.control_tx, 0x5C71, None)
             .await
             .expect("flow-bypass writer must detach");
         assert_eq!(
@@ -5928,7 +6274,7 @@ mod tests {
         assert_eq!(scripted.writes(), vec![kiss::frame(&payload)]);
         assert_eq!(txb.load(Ordering::Relaxed), payload.len() as u64);
         assert!(ready.load(Ordering::SeqCst));
-        apply_scripted_ready_frame(&ready, &[0x00]);
+        ready.store(false, Ordering::SeqCst);
 
         tokio::time::sleep(beacon_interval).await;
         let control = vec![0xD1, 0xD2];
@@ -5965,7 +6311,7 @@ mod tests {
         );
         assert!(!ready.load(Ordering::SeqCst));
 
-        send_detach_request(&writer.control_tx, 0x5C71)
+        send_detach_request(&writer.control_tx, 0x5C71, None)
             .await
             .expect("flow/beacon writer must detach");
         finish_rnode_writer(writer).await;
@@ -6016,7 +6362,7 @@ mod tests {
                 + (callsign.len() * packets.len()) as u64
         );
 
-        send_detach_request(&writer.control_tx, 0x5C71)
+        send_detach_request(&writer.control_tx, 0x5C71, None)
             .await
             .expect("continuous-lane writer must detach");
         finish_rnode_writer(writer).await;
@@ -6038,7 +6384,7 @@ mod tests {
             ),
         );
 
-        send_detach_request(&writer.control_tx, 0x5C71)
+        send_detach_request(&writer.control_tx, 0x5C71, None)
             .await
             .expect("detach must be acknowledged after flush");
         assert_eq!(scripted.flush_calls(), 1);
@@ -6108,7 +6454,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let failure = tokio::time::timeout(
             Duration::from_secs(2),
-            send_detach_request(&writer.control_tx, 0x5C71),
+            send_detach_request(&writer.control_tx, 0x5C71, None),
         )
         .await
         .expect("outer detach test timeout elapsed")
@@ -6238,7 +6584,7 @@ mod tests {
             vec![kiss::frame(&old_first), kiss::frame(&new_packet)]
         );
 
-        send_detach_request(&new_writer.control_tx, 0x5C71)
+        send_detach_request(&new_writer.control_tx, 0x5C71, None)
             .await
             .expect("new generation writer must detach");
         finish_rnode_writer(new_writer).await;
@@ -6318,7 +6664,7 @@ mod tests {
             "only the new generation's attempted payload may account"
         );
 
-        send_detach_request(&next_writer.control_tx, 0x5C71)
+        send_detach_request(&next_writer.control_tx, 0x5C71, None)
             .await
             .expect("next generation writer must detach");
         finish_rnode_writer(next_writer).await;
@@ -6363,7 +6709,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(scripted.writes().len(), 2, "beacon must disarm itself");
 
-        send_detach_request(&writer.control_tx, 0x5C71)
+        send_detach_request(&writer.control_tx, 0x5C71, None)
             .await
             .expect("beacon writer must detach");
         assert_eq!(
@@ -6631,7 +6977,7 @@ mod tests {
 
             assert_eq!(read_exact_tcp(&mut stream, init.len()), init);
             init_tx.send(()).unwrap();
-            if echo_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            if echo_rx.recv_timeout(Duration::from_secs(6)).is_err() {
                 return;
             }
             let mut active = strict_radio_echoes(&server_config);
@@ -6701,7 +7047,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(read_exact_tcp(&mut stream, detect.len()), detect);
             assert_eq!(
@@ -6761,7 +7107,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(read_exact_tcp(&mut stream, detect.len()), detect);
             assert_eq!(
@@ -6784,7 +7130,7 @@ mod tests {
             // As upstream, a silent radio is retried rather than abandoned.
             let (mut retry, _) = listener.accept().unwrap();
             retry
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(read_exact_tcp(&mut retry, detect.len()), detect);
             retried_tx.send(()).unwrap();
@@ -6837,7 +7183,7 @@ mod tests {
             std::io::Write::write_all(&mut first, &strict_capability_responses(0xB8)).unwrap();
             assert_eq!(read_exact_tcp(&mut first, init.len()), init);
             first_tx.send(()).unwrap();
-            close_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            close_rx.recv_timeout(Duration::from_secs(6)).unwrap();
             drop(first);
 
             let (mut second, _) = listener.accept().unwrap();
@@ -6946,7 +7292,7 @@ mod tests {
             std::io::Write::write_all(&mut first, &strict_capability_responses(0xB8)).unwrap();
             assert_eq!(read_exact_tcp(&mut first, init.len()), init);
             first_tx.send(()).unwrap();
-            close_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            close_rx.recv_timeout(Duration::from_secs(6)).unwrap();
             drop(first);
 
             // This failed connection receives one ROM request and no init
@@ -7006,7 +7352,7 @@ mod tests {
         let mut state = spawned.driver.watch();
         wait_for_rnode_snapshot(&mut state, |snapshot| snapshot.connection_generation == 1).await;
         close_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), third_rx.recv())
+        tokio::time::timeout(Duration::from_secs(15), third_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -7070,7 +7416,7 @@ mod tests {
             std::io::Write::write_all(&mut first, &strict_capability_responses(0xB8)).unwrap();
             assert_eq!(read_exact_tcp(&mut first, init.len()), init);
             first_tx.send(()).unwrap();
-            close_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            close_rx.recv_timeout(Duration::from_secs(6)).unwrap();
             drop(first);
 
             let (mut second, _) = listener.accept().unwrap();
@@ -7138,7 +7484,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             std::io::Write::write_all(&mut stream, &responses).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            let _ = release_rx.recv_timeout(Duration::from_secs(6));
         });
 
         let port = RNodeStream::connect_tcp(&addr.to_string()).unwrap();
@@ -7173,7 +7519,7 @@ mod tests {
         ));
 
         scripted.release_flush();
-        send_detach_request(&writer.control_tx, 0xCA95)
+        send_detach_request(&writer.control_tx, 0xCA95, None)
             .await
             .expect("detach must follow an init that may have reached the radio");
         assert_eq!(
@@ -7683,7 +8029,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut stream, expected_startup.len()),
@@ -7781,7 +8127,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut stream, expected_startup.len()),
@@ -7867,7 +8213,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut stream, expected_startup.len()),
@@ -7940,7 +8286,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut stream, expected_startup.len()),
@@ -7971,7 +8317,7 @@ mod tests {
             }
             std::io::Write::write_all(&mut stream, &readiness).unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             packet_tx
                 .send(read_exact_tcp(&mut stream, server_expected_packet.len()))
@@ -8080,12 +8426,12 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let startup = read_exact_tcp(&mut stream, server_expected_startup.len());
             accepted_tx.send(startup).unwrap();
             if send_responses_rx
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(Duration::from_secs(6))
                 .is_err()
             {
                 return;
@@ -8102,7 +8448,7 @@ mod tests {
             kiss::frame_with_command_into(CMD_READY, &[1], &mut responses);
             kiss::frame_with_command_into(kiss::CMD_DATA, b"snapshot-barrier", &mut responses);
             std::io::Write::write_all(&mut stream, &responses).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            let _ = release_rx.recv_timeout(Duration::from_secs(6));
         });
 
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(8);
@@ -8208,14 +8554,14 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_nodelay(true).unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut stream, expected_startup.len()),
                 expected_startup
             );
             accepted_tx.send(()).unwrap();
-            if start_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            if start_rx.recv_timeout(Duration::from_secs(6)).is_err() {
                 return;
             }
 
@@ -8231,11 +8577,10 @@ mod tests {
             kiss::frame_with_command_into(CMD_RADIO_STATE, &[2], &mut malformed);
             kiss::frame_with_command_into(CMD_READY, &[0, 1], &mut malformed);
             kiss::frame_with_command_into(CMD_RESET, &[0], &mut malformed);
-            kiss::frame_with_command_into(CMD_ERROR, &[0x7F], &mut malformed);
             kiss::frame_with_command_into(kiss::CMD_DATA, &server_first_packet, &mut malformed);
             write_fragmented_tcp(&mut stream, &malformed);
 
-            if continue_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            if continue_rx.recv_timeout(Duration::from_secs(6)).is_err() {
                 return;
             }
             let mut valid = Vec::new();
@@ -8267,7 +8612,7 @@ mod tests {
             }
             kiss::frame_with_command_into(kiss::CMD_DATA, &server_final_packet, &mut valid);
             write_fragmented_tcp(&mut stream, &valid);
-            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            let _ = release_rx.recv_timeout(Duration::from_secs(6));
         });
 
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(8);
@@ -8365,7 +8710,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut first, _) = listener.accept().unwrap();
             first
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut first, expected_startup.len()),
@@ -8381,13 +8726,13 @@ mod tests {
             kiss::frame_with_command_into(kiss::CMD_DATA, &server_ready_barrier, &mut ready_frames);
             std::io::Write::write_all(&mut first, &ready_frames).unwrap();
             accepted_tx.send(1).unwrap();
-            if close_first_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            if close_first_rx.recv_timeout(Duration::from_secs(6)).is_err() {
                 return;
             }
             first.shutdown(std::net::Shutdown::Both).unwrap();
 
             listener.set_nonblocking(true).unwrap();
-            let accept_deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let accept_deadline = std::time::Instant::now() + Duration::from_secs(6);
             let (mut second, _) = loop {
                 match listener.accept() {
                     Ok(connection) => break connection,
@@ -8402,14 +8747,14 @@ mod tests {
             };
             second.set_nonblocking(false).unwrap();
             second
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut second, expected_startup.len()),
                 expected_startup
             );
             accepted_tx.send(2).unwrap();
-            let _ = release_second_rx.recv_timeout(Duration::from_secs(3));
+            let _ = release_second_rx.recv_timeout(Duration::from_secs(6));
         });
 
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(8);
@@ -8447,6 +8792,8 @@ mod tests {
             disconnected.reason,
             Some(RNodeRuntimeReason::ConnectionLost)
         );
+        // Python's loop only exits when the TCP connection drops.
+        assert_eq!(disconnected.hardware_failure_total, 0);
         assert_protocol_observations_unknown(&disconnected);
 
         assert_eq!(
@@ -8474,6 +8821,158 @@ mod tests {
     }
 
     #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+    #[test]
+    fn hardware_failures_are_device_faults_and_failed_serial_ports() {
+        use RNodeTransportClass::{Serial, Tcp};
+        for transport in [Serial, Tcp] {
+            assert!(rnode_session_hardware_failure(transport, true, false));
+            assert!(!rnode_session_hardware_failure(transport, false, false));
+        }
+        assert!(rnode_session_hardware_failure(Serial, false, true));
+        assert!(!rnode_session_hardware_failure(Tcp, false, true));
+    }
+
+    #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
+    #[tokio::test]
+    async fn test_rnode_driver_counts_a_reported_hardware_error_and_reconnects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = RNodeConfig::new("rnode-hardware-error", &format!("tcp://{addr}"));
+        let target = RNodeProtocolTarget::new(
+            config.frequency,
+            config.bandwidth,
+            config.spreading_factor,
+            config.coding_rate,
+            config.tx_power,
+        );
+        let expected_startup = tcp_startup_bytes(&config);
+        let (fault_tx, fault_rx) = std::sync::mpsc::channel();
+        let (reconnected_tx, mut reconnected_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(
+                read_exact_tcp(&mut first, expected_startup.len()),
+                expected_startup
+            );
+            let mut ready_frames = Vec::new();
+            for (command, payload) in protocol_required_frames(target)
+                .into_iter()
+                .chain(post_radio_on_echoes(target))
+            {
+                kiss::frame_with_command_into(command, &payload, &mut ready_frames);
+            }
+            std::io::Write::write_all(&mut first, &ready_frames).unwrap();
+            fault_rx.recv_timeout(Duration::from_secs(6)).unwrap();
+            std::io::Write::write_all(
+                &mut first,
+                &kiss::frame_with_command(CMD_ERROR, &[ERROR_TXFAILED]),
+            )
+            .unwrap();
+
+            let (mut second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(
+                read_exact_tcp(&mut second, expected_startup.len()),
+                expected_startup
+            );
+            reconnected_tx.send(()).unwrap();
+        });
+
+        let id = 0xE0F2;
+        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
+        let spawned = spawn_rnode_interface_with_driver(config, id, transport_tx)
+            .await
+            .unwrap();
+        spawned.interface.owner.mark_registered();
+        let mut state = spawned.driver.watch();
+        let ready = wait_for_rnode_snapshot(&mut state, |snapshot| {
+            snapshot.phase == RNodeRuntimePhase::Ready
+        })
+        .await;
+        assert_eq!(ready.hardware_failure_total, 0);
+
+        fault_tx.send(()).unwrap();
+        let failed = wait_for_rnode_snapshot(&mut state, |snapshot| {
+            snapshot.phase == RNodeRuntimePhase::ReconnectBackoff
+        })
+        .await;
+        assert_eq!(failed.hardware_failure_total, 1);
+        assert_eq!(failed.disconnect_total, 1);
+
+        tokio::time::timeout(Duration::from_secs(10), reconnected_rx.recv())
+            .await
+            .expect("the driver must keep reconnecting after a hardware error")
+            .unwrap();
+        stop_rnode_interface(id);
+        let _ = spawned.interface.read_task.await;
+        server.join().unwrap();
+    }
+
+    // macOS pseudo terminals refuse the baud-rate ioctl the driver's open issues.
+    #[cfg(all(feature = "serial", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_rnode_driver_counts_a_failed_serial_port() {
+        use serialport::SerialPort;
+        use std::io::{Read, Write};
+
+        let (mut master, slave) = serialport::TTYPort::pair().unwrap();
+        let config = RNodeConfig::new("rnode-serial-failure", &slave.name().unwrap());
+        let target = RNodeProtocolTarget::new(
+            config.frequency,
+            config.bandwidth,
+            config.spreading_factor,
+            config.coding_rate,
+            config.tx_power,
+        );
+        let expected_startup = tcp_startup_bytes(&config);
+        let (unplug_tx, unplug_rx) = std::sync::mpsc::channel::<()>();
+        let device = std::thread::spawn(move || {
+            master.set_timeout(Duration::from_secs(8)).unwrap();
+            let mut startup = vec![0; expected_startup.len()];
+            master.read_exact(&mut startup).unwrap();
+            assert_eq!(startup, expected_startup);
+            let mut ready_frames = Vec::new();
+            for (command, payload) in protocol_required_frames(target)
+                .into_iter()
+                .chain(post_radio_on_echoes(target))
+            {
+                kiss::frame_with_command_into(command, &payload, &mut ready_frames);
+            }
+            master.write_all(&ready_frames).unwrap();
+            unplug_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        });
+
+        let id = 0xE0F3;
+        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
+        let spawned = spawn_rnode_interface_with_driver(config, id, transport_tx)
+            .await
+            .unwrap();
+        spawned.interface.owner.mark_registered();
+        let mut state = spawned.driver.watch();
+        wait_for_rnode_snapshot(&mut state, |snapshot| {
+            snapshot.phase == RNodeRuntimePhase::Ready
+        })
+        .await;
+
+        // The thread drops the master end: the port is gone, as when unplugged.
+        unplug_tx.send(()).unwrap();
+        device.join().unwrap();
+        let failed =
+            wait_for_rnode_snapshot(&mut state, |snapshot| snapshot.disconnect_total == 1).await;
+        assert_eq!(failed.hardware_failure_total, 1);
+
+        stop_rnode_interface(id);
+        let _ = spawned.interface.read_task.await;
+        drop(slave);
+    }
+
+    #[cfg(any(feature = "serial", feature = "rnode-tcp"))]
     #[tokio::test]
     async fn test_rnode_driver_retry_failures_increment_attempt_counters() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8486,7 +8985,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut stream, expected_startup.len()),
@@ -8549,7 +9048,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(
                 read_exact_tcp(&mut stream, expected_startup.len()),
@@ -8601,7 +9100,7 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut byte = [0u8; 1];
             match std::io::Read::read(&mut stream, &mut byte) {
@@ -8685,7 +9184,7 @@ mod tests {
             for attempt in 1..=2 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
 
                 let mut buf = [0u8; 512];
@@ -8777,9 +9276,7 @@ mod tests {
         yield_to_rnode_tasks().await;
         for _ in 0..1000 {
             actor_control
-                .send(TransportMessage::Tick(rns_transport::messages::TimerTick {
-                    timestamp: rns_transport::now_f64(),
-                }))
+                .send(TransportMessage::Tick(rns_transport::messages::TimerTick))
                 .await
                 .unwrap();
             tokio::time::advance(Duration::from_secs(134)).await;

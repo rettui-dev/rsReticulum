@@ -45,6 +45,18 @@ impl EphemeralKeys {
             ed25519_pub,
         }
     }
+
+    /// Assemble ephemeral keys from existing private keys, such as a stamped X25519 key.
+    pub fn from_parts(x25519_prv: X25519PrivateKey, ed25519_prv: Ed25519PrivateKey) -> Self {
+        let x25519_pub = x25519_prv.public_key();
+        let ed25519_pub = ed25519_prv.public_key();
+        Self {
+            x25519_prv,
+            x25519_pub,
+            ed25519_prv,
+            ed25519_pub,
+        }
+    }
 }
 
 /// Link request payload (Message 1: initiator -> destination).
@@ -307,6 +319,8 @@ pub enum HandshakeError {
     KeyDerivation(#[from] LinkKeyError),
     #[error("unsupported encryption mode: {0}")]
     UnsupportedMode(u8),
+    #[error("RTT packet does not carry a msgpack number")]
+    MalformedRtt,
 }
 
 #[cfg(test)]
@@ -596,17 +610,17 @@ mod tests {
             prop_assert_eq!(unpacked.pack(), packed);
         }
 
-        /// The representation packer remains permissive, but both handshake
-        /// parsers reject every nonzero offer below the supported Link floor.
+        /// Both handshake parsers keep a nonzero offer below the base MTU, as
+        /// `Link.mtu_from_lr_packet` and `mtu_from_lp_packet` do.
         #[test]
-        fn proptest_handshake_rejects_sub_base_mtu(mode in 0u8..=7, mtu in 1u32..500) {
+        fn proptest_handshake_keeps_sub_base_mtu(mode in 0u8..=7, mtu in 1u32..500) {
             let signalling = SignallingData::new(mode, mtu).pack();
             let mut request = vec![0u8; ECPUBSIZE];
             request.extend_from_slice(&signalling);
-            prop_assert!(LinkRequestData::unpack(&request).is_err());
+            prop_assert_eq!(LinkRequestData::unpack(&request).unwrap().signalling.mtu, mtu);
             let mut proof = vec![0u8; 96];
             proof.extend_from_slice(&signalling);
-            prop_assert!(LinkProofData::unpack(&proof).is_err());
+            prop_assert_eq!(LinkProofData::unpack(&proof).unwrap().signalling.mtu, mtu);
         }
     }
 }

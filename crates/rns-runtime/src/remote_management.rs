@@ -16,9 +16,8 @@ use rns_identity::destination::Destination;
 use rns_identity::identity::Identity;
 use rns_transport::messages::{TransportMessage, TransportQuery, TransportQueryResponse};
 
-use crate::reticulum::InterfaceIfacStats;
 use crate::rpc::{self, RpcResponse};
-use crate::rpc_server::{TransportStatsSource, stat_entries};
+use crate::rpc_server::TransportStatsSource;
 
 const STATUS_PATH: &str = "/status";
 const PATH_PATH: &str = "/path";
@@ -33,25 +32,29 @@ pub async fn start_remote_management(
     identity: &Identity,
     allowed_identities: Vec<[u8; 16]>,
 ) -> Result<[u8; 16], String> {
-    start_remote_management_with_stats(transport_tx, identity, allowed_identities, None, None).await
+    start_remote_management_with_stats(transport_tx, identity, allowed_identities, None, None)
+        .await
+        .map(|(dest_hash, _)| dest_hash)
 }
 
-/// As [`start_remote_management`], with the runtime's IFAC records and
-/// transport instance, so status replies carry every field of Python's.
+/// As [`start_remote_management`], with the runtime's transport instance, so
+/// status replies carry every field of Python's, and a handle for the
+/// management announce job.
 pub(crate) async fn start_remote_management_with_stats(
     transport_tx: mpsc::Sender<TransportMessage>,
     identity: &Identity,
     allowed_identities: Vec<[u8; 16]>,
-    ifac: Option<InterfaceIfacStats>,
     transport: Option<TransportStatsSource>,
-) -> Result<[u8; 16], String> {
+    inbound_queues: Option<Arc<rns_transport::inbound_queues::InboundQueues>>,
+) -> Result<([u8; 16], crate::reticulum::ManagementAnnounce), String> {
     let signing_key = identity
         .get_signing_key()
         .ok_or_else(|| "No signing key available for remote management".to_string())?;
 
     let app_name = "rnstransport.remote.management";
     let dest_hash = Destination::hash_from_name_and_identity(app_name, Some(&identity.hash));
-    let event_rx = crate::link_manager::register_destination(&transport_tx, dest_hash, app_name);
+    let (event_rx, announce) =
+        crate::reticulum::register_management_destination(&transport_tx, dest_hash, app_name);
     let mut lm = crate::link_manager::LinkManager::with_destination(
         transport_tx.clone(),
         event_rx,
@@ -59,7 +62,7 @@ pub(crate) async fn start_remote_management_with_stats(
         app_name,
         Some(signing_key),
     );
-    // Python's management Links take the Link default (Link.py:239).
+    // Python's management Links take the Link default (Link.py).
     lm.set_resource_strategy(rns_link::link::ResourceStrategy::AcceptNone);
 
     let status_hash: [u8; 16] = truncated_hash(STATUS_PATH.as_bytes());
@@ -95,7 +98,7 @@ pub(crate) async fn start_remote_management_with_stats(
         }
 
         if path_hash == status_hash {
-            handle_status(&tx, &data, ifac.as_ref(), transport.as_ref())
+            handle_status(&tx, &data, transport.as_ref(), inbound_queues.as_deref())
         } else if path_hash == paths_hash {
             handle_path(&tx, &data)
         } else {
@@ -119,7 +122,7 @@ pub(crate) async fn start_remote_management_with_stats(
         "remote management destination registered"
     );
 
-    Ok(dest_hash)
+    Ok((dest_hash, announce))
 }
 
 fn peer_allowed(allowed: &[[u8; 16]], peer: &[u8; 16]) -> bool {
@@ -128,14 +131,14 @@ fn peer_allowed(allowed: &[[u8; 16]], peer: &[u8; 16]) -> bool {
 
 /// Request: `[include_link_count, include_profiling?]`.
 /// Response: the control port's stats dict, then the link count when it is
-/// asked for, then the profiling results when they are (Transport.py:3325-3337).
+/// asked for, then the profiling results when they are (Transport.py).
 /// Rust runs no profiler, so those are nil, as Python's are until its profiler
-/// has run (Reticulum.py:1956-1965).
+/// has run (Reticulum.py).
 fn handle_status(
     tx: &mpsc::Sender<TransportMessage>,
     data: &[u8],
-    ifac: Option<&InterfaceIfacStats>,
     transport: Option<&TransportStatsSource>,
+    inbound_queues: Option<&rns_transport::inbound_queues::InboundQueues>,
 ) -> Option<Vec<u8>> {
     let request = parse_status_request(data)?;
 
@@ -153,9 +156,15 @@ fn handle_status(
         None
     };
 
+    let traffic = match blocking_query(tx, TransportQuery::GetTrafficTotals) {
+        Some(TransportQueryResponse::TrafficTotals(totals)) => Some(totals),
+        _ => None,
+    };
     rpc::encode_remote_status(
-        &stat_entries(iface_stats, ifac),
+        &iface_stats,
         transport.map(TransportStatsSource::snapshot).as_ref(),
+        traffic.as_ref(),
+        inbound_queues.map(|q| q.snapshot()).as_ref(),
         link_count,
         request.profiling,
     )
@@ -164,7 +173,7 @@ fn handle_status(
 
 /// Request: `[command: "table"|"rates", destination?: bytes, max_hops?: int]`.
 /// Response: the control port's path or rate table, filtered
-/// (Transport.py:3346-3371).
+/// (Transport.py).
 fn handle_path(tx: &mpsc::Sender<TransportMessage>, data: &[u8]) -> Option<Vec<u8>> {
     let request = parse_path_request(data)?;
     let destination = request.destination.as_ref();
@@ -184,6 +193,9 @@ fn handle_path(tx: &mpsc::Sender<TransportMessage>, data: &[u8]) -> Option<Vec<u
                         via: e.via.map(|v| v.to_vec()),
                         hops: e.hops,
                         expires: e.expires,
+                        value: e.value,
+                        used: e.used,
+                        lr_cost: e.lr_cost,
                         interface: e.interface,
                     });
                 }
@@ -216,7 +228,7 @@ fn handle_path(tx: &mpsc::Sender<TransportMessage>, data: &[u8]) -> Option<Vec<u
 }
 
 /// Python keeps an entry when a destination argument other than nil equals
-/// its hash (Transport.py:3361, :3368), so a hash of another length, or one
+/// its hash (Transport.py), so a hash of another length, or one
 /// sent as a string, matches nothing.
 fn wanted(destination: Option<&rmpv::Value>, hash: &[u8; 16]) -> bool {
     match destination {
@@ -226,7 +238,7 @@ fn wanted(destination: Option<&rmpv::Value>, hash: &[u8; 16]) -> bool {
     }
 }
 
-/// Python's `hops <= max_hops` (Reticulum.py:1738), or `None` where Python
+/// Python's `hops <= max_hops` (Reticulum.py), or `None` where Python
 /// cannot compare the two, which makes its handler raise and send nothing.
 fn within_hops(max_hops: Option<&rmpv::Value>, hops: u8) -> Option<bool> {
     let Some(max_hops) = max_hops.filter(|max_hops| !max_hops.is_nil()) else {
@@ -242,7 +254,7 @@ fn within_hops(max_hops: Option<&rmpv::Value>, hops: u8) -> Option<bool> {
     }
 }
 
-/// Python's `/status` flags (Transport.py:3329-3335).
+/// Python's `/status` flags (Transport.py).
 #[derive(Debug, PartialEq, Eq)]
 struct StatusRequest {
     link_count: bool,
@@ -250,7 +262,7 @@ struct StatusRequest {
 }
 
 /// `None` unless the request is a non-empty list, which Python leaves
-/// unanswered (Transport.py:3329).
+/// unanswered (Transport.py).
 fn parse_status_request(data: &[u8]) -> Option<StatusRequest> {
     let v: rmpv::Value = rmp_serde::from_slice(data).ok()?;
     let flags = v.as_array().filter(|flags| !flags.is_empty())?;
@@ -271,7 +283,7 @@ fn python_eq_true(value: &rmpv::Value) -> bool {
     }
 }
 
-/// Python's `/path` arguments, kept as sent (Transport.py:3350-3355).
+/// Python's `/path` arguments, kept as sent (Transport.py).
 struct PathRequest {
     command: String,
     destination: Option<rmpv::Value>,
@@ -382,38 +394,37 @@ mod tests {
 
     // RNode-like: a default IFAC size is configured, IFAC itself is off.
     fn mock_stat_entry() -> InterfaceStatRpcEntry {
-        InterfaceStatRpcEntry {
-            id: 1,
-            name: "MockIf".to_string(),
-            rx_bytes: 100,
-            tx_bytes: 200,
-            rx_rate: 10,
-            tx_rate: 20,
-            online: true,
-            bitrate: 12_000,
-            mtu: 512,
-            mode: "Gateway".to_string(),
-            role: "normal".to_string(),
-            announce_queue: Some(2),
-            held_announces: 1,
-            incoming_announce_frequency: 0.5,
-            outgoing_announce_frequency: 0.25,
-            incoming_pr_frequency: 3.0,
-            outgoing_pr_frequency: 1.5,
-            burst_active: true,
-            burst_activated: 1_700_000_001.0,
-            pr_burst_active: true,
-            pr_burst_activated: 1_700_000_002.0,
-            clients: None,
-            blocked_ips: Some(3),
-            announce_rate_target: None,
-            announce_rate_grace: None,
-            announce_rate_penalty: None,
-            announce_cap: 0.02,
-            ifac_size: 8,
-            tx_drops: 0,
-            ..Default::default()
-        }
+        let mut entry = InterfaceStatRpcEntry::default();
+        entry.id = 1;
+        entry.name = "MockIf".to_string();
+        entry.rx_bytes = 100;
+        entry.tx_bytes = 200;
+        entry.rx_rate = 10;
+        entry.tx_rate = 20;
+        entry.online = true;
+        entry.bitrate = 12_000;
+        entry.mtu = 512;
+        entry.mode = "Gateway".to_string();
+        entry.role = "normal".to_string();
+        entry.announce_queue = Some(2);
+        entry.held_announces = 1;
+        entry.incoming_announce_frequency = 0.5;
+        entry.outgoing_announce_frequency = 0.25;
+        entry.incoming_pr_frequency = 3.0;
+        entry.outgoing_pr_frequency = 1.5;
+        entry.burst_active = true;
+        entry.burst_activated = 1_700_000_001.0;
+        entry.pr_burst_active = true;
+        entry.pr_burst_activated = 1_700_000_002.0;
+        entry.clients = None;
+        entry.blocked_ips = Some(3);
+        entry.announce_rate_target = None;
+        entry.announce_rate_grace = None;
+        entry.announce_rate_penalty = None;
+        entry.announce_cap = 0.02;
+        entry.ifac_size = Some(8);
+        entry.tx_drops = 0;
+        entry
     }
 
     fn spawn_mock_transport() -> mpsc::Sender<TransportMessage> {
@@ -433,27 +444,36 @@ mod tests {
                         }
                         TransportQuery::GetLinkCount => TransportQueryResponse::IntResult(3),
                         TransportQuery::GetPathTable => {
-                            let entries = vec![PathTableRpcEntry {
-                                hash: [0x11; 16],
-                                timestamp: 1_700_000_000.0,
-                                via: Some([0x22; 16]),
-                                hops: 2,
-                                expires: 1_700_100_000.0,
-                                interface: "MockIf".to_string(),
-                                interface_id: 1,
-                                interface_mode: rns_transport::constants::InterfaceMode::Full,
-                                interface_role: rns_transport::messages::InterfaceRole::Normal,
+                            let entries = vec![{
+                                let mut entry = PathTableRpcEntry::default();
+                                entry.hash = [0x11; 16];
+                                entry.timestamp = 1_700_000_000.0;
+                                entry.via = Some([0x22; 16]);
+                                entry.hops = 2;
+                                entry.expires = 1_700_100_000.0;
+                                entry.value = None;
+                                entry.used = 0.0;
+                                entry.lr_cost = None;
+                                entry.interface = "MockIf".to_string();
+                                entry.interface_id = 1;
+                                entry.interface_mode =
+                                    rns_transport::constants::InterfaceMode::Full;
+                                entry.interface_role =
+                                    rns_transport::messages::InterfaceRole::Normal;
+                                entry
                             }];
                             TransportQueryResponse::PathTable(entries)
                         }
                         TransportQuery::GetRateTable => {
-                            let entries = vec![RateTableRpcEntry {
-                                hash: [0x33; 16],
-                                rate: 1.25,
-                                last: 1_700_000_000.0,
-                                rate_violations: 2,
-                                blocked_until: 0.0,
-                                timestamps: vec![1_700_000_000.0],
+                            let entries = vec![{
+                                let mut entry = RateTableRpcEntry::default();
+                                entry.hash = [0x33; 16];
+                                entry.rate = 1.25;
+                                entry.last = 1_700_000_000.0;
+                                entry.rate_violations = 2;
+                                entry.blocked_until = 0.0;
+                                entry.timestamps = vec![1_700_000_000.0];
+                                entry
                             }];
                             TransportQueryResponse::RateTable(entries)
                         }
@@ -579,7 +599,7 @@ mod tests {
     }
 
     /// Python's `/status` answers with `get_interface_stats()` itself
-    /// (Transport.py:3325-3337), so `rnstatus -R` needs the full 1.5.5 key set.
+    /// (Transport.py), so `rnstatus -R` needs the full 1.5.5 key set.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_status_carries_every_python_155_key() {
         let tx = spawn_mock_transport();
@@ -620,8 +640,8 @@ mod tests {
     }
 
     /// `rnpath -R -r` sorts the remote rate table on `last` and reads every
-    /// rate field (rnpath.py:327-370); Python returns whole rate-table entries
-    /// (Transport.py:3364-3369, Reticulum.py:1747-1766).
+    /// rate field (rnpath.py); Python returns whole rate-table entries
+    /// (Transport.py, Reticulum.py).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_rates_return_whole_python_rate_entries() {
         let tx = spawn_mock_transport();
@@ -677,8 +697,8 @@ mod tests {
 
     /// Python appends the link count when the first flag `== True`, then the
     /// profiling results when the second does, and answers nothing unless the
-    /// request is a non-empty list (Transport.py:3325-3337). Until a profiler
-    /// has run, the results are nil (Reticulum.py:1956-1965).
+    /// request is a non-empty list (Transport.py). Until a profiler
+    /// has run, the results are nil (Reticulum.py).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_status_flags_follow_python() {
         use rmpv::Value;
@@ -777,8 +797,8 @@ mod tests {
     }
 
     /// Python keeps a path when `hops <= max_hops` compares true and a
-    /// destination argument equals its hash (Reticulum.py:1738,
-    /// Transport.py:3361, :3368): a hash of another length, or one sent as a
+    /// destination argument equals its hash (Reticulum.py,
+    /// Transport.py): a hash of another length, or one sent as a
     /// string, matches nothing, and a `max_hops` it cannot compare raises,
     /// so no answer is sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

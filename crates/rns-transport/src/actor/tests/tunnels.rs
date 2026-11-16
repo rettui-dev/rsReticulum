@@ -52,15 +52,14 @@ fn carries(actor: &TransportActor, tunnel_id: &[u8; 32], dest: &[u8; 16]) -> boo
         .is_some_and(|tunnel| tunnel.tunnel_paths.contains_key(dest))
 }
 
+/// Closes an actor's stores; Windows will not delete a file they hold open.
+fn stop(mut actor: TransportActor) {
+    actor.on_shutdown();
+}
+
 fn cache_announce(dir: &std::path::Path, raw: &[u8], interface: Option<&str>) -> [u8; 32] {
     let packet_hash = rns_wire::hash::packet_hash(raw, HeaderType::Header1);
-    crate::persistence::write_python_cached_announce_if_absent(
-        &dir.join("cache").join("announces"),
-        &packet_hash,
-        raw,
-        interface,
-    )
-    .unwrap();
+    crate::store::seed_cached_announce(dir, &packet_hash, raw, interface).unwrap();
     packet_hash
 }
 
@@ -237,81 +236,6 @@ fn an_unbound_tunnel_persists_without_an_interface_hash() {
 }
 
 #[test]
-fn a_cache_request_replays_on_the_interface_its_cache_file_names() {
-    let dir = unique_temp_dir("cache-replay-interface");
-    let mut actor = hub();
-    actor.storage_dir = Some(dir.clone());
-    let _rx = attach(&mut actor, 3, "radio");
-    let (announce, dest) = make_valid_announce("cache.interface", 1);
-    let packet_hash = cache_announce(&dir, &announce, Some("radio"));
-
-    actor.handle_message(TransportMessage::CacheRequest {
-        packet_hash,
-        destination_hash: dest,
-    });
-    assert_eq!(
-        actor.path_table.get(&dest).map(|path| path.interface_id),
-        Some(3),
-        "Python replays a cached packet on its recorded interface (Transport.py:3119)"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_cache_request_never_replays_on_an_accepted_client() {
-    let dir = unique_temp_dir("cache-replay-child");
-    let mut actor = hub();
-    actor.storage_dir = Some(dir.clone());
-    let (mut entry, _rx) = make_test_interface("hub/client_3");
-    entry.parent_id = Some(2);
-    actor.interfaces.insert(3, entry);
-    let (announce, dest) = make_valid_announce("cache.child", 1);
-    let packet_hash = cache_announce(&dir, &announce, Some("hub/client_3"));
-
-    actor.handle_message(TransportMessage::CacheRequest {
-        packet_hash,
-        destination_hash: dest,
-    });
-    assert!(
-        actor.recent_announces.contains_key(&dest),
-        "control: the replay was processed"
-    );
-    assert_ne!(
-        actor.path_table.get(&dest).map(|path| path.interface_id),
-        Some(3),
-        "an accepted client's name may belong to another peer by now"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_cache_request_replay_adds_no_tunnel_path() {
-    let dir = unique_temp_dir("cache-replay-tunnel");
-    let mut actor = hub();
-    actor.storage_dir = Some(dir.clone());
-    let _rx = attach(&mut actor, 1, "hub/client_1");
-    let tunnel_id = [0x44; 32];
-    handle_tunnel(&mut actor.tunnel_table, tunnel_id, 1);
-    actor.deregister_interface(1);
-
-    let (announce, dest) = make_valid_announce("cache.tunnel", 1);
-    let packet_hash = cache_announce(&dir, &announce, None);
-    actor.handle_message(TransportMessage::CacheRequest {
-        packet_hash,
-        destination_hash: dest,
-    });
-    assert!(
-        actor.recent_announces.contains_key(&dest),
-        "control: the replay was processed"
-    );
-    assert!(
-        !carries(&actor, &tunnel_id, &dest),
-        "a replay without a live interface joins no tunnel"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn persisted_tunnels_load_unbound_even_when_their_interface_returns() {
     let dir = unique_temp_dir("tunnels-load-unbound");
     let tunnel_id = [0x33; 32];
@@ -329,6 +253,8 @@ fn persisted_tunnels_load_unbound_even_when_their_interface_returns() {
     let mut reader = hub();
     reader.handle_message(TransportMessage::SetStoragePaths {
         storage_dir: dir.clone(),
+        role: crate::actor::StorageRole::Owner,
+        done: None,
     });
     assert!(
         reader.tunnel_table.get(&tunnel_id).is_some(),
@@ -343,6 +269,7 @@ fn persisted_tunnels_load_unbound_even_when_their_interface_returns() {
         !carries(&reader, &tunnel_id, &later),
         "an interface name never rebinds a loaded tunnel; only a synthesis does"
     );
+    stop(reader);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -366,6 +293,7 @@ fn tunnels_without_an_interface_survive_a_reload() {
             .insert(
                 dest,
                 TunnelPath {
+                    used: 0.0,
                     timestamp: now,
                     next_hop: None,
                     hops: 1,
@@ -388,11 +316,14 @@ fn tunnels_without_an_interface_survive_a_reload() {
     let mut reader = hub();
     reader.handle_message(TransportMessage::SetStoragePaths {
         storage_dir: dir.clone(),
+        role: crate::actor::StorageRole::Owner,
+        done: None,
     });
     assert!(
         carries(&reader, &tunnel_id, &dest),
         "a nil-interface tunnel is valid Python state, not legacy"
     );
+    stop(reader);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -407,6 +338,7 @@ fn legacy_sidecar_tunnels_without_an_interface_survive_a_reload() {
             interface_id: 3,
             expires: now + 600.0,
             paths: vec![PersistedTunnelPath {
+                used: None,
                 destination_hash: vec![0x31; 16],
                 next_hop: None,
                 hops: 1,
@@ -429,11 +361,14 @@ fn legacy_sidecar_tunnels_without_an_interface_survive_a_reload() {
     let mut reader = hub();
     reader.handle_message(TransportMessage::SetStoragePaths {
         storage_dir: dir.clone(),
+        role: crate::actor::StorageRole::Owner,
+        done: None,
     });
     assert!(
         reader.tunnel_table.get(&tunnel_id).is_some(),
         "tunnels need no interface name to load"
     );
+    stop(reader);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -444,6 +379,7 @@ fn pending_paths_are_culled_once_they_expire() {
     let mut actor = hub();
     for (dest, expires) in [([0x21; 16], start + 10.0), ([0x22; 16], start + 1000.0)] {
         actor.pending_path_entries.push(PersistedPathEntry {
+            used: None,
             destination_hash: dest.to_vec(),
             timestamp: start,
             next_hop: None,

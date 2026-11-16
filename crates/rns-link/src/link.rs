@@ -63,10 +63,13 @@ pub struct TimeoutError;
 
 /// Reason for link closure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CloseReason {
     Timeout,
     InitiatorClosed,
     DestinationClosed,
+    /// The link request stamp could not be generated; never sent to the peer.
+    StampFailure,
 }
 
 /// Latest physical-layer measurements observed for a Link.
@@ -119,15 +122,18 @@ pub enum RequestSendMode {
     Resource(Vec<u8>),
 }
 
-fn msgpack_value_from_bytes_or_binary(data: &[u8]) -> rmpv::Value {
-    let mut cursor = std::io::Cursor::new(data);
+/// Decode exactly one complete MessagePack value, rejecting trailing bytes.
+pub fn decode_single_value(packed: &[u8]) -> Option<rmpv::Value> {
+    let mut cursor = std::io::Cursor::new(packed);
     match rmpv::decode::read_value(&mut cursor) {
-        Ok(value) if cursor.position() as usize == data.len() => value,
-        _ => rmpv::Value::Binary(data.to_vec()),
+        Ok(value) if cursor.position() as usize == packed.len() => Some(value),
+        _ => None,
     }
 }
 
-fn msgpack_value_to_bytes(value: &rmpv::Value) -> Result<Vec<u8>, LinkCryptoError> {
+/// Byte view of a decoded request or response value: binary and string
+/// contents as-is, any other value re-encoded as MessagePack.
+pub fn value_bytes_view(value: &rmpv::Value) -> Result<Vec<u8>, LinkCryptoError> {
     if let Some(bytes) = value.as_slice() {
         Ok(bytes.to_vec())
     } else if let Some(text) = value.as_str() {
@@ -140,18 +146,23 @@ fn msgpack_value_to_bytes(value: &rmpv::Value) -> Result<Vec<u8>, LinkCryptoErro
     }
 }
 
-/// Ceiling for peer-reported RTTs: Link.py's keepalive and stale time already
-/// saturate above `KEEPALIVE_MAX_RTT`, and no idle Link outlives a round trip
-/// longer than its stale window.
-const PEER_RTT_MAX_SECS: f64 = STALE_TIME_DEFAULT;
+/// Saturation point for peer-reported RTTs. Link.py has no cap; this bound
+/// only keeps RTT-derived timers representable as `Duration`.
+const PEER_RTT_MAX_SECS: f64 = 1e9;
 
 /// Peer RTT as Link.py's `max(measured, peer)` would use it: NaN and negative
-/// values never win, larger ones saturate so derived timers stay finite.
+/// values never win; larger ones saturate at `PEER_RTT_MAX_SECS`.
 fn peer_reported_rtt(secs: f64) -> Option<Duration> {
     if secs.is_nan() || secs < 0.0 {
         return None;
     }
     Duration::try_from_secs_f64(secs.min(PEER_RTT_MAX_SECS)).ok()
+}
+
+/// Length of a handshake packet as Link.py counts it in `establishment_cost`:
+/// the HEADER_1 packet carrying `payload` (Link.py).
+fn packet_len(payload: &[u8]) -> usize {
+    rns_wire::constants::HEADER_MINSIZE + payload.len()
 }
 
 /// An encrypted bidirectional tunnel between two peers.
@@ -211,11 +222,13 @@ pub struct Link {
     pub establishment_rate: Option<f64>,
     /// Expected in-flight data rate (bits/sec), refreshed after each resource transfer.
     pub expected_rate: Option<f64>,
-    /// Path length in hops: initiator sets it at creation (Link.py:282), the
-    /// destination side from the LRRTT packet at activation (Link.py:525).
+    /// Path length in hops: initiator sets it at creation (Link.py), the
+    /// destination side from the LRRTT packet at activation (Link.py).
     pub expected_hops: Option<u8>,
 
     pub destination_hash: [u8; 16],
+    /// Responder side: the link request's stamp value (Python `link.stamp_cost`).
+    pub stamp_value: Option<f64>,
 
     remote_identity_pub: Option<[u8; 64]>,
     pub identified: bool,
@@ -260,6 +273,16 @@ pub type LinkCallback = Box<dyn Fn(&Link) + Send + Sync>;
 /// Parsed REQUEST data: `(request_id, path_hash, timestamp, payload)`.
 pub type ParsedRequestData = ([u8; 16], [u8; 16], f64, Vec<u8>);
 
+/// A parsed Link request with its data as the decoded MessagePack value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedRequest {
+    /// Truncated hash of the packed request body.
+    pub request_id: [u8; 16],
+    pub path_hash: [u8; 16],
+    pub requested_at: f64,
+    pub data: rmpv::Value,
+}
+
 impl Link {
     /// Create an outbound link and return `(link, request_data)` to transmit.
     #[tracing::instrument(
@@ -273,8 +296,49 @@ impl Link {
         ),
     )]
     pub fn new_initiator(destination_hash: [u8; 16], hops: u8) -> (Self, Vec<u8>) {
-        let ephemeral_keys = EphemeralKeys::generate();
-        let signalling = SignallingData::new(DEFAULT_MODE, rns_wire::constants::MTU as u32);
+        Self::new_initiator_with_keys(
+            destination_hash,
+            hops,
+            EphemeralKeys::generate(),
+            rns_wire::constants::MTU as u32,
+        )
+    }
+
+    /// Create an outbound link whose request is stamped at `cost`, as Python's
+    /// initiator does; `None` gives unstamped keys. Grinding blocks the calling
+    /// thread until `ctl` stops it.
+    pub fn new_stamped_initiator(
+        destination_hash: [u8; 16],
+        hops: u8,
+        cost: Option<f64>,
+        ctl: &rns_identity::stamps::StampControl,
+        signalled_mtu: u32,
+    ) -> Result<(Self, Vec<u8>), crate::stamp::LinkStampError> {
+        let keys = match cost {
+            Some(cost) => {
+                crate::stamp::generate_stamped_ephemeral_keys(&destination_hash, cost, ctl)?
+            }
+            None => EphemeralKeys::generate(),
+        };
+        Ok(Self::new_initiator_with_keys(
+            destination_hash,
+            hops,
+            keys,
+            signalled_mtu,
+        ))
+    }
+
+    /// Create an outbound link with caller-supplied ephemeral keys, such as
+    /// keys from [`crate::stamp::generate_stamped_ephemeral_keys`], signalling
+    /// `signalled_mtu` as Link.py does.
+    pub fn new_initiator_with_keys(
+        destination_hash: [u8; 16],
+        hops: u8,
+        ephemeral_keys: EphemeralKeys,
+        signalled_mtu: u32,
+    ) -> (Self, Vec<u8>) {
+        let signalling = SignallingData::new(DEFAULT_MODE, signalled_mtu);
+        let offered_mtu = LinkMtu::try_from_signal(Some(signalling.mtu)).unwrap_or(LinkMtu::BASE);
         let request_data = LinkRequestData::pack(&ephemeral_keys, signalling);
         let link_id = compute_link_id(&destination_hash, &request_data);
 
@@ -283,7 +347,7 @@ impl Link {
         let timeout_secs = ESTABLISHMENT_TIMEOUT_PER_HOP * (hops.max(1) as f64);
         let now = Instant::now();
 
-        let establishment_cost = request_data.len();
+        let establishment_cost = packet_len(&request_data);
 
         let link = Self {
             link_id,
@@ -292,7 +356,7 @@ impl Link {
             is_initiator: true,
             mode: DEFAULT_MODE,
             offered_mode: DEFAULT_MODE,
-            offered_mtu: LinkMtu::BASE,
+            offered_mtu,
             ephemeral_keys: Some(ephemeral_keys),
             peer_x25519_pub: None,
             peer_packet_proof_key: None,
@@ -317,6 +381,7 @@ impl Link {
             expected_rate: None,
             expected_hops: Some(hops),
             destination_hash,
+            stamp_value: None,
             remote_identity_pub: None,
             identified: false,
             tx_bytes: 0,
@@ -407,12 +472,20 @@ impl Link {
             .ephemeral_keys
             .as_ref()
             .ok_or(HandshakeError::InvalidSignature)?;
-        let keys = perform_handshake(
+        let keys = match perform_handshake(
             &ephemeral.x25519_prv,
             &proof.responder_x25519_pub,
             &self.link_id,
             checked.mode,
-        )?;
+        ) {
+            Ok(keys) => keys,
+            Err(error) => {
+                // Link.py closes the link when the key exchange raises (Link.py).
+                self.state = LinkState::Closed;
+                self.purge_keys();
+                return Err(error.into());
+            }
+        };
         let rtt = self.request_time.elapsed();
         let mut rtt_bytes = Vec::new();
         rmpv::encode::write_value(&mut rtt_bytes, &rmpv::Value::F64(rtt.as_secs_f64()))
@@ -421,7 +494,9 @@ impl Link {
             link_encrypt(&keys, &rtt_bytes).map_err(|_| HandshakeError::InvalidSignature)?;
         // All fallible validation/crypto work completes before pending state,
         // key ownership, timing or accounting is changed.
-        self.establishment_cost = self.establishment_cost.saturating_add(proof_data.len());
+        self.establishment_cost = self
+            .establishment_cost
+            .saturating_add(packet_len(proof_data));
         self.peer_x25519_pub = Some(proof.responder_x25519_pub);
         self.peer_packet_proof_key = Some(*identity_ed25519_pub_bytes);
         self.session_keys = Some(keys);
@@ -509,10 +584,8 @@ impl Link {
         if !ENABLED_MODES.contains(&request.signalling.mode) {
             return Err(HandshakeError::UnsupportedMode(request.signalling.mode));
         }
-        // Current host endpoints are deliberately base-only; transit upgrade
-        // support does not imply high-MTU Resource support at an endpoint.
-        let offered = LinkMtu::try_from_signal(Some(request.signalling.mtu))?;
-        let accepted_mtu = offered.min(LinkMtu::BASE);
+        // The offered MTU is adopted unclamped (Link.py).
+        let accepted_mtu = LinkMtu::try_from_signal(Some(request.signalling.mtu))?;
         let accepted_mdu = accepted_mtu.checked_mdu()?;
 
         let responder_keys = EphemeralKeys::generate();
@@ -545,7 +618,7 @@ impl Link {
         let timeout_secs = ESTABLISHMENT_TIMEOUT_PER_HOP * (hops.max(1) as f64) + KEEPALIVE_DEFAULT;
         let now = Instant::now();
 
-        let establishment_cost = request_data.len() + proof_data.len();
+        let establishment_cost = packet_len(request_data) + packet_len(&proof_data);
 
         let link = Self {
             link_id,
@@ -578,9 +651,10 @@ impl Link {
             establishment_cost,
             establishment_rate: None,
             expected_rate: None,
-            // Populated by the runtime from the LRRTT packet hops (Link.py:525).
+            // Populated by the runtime from the LRRTT packet hops (Link.py).
             expected_hops: None,
             destination_hash,
+            stamp_value: crate::stamp::link_request_stamp_value(&destination_hash, request_data),
             remote_identity_pub: None,
             identified: false,
             tx_bytes: 0,
@@ -603,27 +677,33 @@ impl Link {
     }
 
     /// Handle the RTT packet (Message 3) and activate the link.
+    ///
+    /// An undecryptable packet is ignored. A decrypted payload that is not a
+    /// msgpack number returns [`HandshakeError::MalformedRtt`] and leaves the
+    /// link in HANDSHAKE; Link.py tears the link down in that case
+    /// (Link.py), which the owner must do.
     pub fn receive_rtt_packet(&mut self, encrypted_data: &[u8]) -> Result<(), HandshakeError> {
         if self.state != LinkState::Handshake {
             return Err(HandshakeError::InvalidSignature);
         }
 
         let mdu = LinkMtu::try_from_signal(Some(self.mtu))?.checked_mdu()?;
-        self.establishment_cost += encrypted_data.len();
 
         let plaintext = self
             .decrypt(encrypted_data)
             .map_err(|_| HandshakeError::InvalidSignature)?;
 
-        // RTT is a msgpack f64 — see matching encode in validate_proof().
-        if let Ok(value) = rmpv::decode::read_value(&mut &plaintext[..])
-            && let Some(peer_rtt) = value.as_f64()
-        {
-            let local_rtt = self.request_time.elapsed();
-            let rtt = peer_reported_rtt(peer_rtt).map_or(local_rtt, |peer| peer.max(local_rtt));
-            self.rtt = Some(rtt);
-            self.keepalive.update_from_rtt(rtt);
-        }
+        let peer_rtt = rmpv::decode::read_value(&mut &plaintext[..])
+            .ok()
+            .and_then(|value| match value {
+                rmpv::Value::Boolean(flag) => Some(f64::from(u8::from(flag))),
+                value => value.as_f64(),
+            })
+            .ok_or(HandshakeError::MalformedRtt)?;
+        let local_rtt = self.request_time.elapsed();
+        let rtt = peer_reported_rtt(peer_rtt).map_or(local_rtt, |peer| peer.max(local_rtt));
+        self.rtt = Some(rtt);
+        self.keepalive.update_from_rtt(rtt);
 
         self.state = LinkState::Active;
         self.activated_at = Some(Instant::now());
@@ -782,13 +862,13 @@ impl Link {
         self.remote_identity_pub.as_ref()
     }
 
-    /// Build a REQUEST payload and return `(encrypted, request_id)`.
+    /// Build a REQUEST payload from pre-encoded data and return
+    /// `(encrypted, request_id)`.
     ///
-    /// Plaintext is msgpack `[timestamp_f64, sha256_trunc(path), data]`. Send with
-    /// context REQUEST (0x09). The initial ID hashes the plaintext body. For an
-    /// inline packet, the owner must replace it with that packet's truncated
-    /// hash via [`Self::update_pending_request_id`]. Resource requests retain
-    /// the body hash. This method does not enforce the MDU or send data.
+    /// `data` is one already-encoded MessagePack value placed in the request
+    /// as-is; anything else is refused. `None` sends nil. Use
+    /// [`Self::request_value`] to pass a value, e.g. `Value::Binary` for bytes.
+    /// See [`Self::request_value`] for request ID handling.
     pub fn request(
         &mut self,
         path: &str,
@@ -796,33 +876,25 @@ impl Link {
         timeout: Duration,
     ) -> Result<(Vec<u8>, [u8; 16]), LinkCryptoError> {
         let (packed, request_id) = self.prepare_request(path, data, timeout)?;
-        match self.encrypt(&packed) {
-            Ok(encrypted) => Ok((encrypted, request_id)),
-            Err(error) => {
-                self.discard_pending_request(&request_id);
-                Err(error)
-            }
-        }
+        self.encrypt_request(packed, request_id)
     }
 
-    /// Build the plaintext MsgPack request body and register its receipt.
+    /// Build a REQUEST payload whose data is `data`, packed by type as
+    /// Link.request packs `[time.time(), path_hash, data]`.
     ///
-    /// Packet-sized callers encrypt the returned body directly. Bodies larger
-    /// than the Link MDU are passed to Resource with the returned request ID.
-    /// A complete MessagePack value in `data` is embedded as that value; other
-    /// bytes become a binary field. `None` becomes nil. Inline packet callers
-    /// replace the initial body-hash ID after packing the packet, as described
-    /// on [`Self::request`].
-    pub fn prepare_request(
+    /// Send with context REQUEST (0x09). The initial ID hashes the plaintext
+    /// body. For an inline packet, the owner must replace it with that
+    /// packet's truncated hash via [`Self::update_pending_request_id`].
+    /// Resource requests retain the body hash. This method does not enforce
+    /// the MDU or send data.
+    pub fn request_value(
         &mut self,
         path: &str,
-        data: Option<&[u8]>,
+        data: &rmpv::Value,
         timeout: Duration,
     ) -> Result<(Vec<u8>, [u8; 16]), LinkCryptoError> {
-        let data_value = data
-            .map(msgpack_value_from_bytes_or_binary)
-            .unwrap_or(rmpv::Value::Nil);
-        self.prepare_request_value(path, data_value, timeout)
+        let (packed, request_id) = self.prepare_request_value(path, data, timeout)?;
+        self.encrypt_request(packed, request_id)
     }
 
     /// Build a REQUEST payload with a MsgPack string body.
@@ -835,8 +907,14 @@ impl Link {
         data: &str,
         timeout: Duration,
     ) -> Result<(Vec<u8>, [u8; 16]), LinkCryptoError> {
-        let (packed, request_id) =
-            self.prepare_request_value(path, rmpv::Value::String(data.into()), timeout)?;
+        self.request_value(path, &rmpv::Value::String(data.into()), timeout)
+    }
+
+    fn encrypt_request(
+        &mut self,
+        packed: Vec<u8>,
+        request_id: [u8; 16],
+    ) -> Result<(Vec<u8>, [u8; 16]), LinkCryptoError> {
         match self.encrypt(&packed) {
             Ok(encrypted) => Ok((encrypted, request_id)),
             Err(error) => {
@@ -846,10 +924,32 @@ impl Link {
         }
     }
 
-    fn prepare_request_value(
+    /// Build the plaintext MsgPack request body from one already-encoded
+    /// MessagePack value (`None` for nil) and register its receipt. Refuses
+    /// `data` unless it is exactly one complete value.
+    pub fn prepare_request(
         &mut self,
         path: &str,
-        data_value: rmpv::Value,
+        data: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, [u8; 16]), LinkCryptoError> {
+        let value = match data {
+            None => rmpv::Value::Nil,
+            Some(packed) => decode_single_value(packed).ok_or(LinkCryptoError::EncryptionFailed)?,
+        };
+        self.prepare_request_value(path, &value, timeout)
+    }
+
+    /// Build the plaintext MsgPack request body and register its receipt.
+    ///
+    /// Packet-sized callers encrypt the returned body directly. Bodies larger
+    /// than the Link MDU are passed to Resource with the returned request ID.
+    /// Inline packet callers replace the initial body-hash ID after packing
+    /// the packet, as described on [`Self::request_value`].
+    pub fn prepare_request_value(
+        &mut self,
+        path: &str,
+        data: &rmpv::Value,
         timeout: Duration,
     ) -> Result<(Vec<u8>, [u8; 16]), LinkCryptoError> {
         if self.state != LinkState::Active {
@@ -865,7 +965,7 @@ impl Link {
         let array = rmpv::Value::Array(vec![
             rmpv::Value::F64(timestamp),
             rmpv::Value::Binary(path_hash.to_vec()),
-            data_value,
+            data.clone(),
         ]);
         let mut packed = Vec::new();
         rmpv::encode::write_value(&mut packed, &array)
@@ -907,6 +1007,20 @@ impl Link {
         };
         receipt.mark_resource_sent();
         true
+    }
+
+    /// Move a pending request to `Receiving` once its response Resource is
+    /// accepted; the request deadline no longer applies after that. Returns
+    /// `false` when no pending receipt matches.
+    pub fn mark_request_receiving(&mut self, request_id: &[u8; 16]) -> bool {
+        let Some(receipt) = self
+            .pending_requests
+            .iter_mut()
+            .find(|receipt| receipt.request_id[..16] == request_id[..])
+        else {
+            return false;
+        };
+        receipt.mark_receiving()
     }
 
     /// Fail and remove a pending request by its truncated request ID.
@@ -969,6 +1083,19 @@ impl Link {
     /// not authorize a handler or validate timestamp freshness. Binary/string
     /// payloads become raw bytes; other MessagePack values are re-encoded.
     pub fn parse_request(plaintext: &[u8]) -> Result<ParsedRequestData, LinkCryptoError> {
+        let request = Self::parse_request_value(plaintext)?;
+        let data = value_bytes_view(&request.data)?;
+        Ok((
+            request.request_id,
+            request.path_hash,
+            request.requested_at,
+            data,
+        ))
+    }
+
+    /// As [`Self::parse_request`], keeping the request data as its decoded
+    /// value so bytes and structured request data stay distinct.
+    pub fn parse_request_value(plaintext: &[u8]) -> Result<ParsedRequest, LinkCryptoError> {
         // request_id = SHA-256(packed_request)[:16]
         let request_id = truncated_hash(plaintext);
 
@@ -992,39 +1119,74 @@ impl Link {
         let mut path_hash = [0u8; 16];
         path_hash.copy_from_slice(path_hash_bytes);
 
-        let data = msgpack_value_to_bytes(&array[2])?;
-
-        Ok((request_id, path_hash, timestamp, data))
+        Ok(ParsedRequest {
+            request_id,
+            path_hash,
+            requested_at: timestamp,
+            data: array[2].clone(),
+        })
     }
 
-    /// Build a RESPONSE payload: `encrypt(msgpack([request_id, response_data]))`.
-    ///
-    /// Send with context RESPONSE (0x0A).
+    /// Build a RESPONSE payload: `encrypt(msgpack([request_id, response]))`,
+    /// with `response` one already-encoded MessagePack value (refused
+    /// otherwise). Send with context RESPONSE (0x0A).
     pub fn create_response(
         &self,
         request_id: &[u8; 16],
-        response_data: &[u8],
+        response: &[u8],
     ) -> Result<Vec<u8>, LinkCryptoError> {
-        let packed = Self::pack_response(request_id, response_data)?;
+        let packed = Self::pack_response(request_id, response)?;
         self.encrypt(&packed)
     }
 
-    /// Build plaintext msgpack `[request_id, response_data]` for a Link
-    /// response packet or response resource. A complete MessagePack value in
-    /// `response_data` is embedded as that value; other bytes become binary.
-    pub fn pack_response(
+    /// As [`Self::create_response`], packing `response` by type.
+    pub fn create_response_value(
+        &self,
         request_id: &[u8; 16],
-        response_data: &[u8],
+        response: &rmpv::Value,
     ) -> Result<Vec<u8>, LinkCryptoError> {
-        let response_value = msgpack_value_from_bytes_or_binary(response_data);
-        let array = rmpv::Value::Array(vec![
-            rmpv::Value::Binary(request_id.to_vec()),
-            response_value,
-        ]);
+        let packed = Self::pack_response_value(request_id, response)?;
+        self.encrypt(&packed)
+    }
+
+    /// Build plaintext msgpack `[request_id, response]` for a Link response
+    /// packet or response resource, as Link.handle_request packs a handler's
+    /// return value. Use `Value::Binary` for a bytes response.
+    pub fn pack_response_value(
+        request_id: &[u8; 16],
+        response: &rmpv::Value,
+    ) -> Result<Vec<u8>, LinkCryptoError> {
         let mut packed = Vec::new();
-        rmpv::encode::write_value(&mut packed, &array)
+        Self::write_response_prefix(&mut packed, request_id)?;
+        rmpv::encode::write_value(&mut packed, response)
             .map_err(|_| LinkCryptoError::EncryptionFailed)?;
         Ok(packed)
+    }
+
+    /// As [`Self::pack_response_value`], with the response supplied as one
+    /// already-encoded MessagePack value. Fails unless `packed_value` is
+    /// exactly one complete value.
+    pub fn pack_response(
+        request_id: &[u8; 16],
+        packed_value: &[u8],
+    ) -> Result<Vec<u8>, LinkCryptoError> {
+        if decode_single_value(packed_value).is_none() {
+            return Err(LinkCryptoError::EncryptionFailed);
+        }
+        let mut packed = Vec::with_capacity(19 + packed_value.len());
+        Self::write_response_prefix(&mut packed, request_id)?;
+        packed.extend_from_slice(packed_value);
+        Ok(packed)
+    }
+
+    fn write_response_prefix(
+        packed: &mut Vec<u8>,
+        request_id: &[u8; 16],
+    ) -> Result<(), LinkCryptoError> {
+        // fixarray(2) header, then the request id as bin.
+        packed.push(0x92);
+        rmpv::encode::write_value(packed, &rmpv::Value::Binary(request_id.to_vec()))
+            .map_err(|_| LinkCryptoError::EncryptionFailed)
     }
 
     /// Decrypt a RESPONSE payload, deliver it to the matching receipt, and return
@@ -1060,10 +1222,21 @@ impl Link {
     pub fn parse_response_plaintext(
         plaintext: &[u8],
     ) -> Result<([u8; 16], Vec<u8>), LinkCryptoError> {
+        let (request_id, response) = Self::parse_response_value(plaintext)?;
+        Ok((request_id, value_bytes_view(&response)?))
+    }
+
+    /// Parse plaintext MsgPack `[request_id, response]`, keeping the response
+    /// as its decoded value so bytes and structured responses stay distinct.
+    pub fn parse_response_value(
+        plaintext: &[u8],
+    ) -> Result<([u8; 16], rmpv::Value), LinkCryptoError> {
         let value = rmpv::decode::read_value(&mut &plaintext[..])
             .map_err(|_| LinkCryptoError::DecryptionFailed)?;
 
-        let array = value.as_array().ok_or(LinkCryptoError::DecryptionFailed)?;
+        let rmpv::Value::Array(mut array) = value else {
+            return Err(LinkCryptoError::DecryptionFailed);
+        };
         if array.len() < 2 {
             return Err(LinkCryptoError::DecryptionFailed);
         }
@@ -1077,9 +1250,9 @@ impl Link {
         let mut request_id = [0u8; 16];
         request_id.copy_from_slice(id_bytes);
 
-        let response_data = msgpack_value_to_bytes(&array[1])?;
+        let response = array.swap_remove(1);
 
-        Ok((request_id, response_data))
+        Ok((request_id, response))
     }
 
     /// Deliver already-decoded response bytes to a pending request.
@@ -1329,7 +1502,7 @@ impl Link {
     }
 
     /// `bytes` is the link payload after the context byte (ciphertext), the
-    /// same unit as `record_rx` — Packet.py:291 txbytes += len(ciphertext).
+    /// same unit as `record_rx` — Packet.py txbytes += len(ciphertext).
     pub fn record_tx(&mut self, bytes: usize) {
         self.tx_bytes += bytes as u64;
         self.tx_count += 1;
@@ -1355,7 +1528,7 @@ impl Link {
             .should_respond_to_keepalive_at(Instant::now())
     }
 
-    /// `bytes` is the link payload after the context byte (Link.py:929).
+    /// `bytes` is the link payload after the context byte (Link.py).
     pub fn record_rx(&mut self, bytes: usize) {
         self.rx_bytes += bytes as u64;
         self.rx_count += 1;
@@ -1482,17 +1655,24 @@ impl Link {
                 LinkAction::None
             }
             LinkState::Active => {
-                // Emit any pending keepalive before checking staleness so a final
-                // beat goes out on the same tick the link transitions to STALE.
-                if self.keepalive.should_send_keepalive_at(now) {
+                // One Link.py watchdog pass (Link.py): the keepalive
+                // and the STALE transition can happen together.
+                let send_keepalive = self.keepalive.should_send_keepalive_at(now);
+                if send_keepalive {
                     self.keepalive.mark_keepalive_sent_at(now);
-                    return LinkAction::SendKeepalive;
                 }
-                if self.keepalive.is_stale_at(now) {
+                // Link.py's initiator only reaches STALE on a pass that also sends a keepalive.
+                if self.keepalive.is_stale_at(now) && (send_keepalive || !self.is_initiator) {
                     self.state = LinkState::Stale;
                     self.stale_since = Some(now);
                     tracing::debug!(link_id = ?self.link_id, "link state -> Stale");
-                    return LinkAction::TransitionedToStale;
+                    if send_keepalive {
+                        return LinkAction::TransitionedToStale;
+                    }
+                    return LinkAction::None;
+                }
+                if send_keepalive {
+                    return LinkAction::SendKeepalive;
                 }
                 LinkAction::None
             }
@@ -1524,7 +1704,25 @@ impl Link {
         }
     }
 
+    /// Record that an inbound packet other than a keepalive arrived; refreshes
+    /// `no_data_for` (Link.py).
+    pub fn record_inbound_data(&mut self) {
+        self.keepalive.last_data = std::time::Instant::now();
+    }
+
+    /// Close reason Link.py records for a close started on this side:
+    /// `InitiatorClosed` on the initiator, `DestinationClosed` on the
+    /// responder (Link.py). `Timeout` is kept.
+    fn local_close_reason(&self, reason: CloseReason) -> CloseReason {
+        match reason {
+            CloseReason::Timeout => CloseReason::Timeout,
+            _ if self.is_initiator => CloseReason::InitiatorClosed,
+            _ => CloseReason::DestinationClosed,
+        }
+    }
+
     /// Initiate link teardown and return the encrypted teardown payload to send.
+    /// Any reason other than `Timeout` is recorded by role, as Link.py does.
     pub fn teardown(&mut self, reason: CloseReason) -> Option<Vec<u8>> {
         if self.state == LinkState::Closed {
             return None;
@@ -1533,16 +1731,22 @@ impl Link {
         // Teardown payload is the link ID sealed with the session key — the peer
         // can verify authenticity of the teardown without a separate signature.
         let teardown_data = self.encrypt(&self.link_id).ok();
-        self.close(reason);
+        self.close(self.local_close_reason(reason));
         teardown_data
     }
 
-    /// Handle a received teardown packet and close the link on success.
+    /// Handle a received teardown packet and close the link on success. The
+    /// reason names the peer's role (Link.py).
     pub fn receive_teardown(&mut self, encrypted_data: &[u8]) -> bool {
         match self.decrypt(encrypted_data) {
             Ok(plaintext) => {
                 if plaintext.len() >= 16 && plaintext[..16] == self.link_id {
-                    self.close(CloseReason::DestinationClosed);
+                    let reason = if self.is_initiator {
+                        CloseReason::DestinationClosed
+                    } else {
+                        CloseReason::InitiatorClosed
+                    };
+                    self.close(reason);
                     true
                 } else {
                     false
@@ -1692,6 +1896,12 @@ impl Link {
         self.establishment_rate.map(|rate| rate * 8.0)
     }
 
+    /// Resource part size on this Link: `mtu - HEADER_MAXSIZE - IFAC_MIN_SIZE`
+    /// (Resource.py).
+    pub fn resource_sdu(&self) -> usize {
+        (self.mtu as usize).saturating_sub(rns_wire::constants::HEADER_MAXSIZE + 1)
+    }
+
     /// Negotiated MTU for an active Link.
     pub fn get_mtu(&self) -> Option<u32> {
         (self.state == LinkState::Active).then_some(self.mtu)
@@ -1818,7 +2028,9 @@ pub enum LinkAction {
     None,
     /// Initiator should send a keepalive frame.
     SendKeepalive,
-    /// Link just entered STALE; initiator should flush a final keepalive.
+    /// The initiator's link entered STALE in the same pass that sends its
+    /// keepalive: send exactly one keepalive. Entering STALE with no
+    /// keepalive due returns [`LinkAction::None`] and shows only in `state`.
     TransitionedToStale,
     /// Send the wrapped (already encrypted) teardown payload, then drop the link.
     SendTeardownAndClose(Vec<u8>),
@@ -1941,7 +2153,7 @@ mod tests {
         assert_eq!(responder.state, LinkState::Closed);
         assert_eq!(
             responder.teardown_reason,
-            Some(CloseReason::DestinationClosed)
+            Some(CloseReason::InitiatorClosed)
         );
     }
 
@@ -1991,33 +2203,39 @@ mod tests {
     }
 
     #[test]
-    fn responder_mtu_boundary_matrix_is_base_only_and_never_wraps() {
+    fn responder_adopts_any_offered_mtu_and_echoes_it() {
         let identity = Ed25519PrivateKey::generate();
         let (_, request) = Link::new_initiator([5; 16], 1);
-        for mtu in 1..500 {
-            let mut candidate = request.clone();
-            candidate[64..].copy_from_slice(&SignallingData::new(DEFAULT_MODE, mtu).pack());
-            assert!(
-                Link::new_responder(&candidate, &identity, [5; 16], 1).is_err(),
-                "mtu {mtu}"
-            );
-        }
-        for mtu in [0, 500, 501, MTU_BYTEMASK] {
+        for (mtu, mdu) in [
+            (400, 319),
+            (500, 431),
+            (1196, 1119),
+            (MTU_BYTEMASK, 2097071),
+        ] {
             let mut candidate = request.clone();
             candidate[64..].copy_from_slice(&SignallingData::new(DEFAULT_MODE, mtu).pack());
             let (responder, proof) =
                 Link::new_responder(&candidate, &identity, [5; 16], 1).unwrap();
-            assert_eq!(responder.mtu, 500);
-            assert_eq!(responder.mdu, rns_wire::constants::LINK_MDU);
-            assert_eq!(LinkProofData::unpack(&proof).unwrap().signalling.mtu, 500);
+            assert_eq!((responder.mtu, responder.mdu), (mtu, mdu));
+            assert_eq!(LinkProofData::unpack(&proof).unwrap().signalling.mtu, mtu);
         }
-        assert_eq!(
-            Link::new_responder(&request[..64], &identity, [5; 16], 1)
+        // Too small to carry an encrypted unit.
+        let mut tiny = request.clone();
+        tiny[64..].copy_from_slice(&SignallingData::new(DEFAULT_MODE, 83).pack());
+        assert!(Link::new_responder(&tiny, &identity, [5; 16], 1).is_err());
+        for candidate in [
+            &request[..64],
+            &{
+                let mut zero = request.clone();
+                zero[64..].copy_from_slice(&SignallingData::new(DEFAULT_MODE, 0).pack());
+                zero
+            }[..],
+        ] {
+            let responder = Link::new_responder(candidate, &identity, [5; 16], 1)
                 .unwrap()
-                .0
-                .mtu,
-            500
-        );
+                .0;
+            assert_eq!(responder.mtu, 500);
+        }
     }
 
     #[test]
@@ -2028,7 +2246,7 @@ mod tests {
         let (_responder, good) = Link::new_responder(&request, &identity, [6; 16], 1).unwrap();
         let parsed = LinkProofData::unpack(&good).unwrap();
         let cost = initiator.establishment_cost;
-        for mtu in (1..500).chain([501, MTU_BYTEMASK]) {
+        for mtu in [501, MTU_BYTEMASK] {
             let invalid = LinkProofData::create(
                 &identity,
                 &parsed.responder_x25519_pub,
@@ -2283,6 +2501,24 @@ mod tests {
         assert!(result.is_err(), "validate_proof on Closed link must reject");
         assert_eq!(initiator.state, LinkState::Closed);
         assert!(!initiator.has_keys(), "keys stay purged");
+    }
+
+    #[test]
+    fn data_clock_counts_payload_traffic_but_not_keepalives() {
+        let (mut link, _) = Link::new_initiator([0x42; 16], 1);
+        let idle = Duration::from_secs(200);
+        let Some(past) = std::time::Instant::now().checked_sub(idle) else {
+            return;
+        };
+        link.keepalive.last_data = past;
+        link.record_tx_keepalive(1);
+        link.record_inbound();
+        assert!(link.no_data_for() >= idle);
+        link.record_inbound_data();
+        assert!(link.no_data_for() < idle);
+        link.keepalive.last_data = past;
+        link.record_tx(10);
+        assert!(link.no_data_for() < idle);
     }
 
     /// `record_inbound` must refresh keepalive even on an already-Active
@@ -2685,7 +2921,11 @@ mod tests {
         let (mut initiator, responder, _) = make_active_link();
 
         let (request_data, request_id) = initiator
-            .request("test.path", Some(b"request data"), Duration::from_secs(10))
+            .request_value(
+                "test.path",
+                &rmpv::Value::Binary(b"request data".to_vec()),
+                Duration::from_secs(10),
+            )
             .unwrap();
 
         assert!(!initiator.pending_requests.is_empty());
@@ -2698,7 +2938,7 @@ mod tests {
         assert_eq!(path_hash, expected_path_hash);
 
         let response_data = responder
-            .create_response(&request_id, b"response data")
+            .create_response_value(&request_id, &rmpv::Value::Binary(b"response data".to_vec()))
             .unwrap();
 
         let (resp_id, resp_data) = initiator.handle_response(&response_data).unwrap();
@@ -2714,9 +2954,9 @@ mod tests {
         let (mut initiator, responder, _) = make_active_link();
 
         let (encrypted, request_id) = initiator
-            .request(
+            .request_value(
                 "resource.path",
-                Some(b"resource request data"),
+                &rmpv::Value::Binary(b"resource request data".to_vec()),
                 Duration::from_secs(10),
             )
             .unwrap();
@@ -2782,13 +3022,11 @@ mod tests {
         let (mut initiator, responder, _) = make_active_link();
 
         let request_body = Value::Array(vec![Value::Nil, Value::Nil]);
-        let mut request_body_bytes = Vec::new();
-        rmpv::encode::write_value(&mut request_body_bytes, &request_body).unwrap();
 
         let (request_data, request_id) = initiator
-            .request(
+            .request_value(
                 "lxmf.propagation.get",
-                Some(&request_body_bytes),
+                &request_body,
                 Duration::from_secs(10),
             )
             .unwrap();
@@ -2799,11 +3037,9 @@ mod tests {
         assert_eq!(decoded_request, request_body);
 
         let response_body = Value::Array(vec![Value::Binary(vec![0xAA; 32])]);
-        let mut response_body_bytes = Vec::new();
-        rmpv::encode::write_value(&mut response_body_bytes, &response_body).unwrap();
 
         let response_data = responder
-            .create_response(&request_id, &response_body_bytes)
+            .create_response_value(&request_id, &response_body)
             .unwrap();
 
         let (resp_id, resp_data) = initiator.handle_response(&response_data).unwrap();
@@ -2811,6 +3047,74 @@ mod tests {
         let decoded_response: Value = rmpv::decode::read_value(&mut &resp_data[..]).unwrap();
         assert_eq!(decoded_response, response_body);
         assert!(initiator.pending_requests.is_empty());
+    }
+
+    #[test]
+    fn bytes_response_is_packed_as_bin_even_when_it_looks_like_msgpack() {
+        let request_id: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let packed =
+            Link::pack_response_value(&request_id, &rmpv::Value::Binary(vec![0x0a])).unwrap();
+        assert_eq!(
+            hex::encode(packed),
+            "92c410000102030405060708090a0b0c0d0e0fc4010a"
+        );
+    }
+
+    #[test]
+    fn packed_response_value_is_embedded_and_validated() {
+        let request_id: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let packed = Link::pack_response(&request_id, &[0xcc, 0xf0]).unwrap();
+        assert_eq!(
+            hex::encode(&packed),
+            "92c410000102030405060708090a0b0c0d0e0fccf0"
+        );
+        assert_eq!(
+            Link::parse_response_value(&packed).unwrap().1,
+            rmpv::Value::from(240u8)
+        );
+        assert!(Link::pack_response(&request_id, &[0x81]).is_err());
+        assert!(Link::pack_response(&request_id, &[0xc3, 0xc3]).is_err());
+        assert!(Link::pack_response(&request_id, &[]).is_err());
+    }
+
+    #[test]
+    fn bytes_request_data_reaches_parser_as_binary() {
+        let (mut initiator, responder, _) = make_active_link();
+        let (encrypted, _) = initiator
+            .request_value(
+                "p",
+                &rmpv::Value::Binary(vec![0xc3]),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        let plaintext = responder.decrypt(&encrypted).unwrap();
+        let parsed = Link::parse_request_value(&plaintext).unwrap();
+        assert_eq!(parsed.data, rmpv::Value::Binary(vec![0xc3]));
+    }
+
+    #[test]
+    fn packed_request_data_must_be_one_complete_value() {
+        let (mut initiator, responder, _) = make_active_link();
+        assert!(
+            initiator
+                .request("p", Some(b"not msgpack \xc1"), Duration::from_secs(10))
+                .is_err()
+        );
+        assert!(initiator.pending_requests.is_empty());
+        let (encrypted, _) = initiator
+            .request("p", Some(&[0x92, 0x01, 0x02]), Duration::from_secs(10))
+            .unwrap();
+        let parsed = Link::parse_request_value(&responder.decrypt(&encrypted).unwrap()).unwrap();
+        assert_eq!(parsed.data, rmpv::Value::Array(vec![1.into(), 2.into()]));
+    }
+
+    #[test]
+    fn receiving_request_survives_tick_past_deadline() {
+        let (mut initiator, _responder, _) = make_active_link();
+        let (_, request_id) = initiator.request("p", None, Duration::ZERO).unwrap();
+        assert!(initiator.mark_request_receiving(&request_id));
+        initiator.tick();
+        assert_eq!(initiator.pending_requests.len(), 1);
     }
 
     #[test]
@@ -3067,8 +3371,8 @@ mod tests {
         assert!(link.keepalive.last_keepalive_sent.is_some());
     }
 
-    /// Initiator knows expected_hops at creation (Link.py:282); the responder
-    /// side stays unset until the runtime observes the LRRTT hops (Link.py:525).
+    /// Initiator knows expected_hops at creation (Link.py); the responder
+    /// side stays unset until the runtime observes the LRRTT hops (Link.py).
     #[test]
     fn test_expected_hops_initiator_only_at_creation() {
         let dest_hash = [0xAB; 16];
@@ -3198,6 +3502,11 @@ mod tests {
         ]
     }
 
+    /// The peer RTT Link.py adopts, saturated at `PEER_RTT_MAX_SECS`.
+    fn adopted_peer_rtt(value: &rmpv::Value) -> Duration {
+        peer_reported_rtt(value.as_f64().unwrap()).unwrap_or_default()
+    }
+
     fn encrypted_rtt(sender: &Link, value: &rmpv::Value) -> Vec<u8> {
         let mut encoded = Vec::new();
         rmpv::encode::write_value(&mut encoded, value).unwrap();
@@ -3257,8 +3566,8 @@ mod tests {
 
     #[test]
     fn lrrtt_activation_bounds_hostile_peer_rtt_like_link_py() {
-        let ceiling = Duration::from_secs_f64(PEER_RTT_MAX_SECS);
         for (value, expected) in hostile_peer_rtts() {
+            let ceiling = adopted_peer_rtt(&value);
             let (initiator, mut responder) = lrrtt_pair();
             responder
                 .receive_rtt_packet(&encrypted_rtt(&initiator, &value))
@@ -3287,16 +3596,19 @@ mod tests {
             let peer = value.as_f64().unwrap();
             assert_link_py_keepalive(&responder, link_py_rtt(measured, peer), &value);
             assert!(responder.establishment_rate.is_none_or(f64::is_finite));
-            assert!(responder.default_request_timeout() > rtt);
-            assert!(responder.keepalive.stale_grace_timeout(rtt) > rtt);
+            assert!(responder.default_request_timeout() >= rtt);
+            assert!(
+                responder.keepalive.stale_grace_timeout(rtt)
+                    <= Duration::from_secs_f64(WATCHDOG_MAX_SLEEP)
+            );
         }
     }
 
     #[test]
     fn rtt_update_bounds_hostile_peer_rtt_with_and_without_prior_measurement() {
-        let ceiling = Duration::from_secs_f64(PEER_RTT_MAX_SECS);
         let prior = Duration::from_millis(200);
         for (value, expected) in hostile_peer_rtts() {
+            let ceiling = adopted_peer_rtt(&value);
             let (initiator, mut responder, _) = make_active_link();
             let payload = encrypted_rtt(&initiator, &value);
             let peer = value.as_f64().unwrap();
@@ -3339,7 +3651,7 @@ mod tests {
                 .receive_rtt_packet(&encrypted_rtt(&initiator, &rmpv::Value::F64(peer_rtt)))
                 .unwrap();
             let rtt = responder.rtt.unwrap();
-            assert_eq!(rtt, Duration::from_secs_f64(PEER_RTT_MAX_SECS));
+            assert_eq!(rtt, adopted_peer_rtt(&rmpv::Value::F64(peer_rtt)));
             let keepalive = responder.keepalive.keepalive_interval;
             assert_eq!(keepalive, Duration::from_secs_f64(KEEPALIVE_MAX));
 
@@ -3363,11 +3675,11 @@ mod tests {
                 responder.tick_at(stale_at - Duration::from_secs(1)),
                 LinkAction::None
             );
-            assert_eq!(responder.tick_at(stale_at), LinkAction::TransitionedToStale);
+            assert_eq!(responder.tick_at(stale_at), LinkAction::None);
             assert_eq!(responder.state, LinkState::Stale);
 
             let grace = responder.keepalive.stale_grace_timeout(rtt);
-            assert_eq!(grace, rtt * 4 + Duration::from_secs(5));
+            assert_eq!(grace, Duration::from_secs_f64(WATCHDOG_MAX_SLEEP));
             assert_eq!(
                 responder.tick_at(stale_at + grace - Duration::from_secs(1)),
                 LinkAction::None
@@ -3381,6 +3693,43 @@ mod tests {
         }
     }
 
+    /// Link.py's initiator goes STALE only on a watchdog pass that also sends a
+    /// keepalive (Link.py), whatever the phase of a 1 s tick.
+    #[test]
+    fn initiator_sends_a_keepalive_on_the_tick_it_goes_stale() {
+        for phase_ms in [0u64, 300, 600, 900] {
+            let (mut initiator, _, _) = make_active_link();
+            initiator
+                .keepalive
+                .update_from_rtt(Duration::from_millis(10));
+            let base = Instant::now();
+            initiator.keepalive.activated_at = Some(base);
+            initiator.keepalive.last_inbound = base;
+            initiator.keepalive.last_outbound = None;
+            initiator.keepalive.last_keepalive_sent = None;
+            initiator.keepalive.last_proof = None;
+            let mut sent = 0;
+            for n in 0..30u64 {
+                let now = base + Duration::from_millis(phase_ms + n * 1000);
+                // No reply ever arrives.
+                let action = initiator.tick_at(now);
+                if matches!(action, LinkAction::SendKeepalive) {
+                    sent += 1;
+                }
+                if initiator.state == LinkState::Stale {
+                    assert_eq!(
+                        action,
+                        LinkAction::TransitionedToStale,
+                        "phase {phase_ms} ms: STALE at tick {n} without a keepalive"
+                    );
+                    assert_eq!(sent, 1, "phase {phase_ms} ms");
+                    break;
+                }
+            }
+            assert_eq!(initiator.state, LinkState::Stale, "phase {phase_ms} ms");
+        }
+    }
+
     #[test]
     fn derived_link_timers_saturate_instead_of_panicking() {
         let (mut link, _, _) = make_active_link();
@@ -3389,7 +3738,7 @@ mod tests {
         assert_eq!(link.packet_proof_timeout(), Duration::MAX);
         assert_eq!(
             link.keepalive.stale_grace_timeout(Duration::MAX),
-            Duration::MAX
+            Duration::from_secs_f64(WATCHDOG_MAX_SLEEP)
         );
         link.keepalive.update_from_rtt(Duration::MAX);
         assert_eq!(

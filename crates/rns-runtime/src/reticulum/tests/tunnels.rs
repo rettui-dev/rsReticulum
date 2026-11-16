@@ -41,22 +41,14 @@ async fn start(dir: &Path) -> ReticulumHandle {
     .unwrap()
 }
 
-#[cfg(unix)]
-async fn start_unix_owner(dir: &Path) -> ReticulumHandle {
-    let socket_dir = std::env::temp_dir().join(format!("tuns{}", nonce() % 1_000_000));
-    std::fs::create_dir_all(&socket_dir).unwrap();
-    init_with_options(
-        Some(dir.to_str().unwrap()),
-        Some(socket_dir),
-        ShutdownSignal::new(),
-        Arc::new(AtomicBool::new(true)),
-        InitOptions {
-            shared_instance_type: Some(SharedInstanceType::Unix),
-            ..InitOptions::default()
-        },
+/// `[reticulum]` keys for a shared instance of its own: a unique name where
+/// Unix sockets carry it, unused ports where TCP does.
+async fn own_shared_instance(tag: &str) -> String {
+    let (port, control_port) = free_tcp_port_pair().await;
+    format!(
+        "share_instance = Yes\n  shared_instance_type = unix\n  instance_name = {tag}{}\n  shared_instance_port = {port}\n  instance_control_port = {control_port}",
+        nonce() % 1_000_000
     )
-    .await
-    .unwrap()
 }
 
 async fn unused_port() -> u16 {
@@ -147,6 +139,11 @@ async fn fake_sam(
                     return;
                 }
                 let command = line.trim().to_string();
+                if let Some(name) = command.strip_prefix("NAMING LOOKUP NAME=") {
+                    let reply = format!("NAMING REPLY RESULT=OK NAME={name} VALUE={name}\n");
+                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                    return;
+                }
                 let accepted = command.starts_with("STREAM ACCEPT")
                     && remaining
                         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -181,19 +178,17 @@ async fn fake_sam(
     (port, rx)
 }
 
-// Off Unix the shared listener binds a fixed TCP port.
-#[cfg(unix)]
 #[tokio::test]
-async fn the_unix_shared_listener_and_a_connectable_i2p_interface_both_register() {
+async fn the_shared_listener_and_a_connectable_i2p_interface_both_register() {
     let sam_port = unused_port().await;
     let dir = config_dir(
-        "unix-i2p",
+        "shared-i2p",
         &format!(
-            "[reticulum]\n  share_instance = Yes\n  shared_instance_type = unix\n  instance_name = tunu{}\n  enable_transport = No\n\n[interfaces]\n  [[Golden I2P]]\n    type = I2PInterface\n    enabled = yes\n    connectable = yes\n    i2p_sam_host = 127.0.0.1\n    i2p_sam_port = {sam_port}\n",
-            nonce() % 1_000_000
+            "[reticulum]\n  {}\n  enable_transport = No\n\n[interfaces]\n  [[Golden I2P]]\n    type = I2PInterface\n    enabled = yes\n    connectable = yes\n    i2p_sam_host = 127.0.0.1\n    i2p_sam_port = {sam_port}\n",
+            own_shared_instance("tunu").await
         ),
     );
-    let handle = start_unix_owner(&dir).await;
+    let handle = start(&dir).await;
     assert_eq!(handle.instance_mode, InstanceMode::Shared);
     assert!(
         handle.startup_interface_failures().is_empty(),
@@ -299,7 +294,7 @@ async fn an_i2p_interface_runs_its_server_and_every_peer() {
 }
 
 /// Python announces only the `I2PInterface` itself; its peers are not
-/// discoverable (Interface.py:119, Discovery.py:112, :140). Rust has no
+/// discoverable (Interface.py, Discovery.py). Rust has no
 /// interface for a non-connectable server, so its first peer stands in.
 #[tokio::test]
 async fn a_discoverable_i2p_interface_announces_once() {
@@ -370,7 +365,7 @@ async fn own_b32(handle: &ReticulumHandle) -> String {
 }
 
 /// Python announces a connectable I2P interface at its own b32 address
-/// (Discovery.py:215-216), never at a configured peer's.
+/// (Discovery.py), never at a configured peer's.
 #[tokio::test]
 async fn a_connectable_i2p_interface_announces_its_own_b32() {
     let (sam_port, _streams) = fake_sam(0).await;
@@ -400,7 +395,7 @@ async fn a_connectable_i2p_interface_announces_its_own_b32() {
 /// Python keeps a connectable I2P interface's private key in `storage/i2p`,
 /// in a file named for the interface and the transport identity, and reuses
 /// it, so the interface keeps its address across restarts
-/// (I2PInterface.py:225-255).
+/// (I2PInterface.py).
 #[tokio::test]
 async fn a_connectable_i2p_interface_keeps_its_key_across_restarts() {
     let (sam_port, _streams) = fake_sam(0).await;
@@ -440,7 +435,7 @@ async fn a_connectable_i2p_interface_keeps_its_key_across_restarts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Python's key file for an I2P interface (I2PInterface.py:229-238).
+/// Python's key file for an I2P interface (I2PInterface.py).
 fn python_i2p_key_file(storage: &Path, name: &str, transport_identity_hash: &[u8; 16]) -> PathBuf {
     let mut material = rns_crypto::sha::sha256(name.as_bytes()).to_vec();
     material.extend_from_slice(&rns_crypto::sha::sha256(transport_identity_hash));
@@ -487,12 +482,10 @@ async fn an_unreadable_i2p_key_file_is_never_replaced() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Python's configured peers keep MODE_FULL, no announce-rate settings and
-/// the `[reticulum]` ingress defaults (Interface.py:140-150), and take only
-/// IFAC from their interface (I2PInterface.py:359-381); the interface's own
-/// settings apply to it alone (Reticulum.py:1030, :1059).
+/// Python's configured peers take their interface's mode, announce and
+/// ingress settings as well as its IFAC (I2PInterface.py).
 #[tokio::test]
-async fn configured_i2p_peers_take_only_ifac_from_their_interface() {
+async fn configured_i2p_peers_inherit_their_interface_settings() {
     let (sam_port, _streams) = fake_sam(0).await;
     let peer = "peeraaaaaaaaaaaa.b32.i2p";
     let dir = config_dir(
@@ -516,44 +509,56 @@ async fn configured_i2p_peers_take_only_ifac_from_their_interface() {
     );
     assert_eq!(
         (peer.mode.as_str(), peer.announce_rate_target),
-        ("Full", None)
+        ("Gateway", Some(3600.0))
     );
-    assert_eq!(peer.announce_cap, ANNOUNCE_CAP);
-    assert!(server.ifac_size > 0);
-    assert_eq!(peer.ifac_size, server.ifac_size);
+    assert_eq!(peer.announce_cap, 0.05);
+    assert_eq!(peer.bitrate, server.bitrate);
+    assert!(server.ifac_size.is_some_and(|size| size > 0));
+    assert!(server.ifac_signature.is_some());
+    assert_eq!(server.ifac_netname.as_deref(), Some("tunnelnet"));
+    assert_eq!(
+        (&peer.ifac_size, &peer.ifac_signature, &peer.ifac_netname),
+        (
+            &server.ifac_size,
+            &server.ifac_signature,
+            &server.ifac_netname
+        ),
+        "the peer inherits its server's IFAC"
+    );
     let ingress = |id: u64| {
         let controls = handle.interface_controls.lock().unwrap();
         let overrides = &controls[&id].ingress_overrides;
         (overrides.burst_freq_new, overrides.new_time)
     };
     assert_eq!(ingress(server.id), (Some(2.5), Some(1234.0)));
-    assert_eq!(ingress(peer.id), (Some(7.5), None));
+    assert_eq!(ingress(peer.id), (Some(2.5), Some(1234.0)));
 
     handle.shutdown_and_wait().await;
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn i2p_server_peers_register_under_their_server() {
     let (sam_port, mut streams) = fake_sam(1).await;
     let dir = config_dir(
         "i2p-peers",
         &format!(
-            "[reticulum]\n  share_instance = Yes\n  shared_instance_type = unix\n  instance_name = tunp{}\n  enable_transport = No\n\n[interfaces]\n  [[Golden I2P]]\n    type = I2PInterface\n    enabled = yes\n    connectable = yes\n    network_name = tunnelnet\n    i2p_sam_host = 127.0.0.1\n    i2p_sam_port = {sam_port}\n",
-            nonce() % 1_000_000
+            "[reticulum]\n  {}\n  enable_transport = No\n\n[interfaces]\n  [[Golden I2P]]\n    type = I2PInterface\n    enabled = yes\n    connectable = yes\n    network_name = tunnelnet\n    mode = gateway\n    announce_rate_target = 600\n    announce_cap = 5\n    i2p_sam_host = 127.0.0.1\n    i2p_sam_port = {sam_port}\n",
+            own_shared_instance("tunp").await
         ),
     );
-    let handle = start_unix_owner(&dir).await;
+    let handle = start(&dir).await;
 
     let (command, _stream) = tokio::time::timeout(Duration::from_secs(10), streams.recv())
         .await
         .expect("the I2P server accepts a SAM stream")
         .unwrap();
     assert!(command.starts_with("STREAM ACCEPT"), "{command}");
-    let peer = wait_for_interface(&handle, |entry| entry.name.starts_with("Golden I2P/peer_"))
-        .await
-        .expect("the accepted peer registers");
+    let peer = wait_for_interface(&handle, |entry| {
+        entry.name == "Connected peer on Golden I2P"
+    })
+    .await
+    .expect("the accepted peer registers");
     let server = interfaces(&handle)
         .await
         .into_iter()
@@ -563,11 +568,28 @@ async fn i2p_server_peers_register_under_their_server() {
         peer.role, "normal",
         "a peer of the I2P server is no shared-instance client"
     );
-    assert!(server.ifac_size > 0);
+    assert!(server.ifac_size.is_some_and(|size| size > 0));
+    assert!(server.ifac_signature.is_some());
+    assert_eq!(server.ifac_netname.as_deref(), Some("tunnelnet"));
     assert_eq!(
-        peer.ifac_size, server.ifac_size,
+        (&peer.ifac_size, &peer.ifac_signature, &peer.ifac_netname),
+        (
+            &server.ifac_size,
+            &server.ifac_signature,
+            &server.ifac_netname
+        ),
         "the peer inherits its server's IFAC"
     );
+    assert_eq!(
+        (
+            peer.mode.as_str(),
+            peer.announce_rate_target,
+            peer.announce_cap
+        ),
+        ("Gateway", Some(600.0), 0.05),
+        "the peer inherits its server's mode and announce settings"
+    );
+    assert_eq!((peer.bitrate, peer.mtu), (server.bitrate, server.mtu));
 
     handle.shutdown_and_wait().await;
     let _ = std::fs::remove_dir_all(dir);
@@ -972,7 +994,7 @@ const FIRST_ATTEMPT_TIMEOUT_SECS: u64 = 1;
 /// A failed connection attempt is an outage too: traffic queued while a
 /// client's first attempts fail is dropped, so however much was queued the
 /// synthesis opens the connection (Python drops traffic while offline,
-/// TCPInterface.py:314-315).
+/// TCPInterface.py).
 async fn assert_failed_first_attempts_drop_their_backlog(tag: &str, port: u16, interface: &str) {
     let dir = config_dir(
         tag,
@@ -1032,9 +1054,11 @@ async fn a_backbone_client_drops_traffic_queued_while_its_first_attempts_fail() 
 
 #[test]
 fn the_shared_instance_client_never_synthesizes() {
-    assert!(
-        shared_tcp_client_config(37428).tunnel_identity.is_none(),
-        "Python's LocalInterface never synthesizes"
+    // Python's LocalInterface never synthesizes; the shared TCP client is a
+    // local interface, which carries no tunnel identity.
+    assert_eq!(
+        shared_tcp_client_config(37428, None).socket_path,
+        "tcp://127.0.0.1:37428"
     );
 }
 

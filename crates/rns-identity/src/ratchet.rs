@@ -10,8 +10,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::identity::Identity;
 use crate::persistence::{self, SecretBytes};
 
-const RATCHET_FILE_MAX_BYTES: usize = 64 * 1024;
-const RATCHET_PACKED_MAX_BYTES: usize = 32 * 1024;
+/// Upper bound on retained ring keys. Python has none; this bounds loading
+/// an untrusted ring file.
+pub const RATCHET_RING_MAX_KEYS: usize = 4096;
+const RATCHET_PACKED_MAX_BYTES: usize = RATCHET_RING_MAX_KEYS * 34 + 8;
+const RATCHET_FILE_MAX_BYTES: usize = RATCHET_PACKED_MAX_BYTES + 1024;
 const RECEIVED_RATCHET_FILE_MAX_BYTES: usize = 1024;
 
 fn wall_time_secs() -> f64 {
@@ -61,9 +64,9 @@ fn unpack_ratchet_keys(packed: &[u8]) -> std::io::Result<Vec<[u8; 32]>> {
     }
     let encoded_keys: Vec<SecretBytes<'_, RATCHET_PACKED_MAX_BYTES>> =
         rmp_serde::from_slice(packed).map_err(|e| std::io::Error::other(e.to_string()))?;
-    if encoded_keys.len() > RATCHET_COUNT {
+    if encoded_keys.len() > RATCHET_RING_MAX_KEYS {
         return Err(invalid_data(format!(
-            "ratchet ring contains {} keys; maximum is {RATCHET_COUNT}",
+            "ratchet ring contains {} keys; maximum is {RATCHET_RING_MAX_KEYS}",
             encoded_keys.len()
         )));
     }
@@ -72,7 +75,7 @@ fn unpack_ratchet_keys(packed: &[u8]) -> std::io::Result<Vec<[u8; 32]>> {
         return Err(invalid_data("ratchet private key must be exactly 32 bytes"));
     }
 
-    let mut keys = Vec::with_capacity(RATCHET_COUNT);
+    let mut keys = Vec::with_capacity(RATCHET_COUNT.max(encoded_keys.len()));
     keys.resize(encoded_keys.len(), [0u8; 32]);
     for (key, encoded) in keys.iter_mut().zip(&encoded_keys) {
         key.copy_from_slice(encoded);
@@ -226,7 +229,7 @@ impl RatchetRing {
     }
 
     fn duplicate(&self) -> Self {
-        let mut keys = Vec::with_capacity(RATCHET_COUNT);
+        let mut keys = Vec::with_capacity(self.keys.capacity().max(self.retained_count));
         keys.extend_from_slice(&self.keys);
         Self {
             keys,
@@ -257,11 +260,19 @@ impl RatchetRing {
         self.keys.is_empty()
     }
 
-    /// Set `retained_count`; returns `false` outside `1..=RATCHET_COUNT`.
+    /// Set `retained_count`; returns `false` outside `1..=RATCHET_RING_MAX_KEYS`.
     pub fn set_retained_ratchets(&mut self, count: usize) -> bool {
-        if (1..=RATCHET_COUNT).contains(&count) {
+        if (1..=RATCHET_RING_MAX_KEYS).contains(&count) {
             self.retained_count = count;
             self.clean();
+            if self.keys.capacity() < count {
+                // Move into a buffer that holds the full ring, wiping the old one,
+                // so later rotations never reallocate uncleared key storage.
+                let mut keys = Vec::with_capacity(count);
+                keys.extend_from_slice(&self.keys);
+                self.keys.zeroize();
+                self.keys = keys;
+            }
             true
         } else {
             false
@@ -512,6 +523,36 @@ impl PersistentRatchetRing {
     /// Whether no ratchet has been generated yet.
     pub fn is_empty(&self) -> bool {
         self.ring.is_empty()
+    }
+
+    /// Python `Destination.set_retained_ratchets`: truncates the live ring now
+    /// and persists with the next rotation.
+    pub fn set_retained_ratchets(&mut self, count: usize) -> bool {
+        self.ring.set_retained_ratchets(count)
+    }
+
+    /// Python `Destination.set_ratchet_interval`.
+    pub fn set_ratchet_interval(&mut self, interval: u64) -> bool {
+        self.ring.set_ratchet_interval(interval)
+    }
+
+    /// Re-read the ring from its file, as Python `Destination._reload_ratchets`
+    /// does after a failed decryption. Retention, interval and rotation age are
+    /// kept; a missing file starts an empty ring; on error the live ring is left unchanged.
+    pub fn reload(&mut self, identity: &Identity) -> std::io::Result<()> {
+        let mut ring = if self.path.is_file() {
+            RatchetRing::load_verified(&self.path, identity)?.into_ring()
+        } else {
+            // Destination.py: a missing file is re-initialised as an empty ring.
+            let ring = RatchetRing::new();
+            ring.save_verified(&self.path, identity)?;
+            ring
+        };
+        ring.set_ratchet_interval(self.ring.ratchet_interval());
+        ring.set_retained_ratchets(self.ring.retained_ratchets());
+        ring.anchor_rotation_at(self.ring.last_rotation());
+        self.ring = ring;
+        Ok(())
     }
 
     /// Return a usable current public key, rotating first when due.
@@ -779,133 +820,6 @@ pub fn purge_expired_ratchets_in_memory<K: Eq + std::hash::Hash>(
     before - map.len()
 }
 
-/// Per-destination cache of remote ratchet public keys, with optional disk backing.
-/// Callers validate announces before insertion. Disk writes are best-effort;
-/// errors are logged while the in-memory entry is still updated.
-pub struct ReceivedRatchetStore {
-    entries: HashMap<[u8; 16], ReceivedRatchet>,
-    storage_dir: Option<PathBuf>,
-}
-
-impl ReceivedRatchetStore {
-    /// In-memory only; no persistence.
-    pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            storage_dir: None,
-        }
-    }
-
-    /// Store backed by `dir` (one file per destination hash).
-    pub fn with_storage(dir: PathBuf) -> Self {
-        Self {
-            entries: HashMap::new(),
-            storage_dir: Some(dir),
-        }
-    }
-
-    /// Record `ratchet_pub` for `dest_hash`. Re-inserting the identical key
-    /// already in memory is a no-op. Other values replace the entry and attempt
-    /// a disk write when backed; write errors are logged, not returned.
-    pub fn remember(&mut self, dest_hash: [u8; 16], ratchet_pub: [u8; 32]) {
-        self.remember_at(dest_hash, ratchet_pub, wall_time_secs());
-    }
-
-    /// Record a ratchet with an explicit local receive time. Re-inserting the
-    /// same key already in memory remains a no-op and cannot extend its lifetime.
-    /// This does not load an existing disk entry before comparing keys.
-    pub fn remember_at(&mut self, dest_hash: [u8; 16], ratchet_pub: [u8; 32], received_at: f64) {
-        if let Some(existing) = self.entries.get(&dest_hash)
-            && existing.ratchet_pub == ratchet_pub
-        {
-            return;
-        }
-
-        let received = ReceivedRatchet::new_at(ratchet_pub, received_at);
-
-        if let Some(ref dir) = self.storage_dir {
-            let hexhash = hex::encode(dest_hash);
-            let path = dir.join(&hexhash);
-            if let Err(e) = received.save(&path) {
-                tracing::error!(
-                    dest = hexhash,
-                    error = %e,
-                    "failed to persist received ratchet"
-                );
-            }
-        }
-
-        self.entries.insert(dest_hash, received);
-    }
-
-    /// Return the current ratchet public key for `dest_hash`, loading from
-    /// disk on miss. Yields `None` if the entry is expired, absent, or cannot be
-    /// loaded. Disk load failures are logged.
-    pub fn get(&mut self, dest_hash: &[u8; 16]) -> Option<[u8; 32]> {
-        self.get_at(dest_hash, wall_time_secs())
-    }
-
-    pub fn get_at(&mut self, dest_hash: &[u8; 16], now: f64) -> Option<[u8; 32]> {
-        if !self.entries.contains_key(dest_hash)
-            && let Some(ref dir) = self.storage_dir
-        {
-            let hexhash = hex::encode(dest_hash);
-            let path = dir.join(&hexhash);
-            if path.exists() {
-                match ReceivedRatchet::load(&path) {
-                    Ok(ratchet) => {
-                        if !ratchet.is_expired_at(now) {
-                            self.entries.insert(*dest_hash, ratchet);
-                        } else {
-                            return None;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            dest = hexhash,
-                            error = %e,
-                            "failed to load ratchet from disk"
-                        );
-                        return None;
-                    }
-                }
-            }
-        }
-
-        self.entries
-            .get(dest_hash)
-            .filter(|r| !r.is_expired_at(now))
-            .map(|r| r.ratchet_pub)
-    }
-
-    /// Return the current ratchet ID for `dest_hash`, loading from disk on miss.
-    pub fn current_ratchet_id(&mut self, dest_hash: &[u8; 16]) -> Option<Vec<u8>> {
-        self.get(dest_hash)
-            .map(|pub_bytes| get_ratchet_id(&pub_bytes))
-    }
-
-    pub fn clean_expired(&mut self) {
-        self.entries.retain(|_, ratchet| !ratchet.is_expired());
-        if let Some(ref dir) = self.storage_dir {
-            clean_received_ratchets_dir(dir);
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
-impl Default for ReceivedRatchetStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,6 +945,11 @@ mod tests {
                 .current_public_key(),
             Some(second)
         );
+
+        std::fs::remove_file(&path).unwrap();
+        reloaded.reload(&identity).unwrap();
+        assert!(reloaded.is_empty());
+        assert!(path.is_file());
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1172,7 +1091,7 @@ mod tests {
             std::io::ErrorKind::InvalidData
         );
 
-        let keys = vec![[0x44; 32]; RATCHET_COUNT + 1];
+        let keys = vec![[0x44; 32]; RATCHET_RING_MAX_KEYS + 1];
         let packed = rmp_serde::to_vec(&keys).unwrap();
         let envelope = RatchetRingPersistedWrite {
             signature: &[0u8; 64],
@@ -1298,66 +1217,6 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn test_received_ratchet_store() {
-        let dir = std::env::temp_dir().join("reticulum_ratchet_store_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-
-        let mut store = ReceivedRatchetStore::with_storage(dir.clone());
-        let dest_hash = [0xAA; 16];
-        let ratchet_pub = rns_crypto::random::random_32();
-
-        store.remember(dest_hash, ratchet_pub);
-        assert_eq!(store.len(), 1);
-
-        assert_eq!(store.get(&dest_hash), Some(ratchet_pub));
-
-        let rid = store.current_ratchet_id(&dest_hash);
-        assert!(rid.is_some());
-
-        // Fresh store re-reads the entry from disk.
-        let mut store2 = ReceivedRatchetStore::with_storage(dir.clone());
-        assert_eq!(store2.get(&dest_hash), Some(ratchet_pub));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_received_ratchet_store_dedup() {
-        let mut store = ReceivedRatchetStore::new();
-        let dest_hash = [0xBB; 16];
-        let ratchet_pub = rns_crypto::random::random_32();
-
-        store.remember(dest_hash, ratchet_pub);
-        store.remember(dest_hash, ratchet_pub);
-        assert_eq!(store.len(), 1);
-
-        let ratchet_pub2 = rns_crypto::random::random_32();
-        store.remember(dest_hash, ratchet_pub2);
-        assert_eq!(store.len(), 1);
-        assert_eq!(store.get(&dest_hash), Some(ratchet_pub2));
-    }
-
-    #[test]
-    fn identical_received_ratchet_does_not_refresh_expiry() {
-        let mut store = ReceivedRatchetStore::new();
-        let dest_hash = [0xBC; 16];
-        let ratchet = [0xCD; 32];
-        store.remember_at(dest_hash, ratchet, 10.0);
-        store.remember_at(dest_hash, ratchet, 20.0);
-
-        assert_eq!(
-            store.get_at(&dest_hash, 10.0 + RATCHET_EXPIRY as f64),
-            Some(ratchet)
-        );
-        assert_eq!(
-            store.get_at(&dest_hash, 10.0 + RATCHET_EXPIRY as f64 + 0.001),
-            None,
-            "same-key reannounce must not extend the original receive age"
-        );
     }
 
     #[test]

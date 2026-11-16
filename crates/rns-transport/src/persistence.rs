@@ -45,6 +45,9 @@ pub struct PersistedPathEntry {
     /// Deserializing this byte vector does not validate its length or contents.
     #[serde(default)]
     pub packet_hash: Option<Vec<u8>>,
+    /// Last path use; absent in older snapshots, which load as used now.
+    #[serde(default)]
+    pub used: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +102,7 @@ pub fn save_path_table(
             interface_name,
             interface_hash,
             packet_hash: entry.packet_hash.map(|h| h.to_vec()),
+            used: Some(entry.used),
         });
     }
 
@@ -140,6 +144,8 @@ pub struct PythonDestinationEntry {
     pub random_blobs: Vec<[u8; 10]>,
     pub interface_hash: [u8; 32],
     pub packet_hash: [u8; 32],
+    /// Ninth field; `None` for a legacy eight-field row.
+    pub used: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +172,8 @@ pub struct PythonTunnelPath {
     pub random_blobs: Vec<[u8; 10]>,
     pub interface_hash: Option<[u8; 32]>,
     pub packet_hash: [u8; 32],
+    /// Ninth field; `None` for a legacy eight-field row.
+    pub used: Option<f64>,
 }
 
 /// Hash the exact UTF-8 interface name with full SHA-256. No normalization or
@@ -174,9 +182,10 @@ pub fn interface_hash_from_name(name: &str) -> [u8; 32] {
     rns_crypto::sha::full_hash(name.as_bytes())
 }
 
-/// Save the Python-compatible eight-field destination rows. Entries without a
+/// Save the Python-compatible nine-field destination rows. Entries without a
 /// supplied interface name or cached announce hash are skipped; expired entries
-/// are retained. Each row includes at most the last 32 random blobs.
+/// are retained. Rows carry every in-memory random blob, as Python does. The
+/// ninth field is the path's last use (Transport.py).
 pub fn save_python_destination_table(
     table: &PathTable,
     interface_names: &HashMap<u64, String>,
@@ -192,7 +201,7 @@ pub fn save_python_destination_table(
         };
         let received_from = entry.next_hop.unwrap_or(*hash.as_bytes());
         let random_blobs = entry
-            .blobs_for_persist()
+            .random_blobs
             .iter()
             .map(|b| Value::Binary(b.to_vec()))
             .collect();
@@ -205,6 +214,7 @@ pub fn save_python_destination_table(
             Value::Array(random_blobs),
             Value::Binary(interface_hash_from_name(interface_name).to_vec()),
             Value::Binary(packet_hash.to_vec()),
+            Value::F64(entry.used),
         ]));
     }
 
@@ -280,13 +290,15 @@ pub fn load_python_destination_table(
             random_blobs,
             interface_hash,
             packet_hash,
+            used: fields.get(8).map(|used| value_f64(used).unwrap_or(0.0)),
         });
     }
     Ok(out)
 }
 
 /// Write raw packet bytes and an optional interface reference under the
-/// supplied packet hash in the Python-compatible announce cache.
+/// supplied packet hash in the per-file announce cache of Reticulum before
+/// 1.6.0 (`storage/cache/announces`), which the transport now only imports.
 ///
 /// An existing path is left untouched without validating its contents. This
 /// helper does not compute the packet hash or verify the announce. It uses a
@@ -298,10 +310,23 @@ pub fn write_python_cached_announce_if_absent(
     raw_packet: &[u8],
     interface_name: Option<&str>,
 ) -> Result<(), PersistenceError> {
-    let path = announce_cache_dir.join(hex::encode(packet_hash));
-    if path.exists() {
+    if announce_cache_dir.join(hex::encode(packet_hash)).exists() {
         return Ok(());
     }
+    write_python_cached_announce(announce_cache_dir, packet_hash, raw_packet, interface_name)
+}
+
+/// Write raw packet bytes and an optional interface reference under the
+/// supplied packet hash, replacing any earlier entry, like Python's
+/// `AnnounceCache.store`. Same tmp-and-rename, no-fsync contract as
+/// [`write_python_cached_announce_if_absent`].
+pub(crate) fn write_python_cached_announce(
+    announce_cache_dir: &Path,
+    packet_hash: &[u8; 32],
+    raw_packet: &[u8],
+    interface_name: Option<&str>,
+) -> Result<(), PersistenceError> {
+    let path = announce_cache_dir.join(hex::encode(packet_hash));
     std::fs::create_dir_all(announce_cache_dir).map_err(PersistenceError::Io)?;
     let interface_reference = interface_name
         .map(|name| Value::String(name.into()))
@@ -363,7 +388,8 @@ pub fn load_python_cached_announce(
 
 /// Save Python-compatible tunnel rows, retaining expired tunnels and paths.
 /// Nested paths without a cached announce hash are omitted; each saved path
-/// keeps at most the last 32 random blobs. An unknown interface has no hash.
+/// keeps at most the last 32 random blobs and, as its ninth field, the path's
+/// last use (Transport.py). An unknown interface has no hash.
 pub fn save_python_tunnel_table(
     table: &crate::tunnel::TunnelTable,
     interface_names: &HashMap<u64, String>,
@@ -402,6 +428,7 @@ pub fn save_python_tunnel_table(
                 Value::Array(random_blobs),
                 interface_hash.clone(),
                 Value::Binary(packet_hash.to_vec()),
+                Value::F64(tunnel_path.used),
             ]));
         }
 
@@ -488,6 +515,9 @@ pub fn load_python_tunnel_table(path: &Path) -> Result<Vec<PythonTunnelEntry>, P
                         random_blobs,
                         interface_hash,
                         packet_hash,
+                        used: path_fields
+                            .get(8)
+                            .map(|used| value_f64(used).unwrap_or(0.0)),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -716,15 +746,18 @@ impl PersistedBlackholeTable {
     pub const SUPPORTED_VERSIONS: &'static [u32] = &[1, 2];
 }
 
-/// Save all entries as a version-2 Rust blackhole snapshot, including expired
-/// entries. Publisher/source identity is not stored in this format; use
-/// [`save_python_blackhole_files`] when source grouping must be preserved.
+/// Save local entries as a version-2 Rust blackhole snapshot, including
+/// expired ones. This format stores no source, so learned entries are left
+/// to their publishers' files, which reload attributes to the publisher.
 pub fn save_blackhole_table(
     table: &crate::blackhole::BlackholeTable,
     path: &Path,
 ) -> Result<(), PersistenceError> {
     let mut entries = Vec::new();
     for (hash, entry) in table.iter_entries() {
+        if entry.source.is_some() {
+            continue;
+        }
         entries.push(PersistedBlackholeEntry {
             identity_hash: hash.to_vec(),
             created: entry.created,
@@ -790,7 +823,7 @@ pub fn save_python_blackhole_files(
             .map(|source| source.into_bytes())
             .unwrap_or(local_identity_hash);
         let until = entry.ttl.map(|ttl| entry.created + ttl);
-        let value = blackhole_entry_value(source, until, entry.reason_str());
+        let value = blackhole_entry_value(source, until, entry.wire_reason());
         let key = Value::Binary(identity_hash.to_vec());
         if source == local_identity_hash {
             local_entries.push((key, value));
@@ -809,11 +842,49 @@ pub fn save_python_blackhole_files(
     Ok(())
 }
 
+/// Write `blackhole_dir/local` with the local entries, as upstream
+/// `Transport.persist_blackhole` does (Transport.py).
+pub fn save_local_blackhole_file(
+    table: &crate::blackhole::BlackholeTable,
+    local_identity_hash: [u8; 16],
+    blackhole_dir: &Path,
+) -> Result<(), PersistenceError> {
+    std::fs::create_dir_all(blackhole_dir).map_err(PersistenceError::Io)?;
+    let local_entries = table
+        .iter_entries()
+        .filter(|(_, entry)| {
+            entry
+                .source
+                .is_none_or(|source| source.into_bytes() == local_identity_hash)
+        })
+        .map(|(identity_hash, entry)| {
+            let until = entry.ttl.map(|ttl| entry.created + ttl);
+            (
+                Value::Binary(identity_hash.to_vec()),
+                blackhole_entry_value(local_identity_hash, until, entry.wire_reason()),
+            )
+        })
+        .collect();
+    write_value_file(&blackhole_dir.join("local"), &Value::Map(local_entries))
+}
+
+/// Store a publisher's fetched `/list` reply as `blackhole_dir/<publisher>`,
+/// unchanged, as upstream's updater does (Discovery.py).
+pub fn save_blackhole_source_file(
+    publisher: [u8; 16],
+    payload: &[u8],
+    blackhole_dir: &Path,
+) -> Result<(), PersistenceError> {
+    std::fs::create_dir_all(blackhole_dir).map_err(PersistenceError::Io)?;
+    atomic_write_bytes(&blackhole_dir.join(hex::encode(publisher)), payload)
+}
+
 /// Load local blackholes and enabled remote-source files from a directory.
 ///
 /// A missing directory gives an empty result; other directory-open errors fail.
-/// Unreadable files, non-map records and invalid identity keys are skipped.
-/// A map with a valid 16-byte identity can still omit `until`: missing, Nil or
+/// Unreadable files and invalid identity keys are skipped; a non-map record is
+/// a permanent entry without a reason, as upstream reloads it. A map with a
+/// valid 16-byte identity can still omit `until`: missing, Nil or
 /// nonnumeric values become a permanent entry (`ttl=None`). A missing or
 /// nonstring reason becomes Manual; string reasons are also retained as labels.
 /// Source identity comes from the filename (or `local_identity_hash` for
@@ -876,8 +947,10 @@ pub fn load_python_blackhole_dir(
             let Some(identity_hash) = value_bin_array::<16>(&identity_value) else {
                 continue;
             };
-            let Value::Map(entry_map) = entry_value else {
-                continue;
+            // Transport.py: a non-map entry reloads as permanent.
+            let entry_map = match entry_value {
+                Value::Map(entry_map) => entry_map,
+                _ => Vec::new(),
             };
             let until = map_get(&entry_map, "until").and_then(value_f64);
             if until.is_some_and(|until| now >= until) {
@@ -913,7 +986,7 @@ pub fn load_python_blackhole_dir(
     Ok(entries)
 }
 
-fn blackhole_entry_value(source: [u8; 16], until: Option<f64>, reason: &str) -> Value {
+fn blackhole_entry_value(source: [u8; 16], until: Option<f64>, reason: Option<&str>) -> Value {
     Value::Map(vec![
         (
             Value::String("source".into()),
@@ -923,7 +996,12 @@ fn blackhole_entry_value(source: [u8; 16], until: Option<f64>, reason: &str) -> 
             Value::String("until".into()),
             until.map(Value::F64).unwrap_or(Value::Nil),
         ),
-        (Value::String("reason".into()), Value::String(reason.into())),
+        (
+            Value::String("reason".into()),
+            reason
+                .map(|r| Value::String(r.into()))
+                .unwrap_or(Value::Nil),
+        ),
     ])
 }
 
@@ -964,12 +1042,22 @@ pub struct PersistedAnnounceEntry {
     pub is_path_response: bool,
     #[serde(default)]
     pub last_used: Option<f64>,
+    #[serde(default)]
+    pub stamp: Option<Vec<u8>>,
+    #[serde(default)]
+    pub stamp_value: f64,
+    #[serde(default)]
+    pub lr_cost: Option<f64>,
+    /// When `ratchet` was received; absent in caches written before it existed.
+    #[serde(default)]
+    pub ratchet_received: Option<f64>,
 }
 
 /// Version-5 on-disk entry shape with raw announce bytes inline, accepted by
 /// [`load_announce_cache_legacy_v5`] for migration to separate packet files.
+#[cfg_attr(not(feature = "sqlite-store"), allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
-pub struct LegacyPersistedAnnounceEntryV5 {
+pub(crate) struct LegacyPersistedAnnounceEntryV5 {
     pub destination_hash: Vec<u8>,
     pub hops: u8,
     pub app_data: Option<Vec<u8>>,
@@ -998,9 +1086,9 @@ impl PersistedAnnounceCache {
     pub const LEGACY_RAW_VERSION: u32 = 5;
 }
 
-/// Save version-6 announce metadata without raw packet bytes. Entries are
-/// copied as supplied, without filtering expiry or validating their hashes.
-pub fn save_announce_cache<'a, I>(announces: I, path: &Path) -> Result<(), PersistenceError>
+/// Save version-6 announce metadata; only tests write this file now.
+#[cfg(test)]
+pub(crate) fn save_announce_cache<'a, I>(announces: I, path: &Path) -> Result<(), PersistenceError>
 where
     I: IntoIterator<Item = &'a crate::actor::RecentAnnounce>,
 {
@@ -1013,11 +1101,15 @@ where
             timestamp: a.timestamp,
             public_key: a.public_key.map(|k| k.to_vec()),
             ratchet: a.ratchet.map(|r| r.to_vec()),
+            ratchet_received: a.ratchet_received,
             packet_hash: a.packet_hash.map(|h| h.to_vec()),
             retained: a.retained,
             name_hash: a.name_hash.to_vec(),
             is_path_response: a.is_path_response,
             last_used: a.last_used,
+            stamp: a.stamp.map(|stamp| stamp.to_vec()),
+            stamp_value: a.stamp_value,
+            lr_cost: a.lr_cost,
         })
         .collect();
 
@@ -1032,7 +1124,9 @@ where
 /// Decode version-6 announce metadata. Other versions are rejected; this does
 /// not fall back to the legacy reader or validate field lengths, signatures,
 /// expiry or the referenced packet files.
-pub fn load_announce_cache(path: &Path) -> Result<Vec<PersistedAnnounceEntry>, PersistenceError> {
+pub(crate) fn load_announce_cache(
+    path: &Path,
+) -> Result<Vec<PersistedAnnounceEntry>, PersistenceError> {
     let data = std::fs::read(path).map_err(PersistenceError::Io)?;
     let persisted: PersistedAnnounceCache =
         rmp_serde::from_slice(&data).map_err(|e| PersistenceError::Deserialize(e.to_string()))?;
@@ -1050,7 +1144,7 @@ pub fn load_announce_cache(path: &Path) -> Result<Vec<PersistedAnnounceEntry>, P
 /// Decode a version-5 announce cache with inline raw bytes. This reader rejects
 /// other versions and does not validate the embedded packets. Call
 /// [`migrate_legacy_announce_entries`] explicitly to create separate cache files.
-pub fn load_announce_cache_legacy_v5(
+pub(crate) fn load_announce_cache_legacy_v5(
     path: &Path,
 ) -> Result<Vec<LegacyPersistedAnnounceEntryV5>, PersistenceError> {
     let data = std::fs::read(path).map_err(PersistenceError::Io)?;
@@ -1074,7 +1168,8 @@ pub fn load_announce_cache_legacy_v5(
 /// bytes, or a failed cache write, leave `packet_hash = None`. Cache-write
 /// errors are not returned, and an existing cache file is not checked. All
 /// other stored metadata is retained, with `last_used` unset.
-pub fn migrate_legacy_announce_entries(
+#[cfg_attr(not(feature = "sqlite-store"), allow(dead_code))]
+pub(crate) fn migrate_legacy_announce_entries(
     legacy: Vec<LegacyPersistedAnnounceEntryV5>,
     announce_cache_dir: &Path,
 ) -> Vec<PersistedAnnounceEntry> {
@@ -1106,11 +1201,15 @@ pub fn migrate_legacy_announce_entries(
                 timestamp: e.timestamp,
                 public_key: e.public_key,
                 ratchet: e.ratchet,
+                ratchet_received: None,
                 packet_hash,
                 retained: e.retained,
                 name_hash: e.name_hash,
                 is_path_response,
                 last_used: None,
+                stamp: None,
+                stamp_value: 0.0,
+                lr_cost: None,
             }
         })
         .collect()
@@ -1143,6 +1242,9 @@ pub struct PersistedTunnelPath {
     pub random_blobs: Vec<Vec<u8>>,
     #[serde(default)]
     pub packet_hash: Option<Vec<u8>>,
+    /// Last path use; absent in older snapshots, which load as used now.
+    #[serde(default)]
+    pub used: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1189,6 +1291,7 @@ pub fn save_tunnel_table(
                             .collect()
                     },
                     packet_hash: tp.packet_hash.map(|h| h.to_vec()),
+                    used: Some(tp.used),
                 })
                 .collect();
             PersistedTunnelEntry {
@@ -1240,162 +1343,6 @@ pub enum PersistenceError {
     Deserialize(String),
     #[error("version mismatch: expected {expected}, found {found}")]
     VersionMismatch { expected: u32, found: u32 },
-}
-
-/// Remove old regular files from `storage/cache/announces` unless their hex
-/// filename decodes to a hash in `keep`.
-///
-/// The caller supplies the complete keep-set; this function does not inspect
-/// transport tables. Non-hex names are eligible too. Files younger than
-/// `grace`, with unknown modification time, or dated after the sweep starts are kept.
-///
-/// Returns `(successfully_removed, maximum_files_seen_in_one_pass)`. Passes
-/// repeat until one removes nothing. Directory and per-entry I/O errors are
-/// tolerated, so a zero removal count does not establish an empty or fully
-/// checked cache. Concurrent writers are not part of a transaction with this
-/// sweep; use a dedicated, trusted cache directory.
-pub fn sweep_announce_cache(
-    storage_dir: &Path,
-    keep: &std::collections::HashSet<[u8; 32]>,
-    grace: std::time::Duration,
-) -> (usize, usize) {
-    let dir = storage_dir.join("cache").join("announces");
-    let now = std::time::SystemTime::now();
-    let mut removed = 0usize;
-    let mut total = 0usize;
-    // Unlinking during a lazy `read_dir` walk skips entries on common
-    // filesystems (directory compaction moves them behind the cursor), so a
-    // single pass leaves stragglers on large backlogs. Python avoids this by
-    // materialising `os.listdir` up front; re-passing keeps memory constant
-    // instead and terminates because entries only ever shrink — a pass that
-    // removes nothing means every survivor is referenced or in-grace.
-    loop {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return (removed, total);
-        };
-        let mut seen = 0usize;
-        let mut removed_this_pass = 0usize;
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_file() {
-                continue;
-            }
-            seen += 1;
-            let name = entry.file_name();
-            let referenced = name
-                .to_str()
-                .and_then(|s| {
-                    let mut hash = [0u8; 32];
-                    hex::decode_to_slice(s, &mut hash).ok()?;
-                    Some(hash)
-                })
-                .is_some_and(|hash| keep.contains(&hash));
-            if referenced {
-                continue;
-            }
-            // Unparseable mtime (or mtime in the future) counts as fresh:
-            // err on the side of keeping; a later sweep collects it.
-            let fresh = meta
-                .modified()
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_none_or(|age| age < grace);
-            if fresh {
-                continue;
-            }
-            if std::fs::remove_file(entry.path()).is_ok() {
-                removed_this_pass += 1;
-            }
-        }
-        total = total.max(seen);
-        removed += removed_this_pass;
-        if removed_this_pass == 0 {
-            return (removed, total);
-        }
-    }
-}
-
-#[cfg(test)]
-mod announce_sweep_tests {
-    use super::sweep_announce_cache;
-    use std::collections::HashSet;
-    use std::time::Duration;
-
-    fn setup(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rns-announce-sweep-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(dir.join("cache").join("announces")).unwrap();
-        dir
-    }
-
-    fn write_entry(storage: &std::path::Path, hash: [u8; 32]) -> std::path::PathBuf {
-        let p = storage
-            .join("cache")
-            .join("announces")
-            .join(hex::encode(hash));
-        std::fs::write(&p, b"announce").unwrap();
-        p
-    }
-
-    /// Decision-table parity with Python `Transport.clean_announce_cache`
-    /// (upstream Transport.py:2521): referenced → keep, unreferenced → remove,
-    /// non-hex name → remove. Grace column is the deliberate Rust extension.
-    #[test]
-    fn sweep_matrix_matches_python_semantics() {
-        let storage = setup("matrix");
-        let kept_hash = [0xAA; 32];
-        let orphan_hash = [0xBB; 32];
-        let kept = write_entry(&storage, kept_hash);
-        let orphan = write_entry(&storage, orphan_hash);
-        let non_hex = storage.join("cache").join("announces").join("not-a-hash");
-        std::fs::write(&non_hex, b"junk").unwrap();
-
-        let mut keep = HashSet::new();
-        keep.insert(kept_hash);
-
-        // Zero grace: age checks never protect anything.
-        let (removed, total) = sweep_announce_cache(&storage, &keep, Duration::ZERO);
-        assert_eq!(total, 3);
-        assert_eq!(removed, 2);
-        assert!(kept.exists(), "referenced announce must survive");
-        assert!(!orphan.exists(), "unreferenced announce must be removed");
-        assert!(!non_hex.exists(), "non-hex file must be removed");
-
-        let _ = std::fs::remove_dir_all(&storage);
-    }
-
-    #[test]
-    fn grace_window_protects_fresh_orphans() {
-        let storage = setup("grace");
-        let orphan = write_entry(&storage, [0xCC; 32]);
-
-        let (removed, total) =
-            sweep_announce_cache(&storage, &HashSet::new(), Duration::from_secs(3600));
-        assert_eq!((removed, total), (0, 1));
-        assert!(orphan.exists(), "fresh orphan inside grace must survive");
-
-        // Same file, grace elapsed → collected.
-        let (removed, _) = sweep_announce_cache(&storage, &HashSet::new(), Duration::ZERO);
-        assert_eq!(removed, 1);
-        assert!(!orphan.exists());
-
-        let _ = std::fs::remove_dir_all(&storage);
-    }
-
-    #[test]
-    fn missing_dir_is_a_noop() {
-        let storage = std::env::temp_dir().join("rns-announce-sweep-missing-nonexistent");
-        assert_eq!(
-            sweep_announce_cache(&storage, &HashSet::new(), Duration::ZERO),
-            (0, 0)
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1543,6 +1490,7 @@ mod tests {
         entry.expires = 9876.5;
         entry.packet_hash = Some(packet_hash);
         entry.add_random_blob([0x44; 10]);
+        entry.used = 4321.5;
 
         let mut table = PathTable::new();
         table.insert(destination_hash, entry);
@@ -1569,6 +1517,26 @@ mod tests {
             interface_hash_from_name("Interface[Test]")
         );
         assert_eq!(loaded[0].packet_hash, packet_hash);
+        // Transport.py: the ninth field is the path's use.
+        assert_eq!(loaded[0].used, Some(4321.5));
+
+        // A legacy eight-field row has no use (Transport.py).
+        let mut legacy = Vec::new();
+        let rmpv::Value::Array(mut rows) = rmpv::decode::read_value(&mut std::io::Cursor::new(
+            std::fs::read(&destination_table_path).unwrap(),
+        ))
+        .unwrap() else {
+            panic!("rows");
+        };
+        if let rmpv::Value::Array(fields) = &mut rows[0] {
+            fields.truncate(8);
+        }
+        rmpv::encode::write_value(&mut legacy, &rmpv::Value::Array(rows)).unwrap();
+        std::fs::write(&destination_table_path, legacy).unwrap();
+        assert_eq!(
+            load_python_destination_table(&destination_table_path).unwrap()[0].used,
+            None
+        );
 
         let cache_dir = dir.join("cache").join("announces");
         write_python_cached_announce_if_absent(
@@ -1587,6 +1555,34 @@ mod tests {
             Some("Interface[Test]")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_announce_write_replaces_bytes_and_interface() {
+        let dir = std::env::temp_dir().join(format!(
+            "reticulum_rs_test_announce_upsert_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let packet_hash = [0xCD; 32];
+        write_python_cached_announce(&dir, &packet_hash, &[0x01; 40], Some("TCPInterface[first]"))
+            .unwrap();
+        write_python_cached_announce(
+            &dir,
+            &packet_hash,
+            &[0x02; 40],
+            Some("TCPInterface[second]"),
+        )
+        .unwrap();
+        let cached = load_python_cached_announce(&dir, &packet_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.raw_packet, vec![0x02; 40]);
+        assert_eq!(
+            cached.interface_reference.as_deref(),
+            Some("TCPInterface[second]")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1635,6 +1631,7 @@ mod tests {
         paths.insert(
             destination_hash,
             crate::tunnel::TunnelPath {
+                used: 0.0,
                 timestamp: 1234.5,
                 next_hop: Some(next_hop),
                 hops: 3,
@@ -1702,7 +1699,10 @@ mod tests {
         let cc = [0xCC; 32];
         hashlist.insert(aa);
         hashlist.insert(bb);
-        // Rotate aa/bb into the transient previous generation.
+        hashlist.insert([0xDD; 32]);
+        // Rotate into the transient previous generation.
+        assert!(hashlist.rotate_if_full());
+        hashlist.remove(&[0xDD; 32]);
         hashlist.insert(cc);
 
         let dir = unique_temp_dir("raw-hashlist-current");
@@ -1845,6 +1845,7 @@ mod tests {
     #[test]
     fn test_persisted_path_entry_roundtrip() {
         let entry = PersistedPathEntry {
+            used: None,
             destination_hash: vec![0xAA; 16],
             timestamp: 1234567890.0,
             next_hop: Some(vec![0xBB; 16]),
@@ -1958,7 +1959,7 @@ mod tests {
             blackhole_entry_value(
                 remote_source,
                 None,
-                crate::blackhole::BlackholeReason::ProtocolViolation.as_str(),
+                Some(crate::blackhole::BlackholeReason::ProtocolViolation.as_str()),
             ),
         )]);
         write_value_file(&dir.join(hex::encode(remote_source)), &conflicting_remote).unwrap();
@@ -2027,11 +2028,16 @@ mod tests {
             timestamp: 1000.0,
             public_key: None,
             ratchet: Some([0xDD; 32]),
+            ratchet_received: Some(999.0),
             packet_hash: Some([0xEE; 32]),
             is_path_response: true,
             retained: false,
             last_used: Some(1234.0),
             name_hash: [0xAB; 10],
+            stamp: None,
+            stamp_value: 0.0,
+            lr_cost: None,
+            facts_known: true,
         }];
 
         let dir = std::env::temp_dir().join("reticulum_rs_test_announce_persist");
@@ -2045,10 +2051,88 @@ mod tests {
         assert_eq!(loaded[0].destination_hash, [0xCC; 16].to_vec());
         assert_eq!(loaded[0].hops, 3);
         assert_eq!(loaded[0].ratchet, Some(vec![0xDD; 32]));
+        assert_eq!(loaded[0].ratchet_received, Some(999.0));
         assert_eq!(loaded[0].packet_hash, Some([0xEE; 32].to_vec()));
         assert!(loaded[0].is_path_response);
         assert_eq!(loaded[0].last_used, Some(1234.0));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn announce_cache_keeps_stamp_fields_and_loads_entries_without_them() {
+        let mut announce = crate::actor::RecentAnnounce {
+            dest_hash: [0xC1; 16],
+            hops: 1,
+            app_data: None,
+            timestamp: 1000.0,
+            public_key: None,
+            ratchet: None,
+            ratchet_received: None,
+            packet_hash: None,
+            is_path_response: false,
+            retained: false,
+            last_used: None,
+            name_hash: [0; 10],
+            stamp: Some([0x5A; 14]),
+            stamp_value: 25.5,
+            lr_cost: Some(12.5),
+            facts_known: true,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("rns_announce_stamp_fields_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("announce_cache.msgpack");
+        save_announce_cache(std::slice::from_ref(&announce), &path).unwrap();
+        let loaded = load_announce_cache(&path).unwrap();
+        assert_eq!(loaded[0].stamp, Some(vec![0x5A; 14]));
+        assert_eq!(loaded[0].stamp_value, 25.5);
+        assert_eq!(loaded[0].lr_cost, Some(12.5));
+
+        #[derive(Serialize)]
+        struct OldEntry {
+            destination_hash: Vec<u8>,
+            hops: u8,
+            app_data: Option<Vec<u8>>,
+            timestamp: f64,
+            public_key: Option<Vec<u8>>,
+            ratchet: Option<Vec<u8>>,
+            packet_hash: Option<Vec<u8>>,
+            retained: bool,
+            name_hash: Vec<u8>,
+            is_path_response: bool,
+            last_used: Option<f64>,
+        }
+        #[derive(Serialize)]
+        struct OldCache {
+            entries: Vec<OldEntry>,
+            version: u32,
+        }
+        announce.stamp = None;
+        atomic_write(
+            &path,
+            &OldCache {
+                entries: vec![OldEntry {
+                    destination_hash: announce.dest_hash.to_vec(),
+                    hops: 1,
+                    app_data: None,
+                    timestamp: 1000.0,
+                    public_key: None,
+                    ratchet: None,
+                    packet_hash: None,
+                    retained: false,
+                    name_hash: vec![0; 10],
+                    is_path_response: false,
+                    last_used: None,
+                }],
+                version: PersistedAnnounceCache::CURRENT_VERSION,
+            },
+        )
+        .unwrap();
+        let loaded = load_announce_cache(&path).unwrap();
+        assert_eq!(loaded[0].stamp, None);
+        assert_eq!(loaded[0].stamp_value, 0.0);
+        assert_eq!(loaded[0].lr_cost, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

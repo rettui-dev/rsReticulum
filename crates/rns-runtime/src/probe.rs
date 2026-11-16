@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use rns_identity::destination::{DestType, Destination, Direction, ProofStrategy};
 use rns_identity::identity::Identity;
-use rns_transport::link_messages::DestinationEvent;
+use rns_transport::link_messages::{AnnounceRequest, DestinationEvent, PacketMetrics};
 use rns_transport::messages::{
-    AnnounceRpcEntry, OutboundRequest, TransportMessage, TransportQuery, TransportQueryResponse,
+    AnnounceRpcEntry, OutboundDispatchResult, OutboundRequest, ReceiptUpdate,
+    TrackedReceiptRegistration, TransportMessage, TransportQuery, TransportQueryResponse,
 };
 use rns_wire::constants::MTU;
 use rns_wire::context::PacketContext;
@@ -56,18 +57,32 @@ pub struct ProbeOutcome {
     pub via: Option<[u8; 16]>,
     pub interface: Option<String>,
     pub destination_hash: [u8; 16],
+    /// Hash of the validated proof packet (Python `receipt.proof_packet.packet_hash`).
+    pub proof_hash: Option<[u8; 32]>,
+    /// Reception metrics of the proof packet.
+    pub metrics: PacketMetrics,
 }
 
 /// Register a SINGLE destination that attempts an implicit signed proof for
 /// received DATA packets. The responder hashes and signs the packet without
-/// decrypting or validating its application payload. Persist `identity`
-/// (normally `<storage_dir>/probe_identity`) to retain its destination hash
-/// across restarts.
+/// decrypting or validating its application payload. rnsd-rs passes the
+/// transport identity, as Python does.
 pub async fn spawn_probe_responder(
     transport_tx: mpsc::Sender<TransportMessage>,
     identity: Identity,
     app_name: &str,
 ) -> Result<[u8; 16], ProbeError> {
+    spawn_announced_probe_responder(transport_tx, identity, app_name)
+        .await
+        .map(|(dest_hash, _)| dest_hash)
+}
+
+/// As [`spawn_probe_responder`], with a handle for the management announce job.
+pub(crate) async fn spawn_announced_probe_responder(
+    transport_tx: mpsc::Sender<TransportMessage>,
+    identity: Identity,
+    app_name: &str,
+) -> Result<([u8; 16], crate::reticulum::ManagementAnnounce), ProbeError> {
     let mut dest = Destination::new(Some(&identity), Direction::In, DestType::Single, app_name)
         .map_err(|e| ProbeError::Internal(format!("destination: {e}")))?;
     dest.set_proof_strategy(ProofStrategy::ProveAll);
@@ -79,55 +94,56 @@ pub async fn spawn_probe_responder(
         .send(TransportMessage::RegisterDestination {
             hash: dest_hash,
             app_name: app_name.to_string(),
-            delivery_tx: Some(event_tx),
+            delivery_tx: Some(event_tx.clone()),
         })
         .await
         .map_err(|_| ProbeError::TransportClosed)?;
+    let announce = crate::reticulum::ManagementAnnounce::new(&event_tx, app_name);
+    drop(event_tx);
 
     let identity = Arc::new(identity);
     let mut destination = dest;
     // Implicit proof is Python's default (`use_implicit_proof = Yes`).
     let implicit = true;
 
+    crate::destination_stamper::load_stored_stamp(&mut destination, &identity);
+
     tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
+        let mut stamps = crate::destination_stamper::DestinationStamps::<AnnounceRequest>::new();
+        loop {
+            let event = tokio::select! {
+                outcome = stamps.recv() => {
+                    let ready = stamps.complete(&mut destination, identity.as_ref(), outcome);
+                    for (request, ext) in ready {
+                        if !send_probe_announce(&transport_tx, &mut destination, &identity, dest_hash, request, ext).await {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                event = event_rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             let (raw, interface_id) = match event {
                 DestinationEvent::InboundPacket {
                     raw, interface_id, ..
                 } => (raw, interface_id),
                 DestinationEvent::AnnounceRequested(request) => {
-                    let raw = match destination.announce_packet(
-                        identity.as_ref(),
-                        None,
-                        None,
-                        request.path_response,
-                        request.tag.as_deref(),
-                        unix_now(),
-                    ) {
-                        Ok(raw) => raw,
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                path_response = request.path_response,
-                                "probe responder: failed to build requested announce"
-                            );
-                            continue;
-                        }
-                    };
-                    let outbound = OutboundRequest {
-                        raw: Bytes::from(raw),
-                        destination_hash: dest_hash,
-                    };
-                    let message = if let Some(interface_id) = request.attached_interface {
-                        TransportMessage::OutboundAttached {
-                            request: outbound,
-                            interface_id,
-                        }
-                    } else {
-                        TransportMessage::Outbound(outbound)
-                    };
-                    if transport_tx.send(message).await.is_err() {
-                        tracing::debug!("probe responder: transport closed, exiting");
+                    let path_response = request.path_response;
+                    if let crate::destination_stamper::Admission::Ready(request, ext) =
+                        stamps.admit(&destination, identity.as_ref(), path_response, request)
+                        && !send_probe_announce(
+                            &transport_tx,
+                            &mut destination,
+                            &identity,
+                            dest_hash,
+                            request,
+                            ext,
+                        )
+                        .await
+                    {
                         break;
                     }
                     continue;
@@ -210,48 +226,7 @@ pub async fn spawn_probe_responder(
         "probe responder registered"
     );
 
-    Ok(dest_hash)
-}
-
-/// Filters DeliveryProof fan-out down to this probe's `msg_id`.
-struct DeliveryProofWaiter {
-    msg_id: String,
-    rx: Mutex<mpsc::Receiver<DestinationEvent>>,
-    transport_tx: mpsc::Sender<TransportMessage>,
-    probe_dest_hash: [u8; 16],
-}
-
-impl DeliveryProofWaiter {
-    async fn wait(&self, wait_for: Duration) -> Option<Option<Duration>> {
-        let mut rx = self.rx.lock().await;
-        let deadline = Instant::now() + wait_for;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            let ev = match timeout(remaining, rx.recv()).await {
-                Ok(Some(ev)) => ev,
-                Ok(None) => return None,
-                Err(_) => return None,
-            };
-            if let DestinationEvent::DeliveryProof { msg_id, rtt } = ev
-                && msg_id == self.msg_id
-            {
-                return Some(rtt);
-            }
-        }
-    }
-}
-
-impl Drop for DeliveryProofWaiter {
-    fn drop(&mut self) {
-        let _ = self
-            .transport_tx
-            .try_send(TransportMessage::DeregisterDestination {
-                hash: self.probe_dest_hash,
-            });
-    }
+    Ok((dest_hash, announce))
 }
 
 /// Send `size` bytes of random plaintext to a matching SINGLE destination
@@ -398,60 +373,52 @@ pub async fn probe_once(
         .checked_add(receipt_wait)
         .ok_or(ProbeError::InvalidTimeout)?;
 
-    // trunc_hash keys `receipt_table`; unique msg_id filters fan-out.
-    let msg_id = format!(
-        "probe.{}.{:x}",
-        hex::encode(&trunc_hash[..4]),
-        std::process::id()
-    );
-    transport_tx
-        .send(TransportMessage::RegisterReceipt {
-            truncated_hash: trunc_hash,
-            full_hash,
-            destination_hash: dest_hash,
-            destination_public_key: pubkey,
-            msg_id: msg_id.clone(),
-            timeout: Some(receipt_wait),
-        })
-        .await
-        .map_err(|_| ProbeError::TransportClosed)?;
-
-    // Fresh identity avoids hash collision with real destinations.
-    let probe_listener = Destination::new(None, Direction::In, DestType::Single, "probe.client")
-        .map_err(|e| ProbeError::Internal(format!("listener dest: {e}")))?;
-    let listener_hash = probe_listener.hash;
-    let (ev_tx, ev_rx) = mpsc::channel::<DestinationEvent>(16);
-    transport_tx
-        .send(TransportMessage::RegisterDestination {
-            hash: listener_hash,
-            app_name: "probe.client".to_string(),
-            delivery_tx: Some(ev_tx),
-        })
-        .await
-        .map_err(|_| ProbeError::TransportClosed)?;
-
-    let waiter = DeliveryProofWaiter {
-        msg_id: msg_id.clone(),
-        rx: Mutex::new(ev_rx),
-        transport_tx: transport_tx.clone(),
-        probe_dest_hash: listener_hash,
-    };
-
+    let (status_tx, mut status_rx) = watch::channel(ReceiptUpdate::Sent);
     let path_meta = collect_path_meta(&transport_tx, dest_hash).await;
-    let send_instant = Instant::now();
+    let (result_tx, result_rx) = oneshot::channel();
     transport_tx
-        .send(TransportMessage::Outbound(OutboundRequest {
-            raw: Bytes::from(raw),
-            destination_hash: dest_hash,
-        }))
+        .send(TransportMessage::SendPacket {
+            request: OutboundRequest {
+                raw: Bytes::from(raw),
+                destination_hash: dest_hash,
+            },
+            attached_interface: None,
+            receipt: Some(TrackedReceiptRegistration {
+                truncated_hash: trunc_hash,
+                full_hash,
+                destination_hash: dest_hash,
+                destination_public_key: pubkey,
+                timeout: Some(receipt_wait),
+                status_tx,
+            }),
+            result_tx,
+        })
         .await
         .map_err(|_| ProbeError::TransportClosed)?;
+    if result_rx.await.map_err(|_| ProbeError::TransportClosed)? != OutboundDispatchResult::Sent {
+        return Err(ProbeError::PacketTimeout);
+    }
 
-    let rtt_from_receipt = waiter
-        .wait(proof_wait)
-        .await
-        .ok_or(ProbeError::PacketTimeout)?;
-    let rtt = rtt_from_receipt.unwrap_or_else(|| send_instant.elapsed());
+    let delivered = timeout(proof_wait, async {
+        loop {
+            match *status_rx.borrow_and_update() {
+                ReceiptUpdate::Sent => {}
+                ReceiptUpdate::Delivered {
+                    rtt,
+                    proof_hash,
+                    metrics,
+                } => return Some((rtt, proof_hash, metrics)),
+                _ => return None,
+            }
+            if status_rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let (rtt, proof_hash, metrics) = delivered.ok_or(ProbeError::PacketTimeout)?;
 
     let _ = use_implicit_proof;
 
@@ -461,6 +428,8 @@ pub async fn probe_once(
         via: path_meta.via,
         interface: path_meta.interface,
         destination_hash: dest_hash,
+        proof_hash,
+        metrics,
     })
 }
 
@@ -532,6 +501,56 @@ fn find_public_key(announces: &[AnnounceRpcEntry], dest_hash: &[u8; 16]) -> Opti
         .and_then(|a| a.public_key)
 }
 
+/// Build and send one requested announce; false once the transport is closed.
+async fn send_probe_announce(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    destination: &mut Destination,
+    identity: &Identity,
+    dest_hash: [u8; 16],
+    request: AnnounceRequest,
+    stamp_ext: Option<rns_identity::announce::AnnounceStampExt>,
+) -> bool {
+    let now = unix_now();
+    let raw = match rns_identity::destination::AnnounceTime::new(now as u64, now).and_then(|time| {
+        destination.announce_packet_with_ext_at(
+            identity,
+            None,
+            None,
+            request.path_response,
+            request.tag.as_deref(),
+            time,
+            stamp_ext.as_ref(),
+        )
+    }) {
+        Ok(raw) => raw,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                path_response = request.path_response,
+                "probe responder: failed to build requested announce"
+            );
+            return true;
+        }
+    };
+    let outbound = OutboundRequest {
+        raw: Bytes::from(raw),
+        destination_hash: dest_hash,
+    };
+    let message = if let Some(interface_id) = request.attached_interface {
+        TransportMessage::OutboundAttached {
+            request: outbound,
+            interface_id,
+        }
+    } else {
+        TransportMessage::Outbound(outbound)
+    };
+    if transport_tx.send(message).await.is_err() {
+        tracing::debug!("probe responder: transport closed, exiting");
+        return false;
+    }
+    true
+}
+
 fn unix_now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -574,27 +593,31 @@ mod tests {
     #[test]
     fn find_public_key_returns_match() {
         let entries = vec![
-            AnnounceRpcEntry {
-                dest_hash: [0xAA; 16],
-                hops: 0,
-                app_data: None,
-                timestamp: 0.0,
-                public_key: Some([0x11; 64]),
-                ratchet: None,
-                name_hash: [0; 10],
-                is_path_response: false,
-                retained: false,
+            {
+                let mut entry = AnnounceRpcEntry::default();
+                entry.dest_hash = [0xAA; 16];
+                entry.hops = 0;
+                entry.app_data = None;
+                entry.timestamp = 0.0;
+                entry.public_key = Some([0x11; 64]);
+                entry.ratchet = None;
+                entry.name_hash = [0; 10];
+                entry.is_path_response = false;
+                entry.retained = false;
+                entry
             },
-            AnnounceRpcEntry {
-                dest_hash: [0xBB; 16],
-                hops: 1,
-                app_data: None,
-                timestamp: 0.0,
-                public_key: Some([0x22; 64]),
-                ratchet: None,
-                name_hash: [0; 10],
-                is_path_response: false,
-                retained: false,
+            {
+                let mut entry = AnnounceRpcEntry::default();
+                entry.dest_hash = [0xBB; 16];
+                entry.hops = 1;
+                entry.app_data = None;
+                entry.timestamp = 0.0;
+                entry.public_key = Some([0x22; 64]);
+                entry.ratchet = None;
+                entry.name_hash = [0; 10];
+                entry.is_path_response = false;
+                entry.retained = false;
+                entry
             },
         ];
         assert_eq!(find_public_key(&entries, &[0xBB; 16]), Some([0x22; 64]));

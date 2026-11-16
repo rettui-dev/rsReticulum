@@ -9,12 +9,14 @@ license-file.workspace = true
 autobins = false
 
 [features]
-default = []
+default = ["rnodeconf-firmware"]
 hardware = ["dep:rns-ratkey"]
+# Firmware download and archive reading for rnodeconf-rs -u / -f.
+rnodeconf-firmware = ["dep:ureq", "dep:zip"]
 
 [dependencies]
 rns-runtime = { workspace = true, features = ["serial"] }
-rns-interface = { workspace = true }
+rns-interface = { workspace = true, features = ["serial"] }
 rns-identity = { workspace = true }
 rns-transport = { workspace = true }
 rns-crypto = { workspace = true, features = ["std"] }
@@ -34,6 +36,9 @@ serde_json = { workspace = true }
 nix = { workspace = true }
 bytes = { workspace = true }
 sha2 = { workspace = true }
+rsa = "0.9"
+ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
+zip = { version = "9", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [[bin]]
 name = "rnsd-rs"
@@ -66,3 +71,15 @@ path = "src/bin/rnodeconf-rs.rs"
 [[bin]]
 name = "rnsh-rs"
 path = "src/bin/rnsh-rs.rs"
+
+[[bin]]
+name = "rnir-rs"
+path = "src/bin/rnir-rs.rs"
+
+[[bin]]
+name = "rnpkg-rs"
+path = "src/bin/rnpkg-rs.rs"
+
+[[bin]]
+name = "rnx-rs"
+path = "src/bin/rnx-rs.rs"

@@ -378,7 +378,7 @@ pub(crate) async fn spawn_authenticated_client(
                 repeat: false,
             },
             bitrate: 1_000_000_000,
-            mtu: rns_interface::traits::optimise_mtu(1_000_000_000).unwrap_or(262_144),
+            mtu: 262_144,
             online,
             rxb: Some(rxb),
             txb: Some(txb),
@@ -416,7 +416,8 @@ async fn packet_loop(
 ) -> std::io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut buf = [0; 8192];
-    let mut deframer = HdlcDeframer::new();
+    let mut deframer =
+        HdlcDeframer::with_limits(262144, rns_wire::constants::HEADER_MINSIZE, Some(262144));
     loop {
         tokio::select! {
             read = reader.read(&mut buf) => {
@@ -523,12 +524,19 @@ mod tests {
             &self,
             policy: InstancePolicy,
         ) -> Result<ReticulumHandle, InstanceStartupError> {
+            self.start_with(policy, InitOptions::default()).await
+        }
+        async fn start_with(
+            &self,
+            policy: InstancePolicy,
+            options: InitOptions,
+        ) -> Result<ReticulumHandle, InstanceStartupError> {
             reticulum::init_with_policy(
                 self.0.to_str(),
                 None,
                 ShutdownSignal::new(),
                 Arc::new(AtomicBool::new(true)),
-                InitOptions::default(),
+                options,
                 Default::default(),
                 policy,
             )
@@ -885,26 +893,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn occupied_auto_port_is_reported_without_breaking_tcp() {
-        let auto = std::net::UdpSocket::bind("[::]:0").unwrap();
-        let data_port = auto.local_addr().unwrap().port();
+    async fn occupied_interface_port_fails_startup_and_releases_earlier_interfaces() {
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = occupied.local_addr().unwrap().port();
         let (tcp_port, _) = ports();
         let config = TestConfig::new(1, 2, 1);
         std::fs::write(config.0.join("config"), format!(
-            "[reticulum]\nshare_instance = No\n[interfaces]\n[[LAN]]\ntype = AutoInterface\nenabled = Yes\ndata_port = {data_port}\n[[TCP]]\ntype = TCPServerInterface\nenabled = Yes\nlisten_ip = 127.0.0.1\nlisten_port = {tcp_port}\n"
+            "[reticulum]\nshare_instance = No\n[interfaces]\n[[TCP]]\ntype = TCPServerInterface\nenabled = Yes\nlisten_ip = 127.0.0.1\nlisten_port = {tcp_port}\n[[LAN]]\ntype = UDPInterface\nenabled = Yes\nlisten_ip = 127.0.0.1\nlisten_port = {udp_port}\nforward_ip = 127.0.0.1\nforward_port = {udp_port}\n"
         )).unwrap();
-        let runtime = config.start(InstancePolicy::Standalone).await.unwrap();
+        assert!(config.start(InstancePolicy::Standalone).await.is_err());
+        assert!(
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, tcp_port))
+                .await
+                .is_err(),
+            "the listener spawned before the failure must be closed"
+        );
+        assert_eq!(occupied.local_addr().unwrap().port(), udp_port);
+
+        // An embedder may record the failure and keep the other interfaces.
+        let runtime = config
+            .start_with(
+                InstancePolicy::Standalone,
+                InitOptions {
+                    keep_starting_after_interface_failure: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(runtime.startup_interface_failures().len(), 1);
         assert_eq!(runtime.startup_interface_failures()[0].0, "LAN");
         assert!(
-            runtime.startup_interface_failures()[0]
-                .1
-                .contains("socket bind")
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, tcp_port))
+                .await
+                .is_ok()
         );
-        let _tcp = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, tcp_port))
-            .await
-            .unwrap();
-        assert_eq!(auto.local_addr().unwrap().port(), data_port);
         runtime.shutdown_and_wait().await;
     }
 }

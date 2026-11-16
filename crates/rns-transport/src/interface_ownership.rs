@@ -36,6 +36,7 @@ struct RegistrationState {
     revision: AtomicU64,
     registered_revision: AtomicU64,
     changed: Notify,
+    intake: std::sync::RwLock<Option<crate::inbound_queues::InboundIntake>>,
 }
 impl PartialEq for InterfaceOwner {
     fn eq(&self, other: &Self) -> bool {
@@ -62,6 +63,7 @@ impl InterfaceOwner {
                 revision: AtomicU64::new(0),
                 registered_revision: AtomicU64::new(u64::MAX),
                 changed: Notify::new(),
+                intake: Default::default(),
             }),
         }
     }
@@ -140,6 +142,15 @@ impl InterfaceOwner {
             validity: Arc::clone(&self.validity),
         })
     }
+    /// Route this registration's inbound frames into the actor's per-class queues.
+    pub(crate) fn set_intake(&self, intake: crate::inbound_queues::InboundIntake) {
+        if let Ok(mut slot) = self.validity.intake.write() {
+            *slot = Some(intake);
+        }
+    }
+    fn intake(&self) -> Option<crate::inbound_queues::InboundIntake> {
+        self.validity.intake.read().ok()?.clone()
+    }
     pub(crate) fn retire(&self) {
         self.validity.retired.store(true, Ordering::Release);
         self.validity.changed.notify_waiters();
@@ -192,8 +203,7 @@ impl InterfacePacketCapacity {
         Self::new(mtu, mtu, false)
     }
     /// Return the smaller of the clear budget and the wire budget minus IFAC.
-    /// Zero IFAC bytes means inactive; 1..=64 is active and also limits wire
-    /// size to the 8160-byte mask bound. Reject invalid tag sizes, zero budgets
+    /// Zero IFAC bytes means inactive; 1..=64 is active. Reject invalid tag sizes, zero budgets
     /// and budgets with no room after the tag.
     pub fn effective_clear_mtu(
         self,
@@ -205,13 +215,8 @@ impl InterfacePacketCapacity {
         if active_ifac_bytes > 64 {
             return Err(InterfaceCapacityError::InvalidIfac);
         }
-        let wire_limit = if active_ifac_bytes > 0 {
-            self.max_wire_packet_bytes
-                .min(crate::ifac::MAX_IFAC_WIRE_BYTES as u32)
-        } else {
-            self.max_wire_packet_bytes
-        };
-        let wire = usize::try_from(wire_limit).map_err(|_| InterfaceCapacityError::Empty)?;
+        let wire = usize::try_from(self.max_wire_packet_bytes)
+            .map_err(|_| InterfaceCapacityError::Empty)?;
         let remaining =
             wire.checked_sub(active_ifac_bytes)
                 .ok_or(InterfaceCapacityError::IfacExceedsWire {
@@ -328,10 +333,14 @@ impl InterfaceTransportSender {
         if !self.ready().await {
             return Err(mpsc::error::SendError(message));
         }
-        self.tx
-            .send(self.event(message))
-            .await
-            .map_err(|e| mpsc::error::SendError(unwrap_event(e.0)))
+        let result = match self.owner.intake().filter(|i| i.serves(&self.tx)) {
+            Some(intake) => {
+                let class = inbound_class(&intake, &message);
+                intake.queues.send(class, self.event(message)).await
+            }
+            None => self.tx.send(self.event(message)).await,
+        };
+        result.map_err(|e| mpsc::error::SendError(unwrap_event(e.0)))
     }
     /// Attempt immediate admission. A stale owner returns `Closed`; a current
     /// but unregistered owner returns `Full`, even if the mailbox has space.
@@ -350,12 +359,30 @@ impl InterfaceTransportSender {
         if !self.owner.is_registered() {
             return Err(mpsc::error::TrySendError::Full(message));
         }
-        self.tx.try_send(self.event(message)).map_err(|e| match e {
+        let result = match self.owner.intake().filter(|i| i.serves(&self.tx)) {
+            Some(intake) => {
+                let class = inbound_class(&intake, &message);
+                intake.queues.try_send(class, self.event(message))
+            }
+            None => self.tx.try_send(self.event(message)),
+        };
+        result.map_err(|e| match e {
             mpsc::error::TrySendError::Full(m) => mpsc::error::TrySendError::Full(unwrap_event(m)),
             mpsc::error::TrySendError::Closed(m) => {
                 mpsc::error::TrySendError::Closed(unwrap_event(m))
             }
         })
+    }
+}
+/// Interface control events share the data queue so they stay ordered with
+/// the data around them.
+fn inbound_class(
+    intake: &crate::inbound_queues::InboundIntake,
+    message: &TransportMessage,
+) -> crate::inbound_queues::TrafficClass {
+    match message {
+        TransportMessage::Inbound(packet) => intake.traffic_class(&packet.raw),
+        _ => crate::inbound_queues::TrafficClass::Data,
     }
 }
 fn unwrap_event(message: TransportMessage) -> TransportMessage {

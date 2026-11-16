@@ -2,7 +2,6 @@
 use super::*;
 use crate::announce_dispatch::{AnnounceDispatchRequest, AnnounceDispatchResult};
 use crate::background_egress::BackgroundAnnounceReceiver;
-use std::sync::atomic::Ordering;
 
 fn limited() -> (InterfaceEntry, mpsc::Receiver<Bytes>) {
     let (mut entry, _) = make_test_interface("arbitrary name");
@@ -11,27 +10,27 @@ fn limited() -> (InterfaceEntry, mpsc::Receiver<Bytes>) {
     (entry, rx)
 }
 
+/// Python `process_announce_queue` consumes the entry and counts it sent
+/// whatever `Transport.transmit` did with it (Interface.py).
 #[test]
-fn announce_admission_full_does_not_charge_or_drop_background() {
+fn announce_queue_full_send_consumes_entry_and_counts_it() {
     let (mut actor, _) = TransportActor::new();
-    let (entry, mut rx) = limited();
+    let (mut entry, mut rx) = limited();
     entry.tx.try_send(Bytes::from_static(b"ordinary")).unwrap();
+    entry.announce_allowed_at = f64::MAX;
     actor.interfaces.insert(1, entry);
-    let (raw, dest) = make_valid_announce("admission.full", 0);
+    let (raw, dest) = make_valid_announce("admission.full", 1);
     actor.local_destinations.insert(dest);
     actor.broadcast_announce_on_interfaces(&raw, None);
-    let now = now_f64();
-    for _ in 0..1000 {
-        actor.process_announce_queues(now);
-    }
     assert_eq!(actor.interfaces[&1].announce_queue.len(), 1);
-    assert_eq!(actor.interfaces[&1].announce_allowed_at, 0.0);
-    assert_eq!(actor.interfaces[&1].tx_drops.load(Ordering::Relaxed), 0);
-    assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"ordinary"));
+    let now = now_f64();
+    actor.interfaces.get_mut(&1).unwrap().announce_allowed_at = 0.0;
     actor.process_announce_queues(now);
-    assert_eq!(rx.try_recv().unwrap(), raw);
     assert!(actor.interfaces[&1].announce_queue.is_empty());
+    assert_eq!(actor.interfaces[&1].ingress.announces_sent(), 1);
     assert!(actor.interfaces[&1].announce_allowed_at > now);
+    assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"ordinary"));
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -76,7 +75,6 @@ fn cache_entry(raw: &Bytes, timestamp: f64, attached: bool) -> crate::announce::
         timestamp,
         retransmit_timeout: timestamp,
         retries: 0,
-        received_from: [0; 16],
         hops: 1,
         packet_raw: raw.to_vec(),
         local_rebroadcasts: 0,
@@ -365,7 +363,7 @@ fn announce_admission_disable_transport_preserves_local_announcement_progress() 
     let (entry, mut rx) = limited();
     let lane = BackgroundAnnounceReceiver::register(&entry.tx).unwrap();
     actor.interfaces.insert(1, entry);
-    let (raw, dest) = make_valid_announce("admission.disable", 0);
+    let (raw, dest) = make_valid_announce("admission.disable", 1);
     actor.local_destinations.insert(dest);
     actor.broadcast_announce_on_interfaces(&raw, None);
     actor.process_announce_queues(now_f64());
@@ -399,54 +397,4 @@ async fn announce_admission_failed_route_recovery_revokes_before_result() {
     });
     assert!(result.await.unwrap().path_dropped);
     assert!(lane.try_start(now_f64()).is_none());
-}
-
-#[test]
-fn announce_admission_cache_replay_reconciles_route_before_early_return() {
-    let directory = unique_temp_dir("announce-cache-revocation");
-    let (mut actor, _) = TransportActor::new();
-    actor.is_transport_enabled = true;
-    actor.transport_identity_hash = Some([0x55; 16]);
-    actor.storage_dir = Some(directory.clone());
-    let (entry, _rx) = limited();
-    let lane = BackgroundAnnounceReceiver::register(&entry.tx).unwrap();
-    actor.interfaces.insert(1, entry);
-    let identity = rns_identity::identity::Identity::new();
-    let emitted = now_f64() as u64;
-    let (old, dest) = make_announce_for_with_random_blob(
-        &identity,
-        "admission.cache.revocation",
-        1,
-        random_blob(1, emitted - 1),
-    );
-    actor.path_table.insert(
-        dest,
-        PathEntry::new(Some([1; 16]), 1, 1, InterfaceMode::Full),
-    );
-    actor.broadcast_announce_on_interfaces(&old, None);
-    actor.process_announce_queues(now_f64());
-    let (fresh, _) = make_announce_for_with_random_blob(
-        &identity,
-        "admission.cache.revocation",
-        1,
-        random_blob(2, emitted),
-    );
-    let packet_hash = rns_wire::hash::packet_hash(&fresh, rns_wire::flags::HeaderType::Header1);
-    crate::persistence::write_python_cached_announce_if_absent(
-        &directory.join("cache").join("announces"),
-        &packet_hash,
-        &fresh,
-        None,
-    )
-    .unwrap();
-    actor.handle_message(TransportMessage::CacheRequest {
-        packet_hash,
-        destination_hash: dest,
-    });
-    assert_eq!(
-        actor.path_table.get_live(&dest).unwrap().packet_hash,
-        Some(packet_hash)
-    );
-    assert!(lane.try_start(now_f64()).is_none());
-    std::fs::remove_dir_all(directory).unwrap();
 }

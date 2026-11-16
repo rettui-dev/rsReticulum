@@ -413,7 +413,7 @@ fn disabling_transport_revokes_recursive_work_but_preserves_leaf_discovery() {
     assert!(!actor.has_pending_path_request_admission(remote));
     assert!(actor.has_pending_path_request_admission(local));
     assert_eq!(actor.pending_discovery_prs.len(), 1);
-    assert!(actor.link_table.get(&[0xEA; 16]).unwrap().validated);
+    assert!(actor.local_destinations.contains(&[0xEA; 16]));
     blocked_rx.try_recv().unwrap();
     let assert_requested = |raw: Bytes, expected: [u8; 16]| {
         let (_, offset) = rns_wire::header::PacketHeader::unpack(&raw).unwrap();
@@ -423,9 +423,9 @@ fn disabling_transport_revokes_recursive_work_but_preserves_leaf_discovery() {
     assert_requested(blocked_rx.try_recv().unwrap(), local);
     actor.process_pending_discovery_path_requests(now_f64() + 1.0);
     assert_requested(blocked_rx.try_recv().unwrap(), queued_local);
-    let automatic = [0xEC; 16];
-    actor.on_automatic_path_request(automatic);
-    assert_requested(blocked_rx.try_recv().unwrap(), automatic);
+    let explicit = [0xEC; 16];
+    actor.on_path_request(explicit);
+    assert_requested(blocked_rx.try_recv().unwrap(), explicit);
     request(&mut actor, remote, 2, 1);
     assert!(blocked_rx.try_recv().is_err());
     assert!(actor.discovery_path_requests.is_empty());
@@ -529,7 +529,6 @@ fn transit_table_capacity_and_driver_refusal_do_not_create_untracked_forwarding(
                         interface_id: 2,
                         remaining_hops: 1,
                         destination_hash: dest,
-                        established: false,
                         validated: false,
                         proof_timeout: now_f64() + 1000.0,
                         receiving_interface: 1,

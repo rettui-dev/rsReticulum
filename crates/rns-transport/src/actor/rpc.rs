@@ -18,12 +18,17 @@ impl TransportActor {
                             .get(&entry.interface_id)
                             .map(|e| e.name.clone())
                             .unwrap_or_else(|| format!("interface_{}", entry.interface_id));
+                        let hash = hash.into_bytes();
+                        let known = self.recent_announces.get(&hash);
                         PathTableRpcEntry {
-                            hash: hash.into_bytes(),
+                            hash,
                             timestamp: entry.timestamp,
-                            via: entry.next_hop,
+                            via: Some(entry.next_hop.unwrap_or(hash)),
                             hops: entry.hops,
                             expires: entry.expires,
+                            value: known.map(|k| k.stamp_value),
+                            used: entry.used,
+                            lr_cost: known.and_then(|k| k.lr_cost),
                             interface: iface_name,
                             interface_id: entry.interface_id,
                             interface_mode: self
@@ -43,10 +48,12 @@ impl TransportActor {
             }
             TransportQuery::GetInterfaceStats => {
                 let now = now_f64();
-                let stats: Vec<InterfaceStatRpcEntry> = self
-                    .interfaces
-                    .iter()
-                    .map(|(&iface_id, entry)| {
+                // Reticulum.py: stats follow Transport.interfaces, bitrate order.
+                let mut stats: Vec<InterfaceStatRpcEntry> = self
+                    .prioritized_interface_ids()
+                    .into_iter()
+                    .filter_map(|iface_id| {
+                        let entry = self.interfaces.get_mut(&iface_id)?;
                         let online = entry
                             .online
                             .as_ref()
@@ -78,7 +85,18 @@ impl TransportActor {
                                 })
                             })
                             .unwrap_or_default();
-                        InterfaceStatRpcEntry {
+                        let (arxb, atxb, prxb, ptxb) =
+                            entry.ingress.announce_and_path_request_bytes();
+                        let signal = self
+                            .traffic_count
+                            .signal
+                            .get(&iface_id)
+                            .copied()
+                            .unwrap_or_default();
+                        // Python publishes IFAC only for an interface that has it.
+                        let ifac_signature = entry.ifac_signature();
+                        let has_ifac = entry.ifac_key.is_some();
+                        Some(InterfaceStatRpcEntry {
                             id: iface_id,
                             name: entry.name.clone(),
                             rx_bytes,
@@ -99,7 +117,7 @@ impl TransportActor {
                                 .ingress
                                 .outgoing_announce_frequency(),
                             incoming_pr_frequency: entry.ingress.incoming_pr_frequency(),
-                            outgoing_pr_frequency: entry.ingress.outgoing_pr_frequency(),
+                            outgoing_pr_frequency: entry.ingress.outgoing_pr_frequency(false),
                             burst_active: entry.ingress.is_burst_active(),
                             burst_activated: activation_epoch(
                                 now,
@@ -118,7 +136,9 @@ impl TransportActor {
                             announce_rate_grace: entry.announce_rate_grace,
                             announce_rate_penalty: entry.announce_rate_penalty,
                             announce_cap: entry.announce_cap,
-                            ifac_size: entry.ifac_size,
+                            ifac_size: has_ifac.then_some(entry.ifac_size),
+                            ifac_signature: ifac_signature.map(Vec::from),
+                            ifac_netname: entry.ifac_netname.clone().filter(|_| has_ifac),
                             tx_drops: entry.tx_drops.load(std::sync::atomic::Ordering::Relaxed),
                             tx_dropped_bytes: entry.tx_dropped_bytes,
                             announces_received: entry.ingress.announces_received(),
@@ -128,11 +148,41 @@ impl TransportActor {
                             protocol_violations: entry.protocol_violations,
                             ifac_violations: entry.ifac_violations,
                             packet_filter_hits: entry.packet_filter_hits,
+                            gravity: entry.gravity,
+                            announces_to_internal: entry.announces_to_internal,
                             parent_id: entry.parent_id,
-                        }
+                            parent_interface_name: None,
+                            autoconnect_source: entry.autoconnect_source.clone(),
+                            identity: entry
+                                .inspection
+                                .as_ref()
+                                .and_then(|source| source.identity().cloned()),
+                            speeds: self.traffic_count.speeds.get(&iface_id).copied(),
+                            announce_rx_bytes: arxb,
+                            announce_tx_bytes: atxb,
+                            path_request_rx_bytes: prxb,
+                            path_request_tx_bytes: ptxb,
+                            burst_count: None,
+                            pr_burst_count: None,
+                            rssi: signal.rssi.map(f64::from),
+                            snr: signal.snr.map(f64::from),
+                            signal_quality: signal.q.map(f64::from),
+                            peers: inspection.peers,
+                            i2p_connectable: inspection.i2p_connectable,
+                            i2p_b32: inspection.i2p_b32,
+                            i2p_tunnel_state: inspection.i2p_tunnel_state,
+                            tx_stalled: inspection.tx_stalled,
+                            tx_buffered: inspection.tx_buffered,
+                            radio: inspection.radio,
+                        })
                     })
                     .collect();
+                aggregate_backbone_bursts(&mut stats);
+                name_parents(&mut stats);
                 TransportQueryResponse::InterfaceStats(stats)
+            }
+            TransportQuery::GetTrafficTotals => {
+                TransportQueryResponse::TrafficTotals(self.traffic_totals())
             }
             TransportQuery::GetRateTable => {
                 let entries: Vec<RateTableRpcEntry> = self
@@ -140,7 +190,7 @@ impl TransportActor {
                     .iter()
                     .map(|(hash, entry)| RateTableRpcEntry {
                         hash: hash.into_bytes(),
-                        rate: entry.rate,
+                        rate: entry.rate(),
                         last: entry.last,
                         rate_violations: entry.violations,
                         blocked_until: entry.blocked_until,
@@ -152,6 +202,14 @@ impl TransportActor {
             TransportQuery::GetLinkCount => {
                 TransportQueryResponse::IntResult(self.link_table.len() as i64)
             }
+            // Counts validated links. Python 1.6.0 means to, but indexes the
+            // link id instead of the entry (Transport.py).
+            TransportQuery::GetActiveLinkCount => TransportQueryResponse::IntResult(
+                self.link_table
+                    .iter()
+                    .filter(|(_, entry)| entry.validated)
+                    .count() as i64,
+            ),
             TransportQuery::GetRecentAnnounces => {
                 let mut entries: Vec<AnnounceRpcEntry> = self
                     .recent_announces
@@ -168,6 +226,7 @@ impl TransportActor {
                             name_hash: a.name_hash,
                             is_path_response,
                             retained: a.retained,
+                            facts_known: a.facts_known,
                         }
                     })
                     .collect();
@@ -182,18 +241,45 @@ impl TransportActor {
                 TransportQueryResponse::Announces(entries)
             }
             TransportQuery::RecallDestination { dest } => {
+                let now = crate::actor::now_f64();
+                let ratchet = self.recall_ratchet(&dest, now);
                 let recalled = self.recent_announces.get(&dest).and_then(|entry| {
                     Some(RecalledDestinationRpcEntry {
                         dest_hash: entry.dest_hash,
                         public_key: entry.public_key?,
                         app_data: entry.app_data.clone(),
-                        ratchet: entry.ratchet,
+                        ratchet,
                         hops: entry.hops,
                         timestamp: entry.timestamp,
+                        hops_known: entry.facts_known,
+                    })
+                });
+                // Identity.py: fall back to a registered local destination.
+                let recalled = recalled.or_else(|| {
+                    self.local_destination_keys.get(&dest).map(|public_key| {
+                        RecalledDestinationRpcEntry {
+                            dest_hash: dest,
+                            public_key: *public_key,
+                            app_data: None,
+                            ratchet: None,
+                            hops: 0,
+                            timestamp: now_f64(),
+                            hops_known: true,
+                        }
                     })
                 });
                 TransportQueryResponse::RecalledDestination(recalled)
             }
+            TransportQuery::RecallStampValue { dest } => TransportQueryResponse::FloatResult(
+                self.recent_announces
+                    .get(&dest)
+                    .map(|entry| entry.stamp_value),
+            ),
+            TransportQuery::RecallLinkCost { dest } => TransportQueryResponse::FloatResult(
+                self.recent_announces
+                    .get(&dest)
+                    .and_then(|entry| entry.lr_cost),
+            ),
             TransportQuery::HasPath { dest } => {
                 TransportQueryResponse::BoolResult(self.path_table.has_path(&dest))
             }
@@ -203,12 +289,12 @@ impl TransportActor {
                     .unwrap_or(crate::constants::PATHFINDER_M),
             )),
             TransportQuery::GetNextHop { dest } => {
-                // Python 1.3.8 Transport.py:2685-2688: local destinations
+                // Python 1.3.8 Transport.py: local destinations
                 // resolve to Transport.identity.hash.
                 let next_hop = self
                     .path_table
                     .get_live(&dest)
-                    .and_then(|e| e.next_hop)
+                    .map(|e| e.next_hop.unwrap_or(dest))
                     .or_else(|| {
                         self.local_destinations
                             .contains(&dest)
@@ -218,40 +304,40 @@ impl TransportActor {
                 TransportQueryResponse::HashResult(next_hop)
             }
             TransportQuery::GetNextHopIfName { dest } => {
-                // Python 1.3.8 Transport.py:2691-2697: local destinations
+                // Python 1.3.8 Transport.py: local destinations
                 // resolve to the shared-instance interface (None off shared hosts).
                 let name = self
                     .path_table
                     .get_live(&dest)
                     .map(|e| e.interface_id)
                     .or_else(|| self.local_destination_interface_id(&dest))
-                    .and_then(|id| self.interfaces.get(&id).map(|i| i.name.clone()));
+                    .and_then(|id| self.interfaces.get(&id))
+                    .map(|i| {
+                        // Python answers `str(interface)` (Reticulum.py), as stats name it.
+                        i.inspection
+                            .as_ref()
+                            .and_then(|source| source.identity())
+                            .map_or_else(|| i.name.clone(), |identity| identity.name.clone())
+                    });
                 TransportQueryResponse::StringResult(name)
             }
             TransportQuery::GetPacketRssi { packet_hash } => TransportQueryResponse::FloatResult(
-                self.packet_metrics
-                    .get(&packet_hash)
-                    .and_then(|m| m.rssi)
-                    .map(|v| v as f64),
+                first_packet_metric(&self.packet_rssi_cache, &packet_hash),
             ),
             TransportQuery::GetPacketSnr { packet_hash } => TransportQueryResponse::FloatResult(
-                self.packet_metrics
-                    .get(&packet_hash)
-                    .and_then(|m| m.snr)
-                    .map(|v| v as f64),
+                first_packet_metric(&self.packet_snr_cache, &packet_hash),
             ),
             TransportQuery::GetPacketQ { packet_hash } => TransportQueryResponse::FloatResult(
-                self.packet_metrics
-                    .get(&packet_hash)
-                    .and_then(|m| m.q)
-                    .map(|v| v as f64),
+                first_packet_metric(&self.packet_q_cache, &packet_hash),
             ),
             TransportQuery::DropPath { dest } => {
                 // expire() forces immediate cull — plain `remove` would leave
                 // observers racing against the next maintenance tick.
-                self.path_table.expire(&dest);
-                self.state_dirty = true;
-                TransportQueryResponse::Ok
+                let existed = self.path_table.expire(&dest);
+                if existed {
+                    self.state_dirty = true;
+                }
+                TransportQueryResponse::BoolResult(existed)
             }
             TransportQuery::SuppressPathInterface {
                 dest,
@@ -291,8 +377,11 @@ impl TransportActor {
             }
             TransportQuery::DropRecentAnnounces => {
                 let cleared = self.recent_announces.len();
-                self.recent_announces.clear();
+                for (dest, _) in self.recent_announces.drain() {
+                    self.kd.pending.mark_deleted(dest);
+                }
                 self.state_dirty = true;
+                self.flush_known_destinations();
                 self.save_routing_state();
                 TransportQueryResponse::IntResult(cleared as i64)
             }
@@ -331,6 +420,10 @@ impl TransportActor {
                 reason,
                 reason_label,
             } => {
+                // Transport.py: an existing entry is left untouched.
+                if self.blackhole_table.contains(&hash) {
+                    return TransportQueryResponse::OptBoolResult(None);
+                }
                 self.blackhole_table
                     .add_with_reason_label(hash, ttl, reason, reason_label);
                 // Mirror Python `Transport.remove_blackholed_paths`: walk the
@@ -353,20 +446,22 @@ impl TransportActor {
                         }
                     })
                     .collect();
+                self.persist_local_blackhole();
                 for dest in dropped {
                     self.path_table.remove(&dest);
                 }
                 self.state_dirty = true;
                 self.publish_blackhole_snapshot();
-                TransportQueryResponse::Ok
+                TransportQueryResponse::OptBoolResult(Some(true))
             }
             TransportQuery::UnblackholeIdentity { hash } => {
                 let removed = self.blackhole_table.remove(&hash);
                 if removed {
+                    self.persist_local_blackhole();
                     self.state_dirty = true;
                     self.publish_blackhole_snapshot();
                 }
-                TransportQueryResponse::BoolResult(removed)
+                TransportQueryResponse::OptBoolResult(removed.then_some(true))
             }
             TransportQuery::IsBlackholed { hash } => {
                 TransportQueryResponse::BoolResult(self.blackhole_table.is_blackholed(&hash))
@@ -374,43 +469,31 @@ impl TransportActor {
             TransportQuery::ClearSystemBlackholes => {
                 let cleared = self.blackhole_table.clear_system_entries();
                 if cleared > 0 {
+                    self.persist_local_blackhole();
                     self.state_dirty = true;
                     self.publish_blackhole_snapshot();
                 }
                 TransportQueryResponse::IntResult(cleared as i64)
             }
             TransportQuery::BuildBlackholeManifest { publisher } => {
-                // Quarantine unverifiable entries from publication. Pre-fix
-                // garbage (LXMF-dest-as-identity bytes) and identities whose
-                // announce has been pruned both fail this check; we refuse to
-                // republish either.
-                let verified_ids: std::collections::HashSet<[u8; 16]> = self
-                    .recent_announces
-                    .values()
-                    .filter_map(|e| e.public_key.map(|pk| rns_crypto::sha::truncated_hash(&pk)))
-                    .collect();
-                match crate::discovery::build_local_manifest(
-                    &self.blackhole_table,
-                    publisher.into(),
-                    Some(&verified_ids),
-                ) {
+                match crate::discovery::build_manifest(&self.blackhole_table, publisher.into()) {
                     Ok(payload) => TransportQueryResponse::Data(payload),
                     Err(e) => TransportQueryResponse::Error(e.to_string()),
                 }
             }
-            TransportQuery::ApplyBlackholeManifest { payload } => {
-                match crate::discovery::decode_manifest(&payload) {
+            TransportQuery::ApplyBlackholeManifest { publisher, payload } => {
+                match crate::discovery::decode_published_manifest(&payload, publisher.into()) {
                     Ok(manifest) => {
-                        let applied = crate::discovery::apply_manifest(
+                        let added = crate::discovery::apply_manifest(
                             &mut self.blackhole_table,
                             &manifest,
                             now_f64(),
                         );
-                        if applied > 0 {
-                            self.state_dirty = true;
+                        if added > 0 {
+                            self.persist_blackhole_source(publisher, &payload);
                             self.publish_blackhole_snapshot();
                         }
-                        TransportQueryResponse::IntResult(applied as i64)
+                        TransportQueryResponse::IntResult(added as i64)
                     }
                     Err(e) => TransportQueryResponse::Error(e.to_string()),
                 }
@@ -537,6 +620,7 @@ impl TransportActor {
                     .map(|e| e.interface_id)
                     .or_else(|| self.local_destination_interface_id(&dest))
                     .and_then(|id| self.interfaces.get(&id))
+                    .filter(|iface| iface.packet_capacity.link_mtu_upgrade)
                     .map(|iface| i64::from(iface.mtu));
                 TransportQueryResponse::IntResult(mtu.unwrap_or(-1))
             }
@@ -550,18 +634,7 @@ impl TransportActor {
                 TransportQueryResponse::IntResult(id.unwrap_or(-1))
             }
             TransportQuery::FirstHopTimeout { dest } => {
-                let timeout = self
-                    .path_table
-                    .get_live(&dest)
-                    .and_then(|e| self.interfaces.get(&e.interface_id))
-                    .filter(|iface| iface.bitrate != 0)
-                    .map(|iface| {
-                        let per_byte_latency = 8.0 / iface.bitrate as f64;
-                        rns_wire::constants::MTU as f64 * per_byte_latency
-                            + rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT
-                    })
-                    .unwrap_or(rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT);
-                TransportQueryResponse::FloatResult(Some(timeout))
+                TransportQueryResponse::FloatResult(Some(self.first_hop_timeout(&dest)))
             }
             TransportQuery::ExtraLinkProofTimeout { interface_id } => {
                 let timeout = self
@@ -675,12 +748,43 @@ impl TransportActor {
                 }
                 TransportQueryResponse::IntResult(purged as i64)
             }
+            TransportQuery::SetRequiredOnly { enabled } => {
+                self.destination_filter.set_required_only(enabled);
+                debug!(enabled, "required-only announce filtering");
+                TransportQueryResponse::BoolResult(true)
+            }
+            TransportQuery::WantsDestinationType {
+                full_name,
+                requester,
+            } => {
+                let wanted = self.destination_filter.wants(&full_name, requester.clone());
+                if wanted {
+                    debug!(
+                        "Registered <{full_name}> destinations requirement for {}",
+                        hex::encode(&requester)
+                    );
+                }
+                TransportQueryResponse::BoolResult(wanted)
+            }
+            TransportQuery::UnwantsDestinationType {
+                full_name,
+                requester,
+            } => TransportQueryResponse::BoolResult(
+                self.destination_filter.unwants(&full_name, &requester),
+            ),
+            TransportQuery::UnwantsAllDestinationTypes { requester } => {
+                debug!(
+                    "Deregistered all destination requirements for {}",
+                    hex::encode(&requester)
+                );
+                TransportQueryResponse::BoolResult(self.destination_filter.unwants_all(&requester))
+            }
         }
     }
 
     /// Next-hop interface for a local destination: the shared-instance server
     /// interface, mirroring Python 1.3.8 Transport.next_hop_interface's
-    /// destinations_map fallback (Transport.py:2695-2696).
+    /// destinations_map fallback (Transport.py).
     fn local_destination_interface_id(
         &self,
         dest: &[u8; 16],
@@ -695,10 +799,365 @@ impl TransportActor {
     }
 }
 
+/// An announce or path request an interface received or sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InterfaceEvent {
+    ReceivedAnnounce,
+    SentAnnounce,
+    ReceivedPathRequest,
+    SentPathRequest,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrafficSample {
+    at: std::time::Instant,
+    bytes: [u64; 6],
+}
+
+/// Python `Transport.count_traffic_loop` state and the packet counters it
+/// reports (Transport.py).
+#[derive(Debug)]
+pub(super) struct TrafficCount {
+    started: std::time::Instant,
+    totals: TrafficTotalsRpcEntry,
+    samples: HashMap<InterfaceId, TrafficSample>,
+    speeds: HashMap<InterfaceId, [f64; 6]>,
+    /// Python `r_stat_rssi`, `r_stat_snr` and `r_stat_q` per interface.
+    signal: HashMap<InterfaceId, PacketMetrics>,
+    last_pps: Option<(std::time::Instant, u64, u64)>,
+    last_count: f64,
+}
+
+impl Default for TrafficCount {
+    fn default() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            totals: TrafficTotalsRpcEntry::default(),
+            samples: HashMap::new(),
+            speeds: HashMap::new(),
+            signal: HashMap::new(),
+            last_pps: None,
+            last_count: 0.0,
+        }
+    }
+}
+
+use crate::messages::TrafficTotalsRpcEntry;
+
+impl TransportActor {
+    /// Python `Interface.received_announce` and siblings: count on the
+    /// interface, then the bytes and a frequency sample on its parent
+    /// (Interface.py, TCPInterface.py).
+    pub(super) fn record_interface_event(
+        &mut self,
+        id: InterfaceId,
+        event: InterfaceEvent,
+        size: usize,
+    ) {
+        let Some(entry) = self.interfaces.get_mut(&id) else {
+            return;
+        };
+        match event {
+            InterfaceEvent::ReceivedAnnounce => entry.ingress.received_announce_bytes(size),
+            InterfaceEvent::SentAnnounce => entry.ingress.sent_announce_bytes(size),
+            InterfaceEvent::ReceivedPathRequest => entry.ingress.received_path_request_bytes(size),
+            InterfaceEvent::SentPathRequest => entry.ingress.sent_path_request_bytes(size),
+        }
+        let Some(parent) = entry
+            .parent_id
+            .and_then(|parent| self.interfaces.get_mut(&parent))
+        else {
+            return;
+        };
+        match event {
+            InterfaceEvent::ReceivedAnnounce => parent.ingress.spawned_received_announce(size),
+            InterfaceEvent::SentAnnounce => parent.ingress.spawned_sent_announce(size),
+            InterfaceEvent::ReceivedPathRequest => {
+                parent.ingress.spawned_received_path_request(size)
+            }
+            InterfaceEvent::SentPathRequest => parent.ingress.spawned_sent_path_request(size),
+        }
+    }
+
+    /// Python `Transport.rx_packets += 1` once a packet passes the packet
+    /// filter (Transport.py).
+    pub(super) fn count_rx_packet(&mut self) {
+        self.traffic_count.totals.rx_packets += 1;
+    }
+
+    /// Python `Transport.tx_packets += 1` per `Transport.transmit` (Transport.py).
+    pub(super) fn count_tx_packet(&mut self) {
+        self.traffic_count.totals.tx_packets += 1;
+    }
+
+    /// Python `Transport.announce_rxc`, `announce_txc`, `pr_rxc` and `pr_txc`.
+    pub(super) fn count_transport_event(&mut self, event: InterfaceEvent) {
+        let totals = &mut self.traffic_count.totals;
+        match event {
+            InterfaceEvent::ReceivedAnnounce => totals.announce_rx_packets += 1,
+            InterfaceEvent::SentAnnounce => totals.announce_tx_packets += 1,
+            InterfaceEvent::ReceivedPathRequest => totals.pr_rx_packets += 1,
+            InterfaceEvent::SentPathRequest => totals.pr_tx_packets += 1,
+        }
+    }
+
+    pub(super) fn record_interface_signal(&mut self, id: InterfaceId, metrics: PacketMetrics) {
+        if metrics.rssi.is_some() || metrics.snr.is_some() || metrics.q.is_some() {
+            let signal = self.traffic_count.signal.entry(id).or_default();
+            signal.rssi = metrics.rssi.or(signal.rssi);
+            signal.snr = metrics.snr.or(signal.snr);
+            signal.q = metrics.q.or(signal.q);
+        }
+    }
+
+    /// One pass of Python's once-a-second traffic count over top-level
+    /// interfaces other than the shared-instance server.
+    pub(super) fn count_traffic(&mut self, now: f64) {
+        if now - self.traffic_count.last_count < 1.0 {
+            return;
+        }
+        self.traffic_count.last_count = now;
+        let at = std::time::Instant::now();
+        let load = |counter: &Option<Arc<AtomicU64>>| {
+            counter
+                .as_ref()
+                .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let count = &mut self.traffic_count;
+        count
+            .samples
+            .retain(|id, _| self.interfaces.contains_key(id));
+        count
+            .speeds
+            .retain(|id, _| self.interfaces.contains_key(id));
+        count
+            .signal
+            .retain(|id, _| self.interfaces.contains_key(id));
+        let mut deltas = [0u64; 6];
+        let mut speeds = [0f64; 6];
+        let mut freqs = [0f64; 4];
+        let mut measured = false;
+        for (&id, entry) in &mut self.interfaces {
+            if entry.parent_id.is_some() || entry.role == InterfaceRole::SharedServer {
+                continue;
+            }
+            let (arxb, atxb, prxb, ptxb) = entry.ingress.announce_and_path_request_bytes();
+            let bytes = [load(&entry.rxb), load(&entry.txb), arxb, atxb, prxb, ptxb];
+            let Some(previous) = count.samples.insert(id, TrafficSample { at, bytes }) else {
+                continue;
+            };
+            let elapsed = at.duration_since(previous.at).as_secs_f64();
+            if elapsed <= 0.0 {
+                continue;
+            }
+            let mut interface_speeds = [0f64; 6];
+            for i in 0..6 {
+                let delta = bytes[i].saturating_sub(previous.bytes[i]);
+                deltas[i] += delta;
+                interface_speeds[i] = (delta as f64 * 8.0) / elapsed;
+                speeds[i] += interface_speeds[i];
+            }
+            count.speeds.insert(id, interface_speeds);
+            freqs[0] += entry.ingress.incoming_announce_frequency();
+            freqs[1] += entry.ingress.outgoing_announce_frequency();
+            freqs[2] += entry.ingress.incoming_pr_frequency();
+            freqs[3] += entry.ingress.outgoing_pr_frequency(false);
+            measured = true;
+        }
+        let totals = &mut count.totals;
+        let (since, rxp, txp) = count.last_pps.unwrap_or((count.started, 0, 0));
+        let elapsed = at.duration_since(since).as_secs_f64();
+        if elapsed > 0.0 {
+            totals.rxpps =
+                ((totals.rx_packets.saturating_sub(rxp)) as f64 / elapsed).round() as u64;
+            totals.txpps =
+                ((totals.tx_packets.saturating_sub(txp)) as f64 / elapsed).round() as u64;
+        }
+        count.last_pps = Some((at, totals.rx_packets, totals.tx_packets));
+        totals.measured = measured;
+        totals.rxb += deltas[0];
+        totals.txb += deltas[1];
+        totals.arxb += deltas[2];
+        totals.atxb += deltas[3];
+        totals.prxb += deltas[4];
+        totals.ptxb += deltas[5];
+        [
+            totals.rxs,
+            totals.txs,
+            totals.arxs,
+            totals.atxs,
+            totals.prxs,
+            totals.ptxs,
+        ] = speeds;
+        [totals.arxf, totals.atxf, totals.prxf, totals.ptxf] = freqs;
+    }
+
+    fn traffic_totals(&self) -> TrafficTotalsRpcEntry {
+        let link_count = self.link_table.len() as u64;
+        let path_count = self.path_table.len() as u64;
+        TrafficTotalsRpcEntry {
+            link_count,
+            active_link_count: self
+                .link_table
+                .iter()
+                .filter(|(_, entry)| entry.validated)
+                .count() as u64,
+            path_count,
+            unused_path_count: self
+                .path_table
+                .iter()
+                .filter(|(_, entry)| entry.used == 0.0)
+                .count() as u64,
+            ..self.traffic_count.totals
+        }
+    }
+}
+
+/// Python's `parent_interface_name`: `str()` of the listener that accepted
+/// an interface (Reticulum.py).
+fn name_parents(stats: &mut [crate::messages::InterfaceStatRpcEntry]) {
+    let names: HashMap<InterfaceId, String> = stats
+        .iter()
+        .map(|entry| {
+            let name = entry
+                .identity
+                .as_ref()
+                .map_or_else(|| entry.name.clone(), |identity| identity.name.clone());
+            (entry.id, name)
+        })
+        .collect();
+    for entry in stats.iter_mut() {
+        entry.parent_interface_name = entry.parent_id.and_then(|id| names.get(&id).cloned());
+    }
+}
+
+/// A Backbone listener reports its children's bursts: whether any is active,
+/// the earliest activation, and how many (BackboneInterface.py).
+fn aggregate_backbone_bursts(stats: &mut [crate::messages::InterfaceStatRpcEntry]) {
+    let listeners: Vec<InterfaceId> = stats
+        .iter()
+        .filter(|entry| {
+            entry.parent_id.is_none()
+                && entry
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.class_name == "BackboneInterface")
+        })
+        .map(|entry| entry.id)
+        .collect();
+    for listener in listeners {
+        let children = stats
+            .iter()
+            .filter(|entry| entry.parent_id == Some(listener));
+        let (mut count, mut activated, mut pr_count, mut pr_activated) =
+            (0u64, None::<f64>, 0u64, None::<f64>);
+        for child in children {
+            if child.burst_active {
+                count += 1;
+                activated = Some(
+                    activated.map_or(child.burst_activated, |a: f64| a.min(child.burst_activated)),
+                );
+            }
+            if child.pr_burst_active {
+                pr_count += 1;
+                pr_activated = Some(pr_activated.map_or(child.pr_burst_activated, |a: f64| {
+                    a.min(child.pr_burst_activated)
+                }));
+            }
+        }
+        if let Some(entry) = stats.iter_mut().find(|entry| entry.id == listener) {
+            entry.burst_count = Some(count);
+            entry.burst_active = count > 0;
+            entry.burst_activated = activated.unwrap_or(0.0);
+            entry.pr_burst_count = Some(pr_count);
+            entry.pr_burst_active = pr_count > 0;
+            entry.pr_burst_activated = pr_activated.unwrap_or(0.0);
+        }
+    }
+}
+
 fn activation_epoch(now: f64, active: bool, activated: std::time::Instant) -> f64 {
     if active {
         now - activated.elapsed().as_secs_f64()
     } else {
         0.0
+    }
+}
+
+impl TransportActor {
+    /// Python `Transport.first_hop_timeout` (Transport.py).
+    pub(super) fn first_hop_timeout(&self, dest: &[u8; 16]) -> f64 {
+        self.path_table
+            .get_live(dest)
+            .and_then(|e| self.interfaces.get(&e.interface_id))
+            .filter(|iface| iface.bitrate != 0)
+            .map(|iface| {
+                let per_byte_latency = 8.0 / iface.bitrate as f64;
+                rns_wire::constants::MTU as f64 * per_byte_latency
+                    + rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT
+            })
+            .unwrap_or(rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT)
+    }
+
+    /// Python's receipt timeout for a non-Link destination:
+    /// `first_hop_timeout + TIMEOUT_PER_HOP * hops_to` (Packet.py).
+    pub(super) fn default_receipt_timeout(&self, dest: &[u8; 16]) -> std::time::Duration {
+        let hops = self
+            .path_table
+            .hops_to(dest)
+            .unwrap_or(crate::constants::PATHFINDER_M);
+        std::time::Duration::from_secs_f64(
+            self.first_hop_timeout(dest)
+                + rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT * f64::from(hops),
+        )
+    }
+}
+
+/// Python returns the first matching cache entry (Reticulum.py).
+fn first_packet_metric(cache: &VecDeque<([u8; 32], f32)>, packet_hash: &[u8; 32]) -> Option<f64> {
+    cache
+        .iter()
+        .find(|(hash, _)| hash == packet_hash)
+        .map(|(_, value)| f64::from(*value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{TransportQuery, TransportQueryResponse};
+
+    fn link_entry() -> crate::link_table::LinkEntry {
+        crate::link_table::LinkEntry {
+            timestamp: now_f64(),
+            next_hop: None,
+            interface_id: 1,
+            remaining_hops: 1,
+            destination_hash: [0xCC; 16],
+            validated: true,
+            proof_timeout: now_f64() + 120.0,
+            receiving_interface: 1,
+            taken_hops: 0,
+            interface_owner: None,
+            receiving_owner: None,
+            requested_mode: 1,
+            accepted_mtu_ceiling: 500,
+        }
+    }
+
+    #[test]
+    fn active_link_count_counts_validated_links() {
+        let (mut actor, _tx) = TransportActor::new();
+        let mut unvalidated = link_entry();
+        unvalidated.validated = false;
+        actor.link_table.insert([0u8; 16], link_entry());
+        actor.link_table.insert([1u8; 16], unvalidated);
+        assert!(matches!(
+            actor.handle_query(TransportQuery::GetActiveLinkCount),
+            TransportQueryResponse::IntResult(1)
+        ));
+        assert!(matches!(
+            actor.handle_query(TransportQuery::GetLinkCount),
+            TransportQueryResponse::IntResult(2)
+        ));
     }
 }

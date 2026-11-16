@@ -45,11 +45,16 @@ use rns_identity::destination::{
     Direction,
 };
 use rns_identity::identity::Identity;
+use rns_transport::actor::StorageRole;
 use rns_transport::await_path::{AwaitPathError, await_path};
+use rns_transport::constants::ANNOUNCE_CAP;
 use rns_transport::constants::DESTINATION_TIMEOUT;
+use rns_transport::discovery::constants::{
+    BLACKHOLE_INITIAL_WAIT, BLACKHOLE_JOB_INTERVAL, BLACKHOLE_SOURCE_TIMEOUT,
+    BLACKHOLE_UPDATE_INTERVAL,
+};
 use rns_transport::discovery::{
-    Announcer, BLACKHOLE_INITIAL_WAIT, BLACKHOLE_JOB_INTERVAL, BLACKHOLE_SOURCE_TIMEOUT,
-    BLACKHOLE_UPDATE_INTERVAL, BlackholeSubscriberState, DiscoveredInterface, DiscoveryDecryptor,
+    Announcer, BlackholeSubscriberState, DiscoveredInterface, DiscoveryDecryptor,
     DiscoveryInterfaceConfig, DiscoveryStamper, DiscoveryStore, ReceiverConfig,
 };
 use rns_transport::messages::{
@@ -75,58 +80,43 @@ struct InterfaceControlMetadata {
     /// The host and port a client interface connects to (Python
     /// `target_ip`, `target_port`), which auto-connect checks.
     client_target: Option<(String, u16)>,
-    /// The network identity, in hex, that announced an auto-connected
-    /// interface (Python `autoconnect_source`, Discovery.py:865).
-    autoconnect_source: Option<String>,
+    // Per-interface stamp costs, copied raw to spawned children (TCPInterface.py).
+    destination_cost: Option<f64>,
+    pr_cost: Option<f64>,
+    /// What a connection this interface accepts takes from it.
+    spawn: Option<SpawnInheritance>,
+}
+
+/// The listener settings Python copies to each accepted connection
+/// (TCPInterface.py, BackboneInterface.py, I2PInterface.py).
+#[derive(Clone)]
+struct SpawnInheritance {
+    mode: rns_interface::traits::InterfaceMode,
+    outgoing: bool,
+    bitrate: u64,
+    mtu: u32,
+    packet_capacity: rns_transport::messages::InterfacePacketCapacity,
+    announce_cap: f64,
+    announce_rate_target: Option<f64>,
+    announce_rate_grace: Option<u32>,
+    announce_rate_penalty: Option<f64>,
+    recursive_prs: bool,
+    announces_from_internal: bool,
+    announces_to_internal: Option<bool>,
+    gravity: i64,
+}
+
+impl SpawnInheritance {
+    fn apply(&self, child: &mut rns_interface::traits::InterfaceHandle) {
+        child.mode = self.mode;
+        child.bitrate = self.bitrate;
+        child.mtu = self.mtu;
+        child.packet_capacity = self.packet_capacity;
+        child.direction.outbound &= self.outgoing;
+    }
 }
 
 type InterfaceControlMap = Arc<std::sync::Mutex<HashMap<u64, InterfaceControlMetadata>>>;
-
-/// The fields of Python's interface stats that come from the runtime's
-/// registration records: IFAC, all `None` for an interface without it, and
-/// the auto-connect source.
-#[derive(Clone)]
-pub(crate) struct InterfaceIfacStats(InterfaceControlMap);
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct InterfaceIfac {
-    pub(crate) signature: Option<[u8; 64]>,
-    pub(crate) size: Option<usize>,
-    pub(crate) netname: Option<String>,
-}
-
-impl InterfaceIfacStats {
-    pub(crate) fn lookup(&self, id: u64) -> InterfaceIfac {
-        let record = self
-            .0
-            .lock()
-            .expect("interface_controls mutex poisoned")
-            .get(&id)
-            .and_then(|control| {
-                Some((
-                    control.ifac_key.clone()?,
-                    control.ifac_size,
-                    control.ifac_netname.clone(),
-                ))
-            });
-        let Some((key, size, netname)) = record else {
-            return InterfaceIfac::default();
-        };
-        InterfaceIfac {
-            signature: rns_identity::ifac::ifac_signature(&key),
-            size: Some(size),
-            netname,
-        }
-    }
-
-    pub(crate) fn autoconnect_source(&self, id: u64) -> Option<String> {
-        self.0
-            .lock()
-            .expect("interface_controls mutex poisoned")
-            .get(&id)
-            .and_then(|control| control.autoconnect_source.clone())
-    }
-}
 
 #[derive(Default)]
 struct TransportCompletion {
@@ -135,6 +125,44 @@ struct TransportCompletion {
 }
 
 const RUNTIME_INTERFACE_DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Python `Transport.application_identity.hash`: one random requester per
+/// process for destination type requests (Transport.py).
+fn application_requester() -> [u8; 16] {
+    static REQUESTER: OnceLock<[u8; 16]> = OnceLock::new();
+    *REQUESTER.get_or_init(|| Identity::new().hash)
+}
+
+/// A shared instance's control RPC endpoint and key.
+#[derive(Clone)]
+struct SharedRpcTarget {
+    endpoint: SharedInstanceRpcEndpoint,
+    rpc_key: Vec<u8>,
+}
+
+impl SharedRpcTarget {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn request(
+        &self,
+        request: &crate::rpc::RpcRequest,
+    ) -> Result<crate::rpc::RpcResponse, crate::rpc::RpcError> {
+        match &self.endpoint {
+            SharedInstanceRpcEndpoint::Tcp(port) => {
+                crate::rpc::connect_and_request(*port, &self.rpc_key, request, Self::TIMEOUT).await
+            }
+            SharedInstanceRpcEndpoint::Unix(socket_path) => {
+                crate::rpc::connect_unix_and_request(
+                    socket_path,
+                    &self.rpc_key,
+                    request,
+                    Self::TIMEOUT,
+                )
+                .await
+            }
+        }
+    }
+}
 
 /// One cancellation-independent shutdown operation shared by explicit API
 /// callers and the process-signal watcher. The coordinator intentionally owns
@@ -156,6 +184,8 @@ struct RuntimeShutdownInner {
     interface_registry: InterfaceRegistry,
     accepted_child_pump: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     owned_control_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    interface_panic: Arc<std::sync::OnceLock<String>>,
+    exit_unwants: std::sync::Mutex<Option<SharedRpcTarget>>,
 }
 
 impl RuntimeShutdownCoordinator {
@@ -178,6 +208,8 @@ impl RuntimeShutdownCoordinator {
                 interface_registry,
                 accepted_child_pump: std::sync::Mutex::new(None),
                 owned_control_task: std::sync::Mutex::new(None),
+                interface_panic: Arc::default(),
+                exit_unwants: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -190,6 +222,16 @@ impl RuntimeShutdownCoordinator {
             .expect("accepted child pump mutex poisoned");
         debug_assert!(slot.is_none(), "accepted child pump installed twice");
         *slot = Some(pump);
+    }
+
+    /// Python's exit handler deregisters this process's destination types
+    /// from the shared instance first (Reticulum.py).
+    fn install_exit_unwants(&self, target: SharedRpcTarget) {
+        *self
+            .inner
+            .exit_unwants
+            .lock()
+            .expect("exit unwants mutex poisoned") = Some(target);
     }
 
     fn is_started(&self) -> bool {
@@ -239,6 +281,21 @@ impl RuntimeShutdownCoordinator {
     }
 
     async fn run(&self) {
+        let exit_unwants = self
+            .inner
+            .exit_unwants
+            .lock()
+            .expect("exit unwants mutex poisoned")
+            .take();
+        if let Some(target) = exit_unwants {
+            let request = crate::rpc::RpcRequest::UnwantsAllDestinationTypes {
+                requester: application_requester().to_vec(),
+                signature: None,
+            };
+            if let Err(error) = target.request(&request).await {
+                tracing::debug!(%error, "shared instance RPC failed while deregistering destination types");
+            }
+        }
         let drain = match self.inner.interface_registry.begin_drain() {
             DrainStart::Acquired(drain) => drain,
             DrainStart::AlreadyDraining | DrainStart::Closed => {
@@ -498,6 +555,10 @@ pub struct RecalledDestination {
     pub ratchet: Option<[u8; 32]>,
     pub hops: u8,
     pub last_heard: std::time::SystemTime,
+    /// Python `Identity.recall_stamp_value`: 0 for a known unstamped destination.
+    pub stamp_value: Option<f64>,
+    /// Python `Identity.recall_link_cost`: the announced link-request cost, if any.
+    pub link_cost: Option<f64>,
 }
 
 /// Owned, bounded stream of validated announce-handler events.
@@ -509,6 +570,7 @@ pub struct AnnounceSubscription {
     id: Option<AnnounceHandlerId>,
     events: mpsc::Receiver<AnnounceHandlerEvent>,
     dropped_events: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
     transport_tx: mpsc::Sender<TransportMessage>,
 }
 
@@ -525,6 +587,20 @@ impl AnnounceSubscription {
     /// bounded event channel was full.
     pub fn dropped_events(&self) -> u64 {
         self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    /// Stop delivering matching announces until [`Self::resume`]. Announces
+    /// arriving meanwhile are skipped, not queued; path learning is unaffected.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// Request exact deregistration and wait for the actor's acknowledgment.
@@ -983,7 +1059,7 @@ impl PacketReceiptHandle {
                         .await
                         .map_err(|_| ReceiptError::TransportClosed)?;
                 }
-                ReceiptUpdate::Delivered { rtt } => return Ok(rtt),
+                ReceiptUpdate::Delivered { rtt, .. } => return Ok(rtt),
                 ReceiptUpdate::TimedOut => return Err(ReceiptError::TimedOut),
                 ReceiptUpdate::Failed => return Err(ReceiptError::Failed),
                 ReceiptUpdate::Culled => return Err(ReceiptError::Culled),
@@ -1006,6 +1082,19 @@ pub enum ReceiptError {
     TransportClosed,
 }
 
+/// Largest payload whose HEADER_1 packet fits the MTU for a destination type.
+fn max_header1_payload(dest_type: DestType) -> usize {
+    use rns_wire::constants::{AES128_BLOCKSIZE, HEADER_MINSIZE, KEYSIZE, MTU, TOKEN_OVERHEAD};
+    let room = MTU - HEADER_MINSIZE;
+    match dest_type {
+        DestType::Single => {
+            (room - KEYSIZE / 16 - TOKEN_OVERHEAD) / AES128_BLOCKSIZE * AES128_BLOCKSIZE - 1
+        }
+        DestType::Group => (room - TOKEN_OVERHEAD) / AES128_BLOCKSIZE * AES128_BLOCKSIZE - 1,
+        DestType::Plain | DestType::Link => room,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
     #[error("destination must be outbound")]
@@ -1014,7 +1103,7 @@ pub enum SendError {
     LinkDestination,
     #[error("no validated identity is known for destination {0}")]
     IdentityUnavailable(String),
-    #[error("payload is {actual} bytes; encrypted SINGLE-packet MDU is {max}")]
+    #[error("payload is {actual} bytes; the largest payload that fits the MTU is {max}")]
     PayloadTooLarge { actual: usize, max: usize },
     #[error("destination encryption failed: {0}")]
     Encryption(#[from] DestinationError),
@@ -1053,6 +1142,11 @@ pub struct LinkConnectOptions {
     pub identify: bool,
     /// Retain RSSI, SNR and quality measurements reported by interfaces.
     pub track_phy_stats: bool,
+    /// Largest advertised total size of an inbound Resource the session
+    /// reassembles in memory; `None` reassembles any size. A Resource
+    /// accepted to a file is not bound by it. See
+    /// [`rns_protocol::resource::DEFAULT_INBOUND_REASSEMBLY_LIMIT`].
+    pub inbound_reassembly_limit: Option<usize>,
 }
 
 impl Default for LinkConnectOptions {
@@ -1063,6 +1157,9 @@ impl Default for LinkConnectOptions {
             client_label: "rns-runtime.link".to_string(),
             identify: false,
             track_phy_stats: false,
+            inbound_reassembly_limit: Some(
+                rns_protocol::resource::DEFAULT_INBOUND_REASSEMBLY_LIMIT,
+            ),
         }
     }
 }
@@ -1107,6 +1204,8 @@ impl std::fmt::Debug for RecalledDestination {
             .field("ratchet_present", &self.ratchet.is_some())
             .field("hops", &self.hops)
             .field("last_heard", &self.last_heard)
+            .field("stamp_value", &self.stamp_value)
+            .field("link_cost", &self.link_cost)
             .finish()
     }
 }
@@ -1143,8 +1242,32 @@ pub struct DiscoveryRuntime {
     announcer_started: Mutex<bool>,
     subscriber_started: Mutex<bool>,
     local_interfaces: Mutex<Vec<LocalDiscoveryInterface>>,
-    autoconnected: Mutex<HashMap<[u8; 32], u64>>,
+    /// Any configured section is discoverable, enabled or not (Reticulum.py).
+    announcer_configured: AtomicBool,
+    autoconnected: Mutex<HashMap<[u8; 32], AutoconnectedInterface>>,
     bootstrap_interfaces: Mutex<Vec<u64>>,
+    /// Configs of `bootstrap_only` interfaces, re-spawned when no
+    /// auto-connected interface is online (Reticulum.py).
+    bootstrap_configs: Mutex<Vec<BootstrapConfig>>,
+    /// A bootstrap-only I2P interface stays attached (Reticulum.py), so
+    /// Python never re-enables bootstrap interfaces beside it.
+    i2p_bootstrap: AtomicBool,
+    autoconnect_lock: Mutex<()>,
+    autoconnect_monitor_started: AtomicBool,
+    initial_autoconnect_ran: AtomicBool,
+}
+
+/// An auto-connected interface under the monitor (Discovery.py).
+struct AutoconnectedInterface {
+    /// `None` while the interface is still being spawned.
+    id: Option<u64>,
+    online: Option<Arc<AtomicBool>>,
+    down_since: Option<std::time::Instant>,
+}
+
+struct BootstrapConfig {
+    config: interface_factory::InterfaceConfig,
+    post_init: interface_factory::InterfacePostInit,
 }
 
 impl Default for DiscoveryRuntime {
@@ -1156,8 +1279,14 @@ impl Default for DiscoveryRuntime {
             announcer_started: Mutex::new(false),
             subscriber_started: Mutex::new(false),
             local_interfaces: Mutex::new(Vec::new()),
+            announcer_configured: AtomicBool::new(false),
             autoconnected: Mutex::new(HashMap::new()),
             bootstrap_interfaces: Mutex::new(Vec::new()),
+            bootstrap_configs: Mutex::new(Vec::new()),
+            i2p_bootstrap: AtomicBool::new(false),
+            autoconnect_lock: Mutex::new(()),
+            autoconnect_monitor_started: AtomicBool::new(false),
+            initial_autoconnect_ran: AtomicBool::new(false),
         }
     }
 }
@@ -1169,6 +1298,8 @@ struct LocalDiscoveryInterface {
     online: Option<Arc<AtomicBool>>,
     /// Overrides `config.reachable_on` once the interface learns its address.
     reachable_on: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    /// Python `location_cmd` (Reticulum.py).
+    location_cmd: Option<String>,
 }
 
 impl ReticulumHandle {
@@ -1331,6 +1462,16 @@ impl ReticulumHandle {
         self.shutdown_coordinator.start_and_wait().await;
     }
 
+    /// The interface whose hardware failure shut this runtime down under
+    /// `panic_on_interface_error`, where Python calls `RNS.panic()`.
+    pub fn interface_panic(&self) -> Option<&str> {
+        self.shutdown_coordinator
+            .inner
+            .interface_panic
+            .get()
+            .map(String::as_str)
+    }
+
     /// Wait for the local actor to confirm a current path, requesting one if
     /// needed. One deadline covers mailbox admission and reply waiting. Success
     /// is a routing observation, not proof that the destination application
@@ -1377,12 +1518,14 @@ impl ReticulumHandle {
         )
         .await?;
         let recalled = recalled_destination_from_rpc(recalled)?;
-        let (establishment_timeout, hops) = match options.establishment_timeout {
-            Some(timeout) => (timeout, recalled.hops),
+        // Link.py takes the hop count from `Transport.hops_to`, the path, never
+        // from the remembered announce, whose hop count may be older or unknown.
+        let hops = self.hops_to(destination_hash).await?;
+        let establishment_timeout = match options.establishment_timeout {
+            Some(timeout) => timeout,
             None => {
-                let hops = self.hops_to(destination_hash).await?;
                 let first_hop_timeout = self.first_hop_timeout(destination_hash).await?;
-                (link_establishment_timeout(first_hop_timeout, hops)?, hops)
+                link_establishment_timeout(first_hop_timeout, hops)?
             }
         };
 
@@ -1394,6 +1537,9 @@ impl ReticulumHandle {
             client_label: options.client_label.clone(),
             identify: options.identify,
             track_phy_stats: options.track_phy_stats,
+            proof_strategy: rns_identity::destination::ProofStrategy::ProveNone,
+            resource_dir: Some(StoragePaths::from_config_dir(&self.config_dir).resource_dir),
+            inbound_reassembly_limit: options.inbound_reassembly_limit,
         })
     }
 
@@ -1428,6 +1574,7 @@ impl ReticulumHandle {
         }
         let (callback_tx, events) = mpsc::channel(capacity);
         let dropped_events = Arc::new(AtomicU64::new(0));
+        let paused = Arc::new(AtomicBool::new(false));
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         self.transport_tx
             .send(TransportMessage::RegisterAnnounceSubscription {
@@ -1435,6 +1582,7 @@ impl ReticulumHandle {
                 receive_path_responses,
                 callback_tx,
                 dropped_events: Arc::clone(&dropped_events),
+                paused: Arc::clone(&paused),
                 result_tx,
             })
             .await
@@ -1446,6 +1594,7 @@ impl ReticulumHandle {
             id: Some(id),
             events,
             dropped_events,
+            paused,
             transport_tx: self.transport_tx.clone(),
         })
     }
@@ -1489,20 +1638,12 @@ impl ReticulumHandle {
         if destination.dest_type == DestType::Link {
             return Err(SendError::LinkDestination);
         }
-        if destination.dest_type == DestType::Single
-            && data.len() > rns_wire::constants::SINGLE_PACKET_ENCRYPTED_MDU
-        {
-            return Err(SendError::PayloadTooLarge {
-                actual: data.len(),
-                max: rns_wire::constants::SINGLE_PACKET_ENCRYPTED_MDU,
-            });
-        }
 
         // Python does not create receipts for PLAIN packets.
         let create_receipt = options.create_receipt && destination.dest_type != DestType::Plain;
         let recalled = if destination.dest_type == DestType::Single || create_receipt {
             Some(
-                self.recall(destination.hash)
+                self.recall_identity(destination.hash)
                     .await?
                     .ok_or_else(|| SendError::IdentityUnavailable(hex::encode(destination.hash)))?,
             )
@@ -1517,14 +1658,22 @@ impl ReticulumHandle {
             .remote_ratchet_pub
             .as_ref()
             .or_else(|| recalled.as_ref().and_then(|entry| entry.ratchet.as_ref()));
-        let packet = destination
-            .pack_packet(
-                data,
-                Some(encryption_identity),
-                ratchet,
-                DestinationPacketOptions::default(),
-            )?
-            .packet;
+        // Like the reference `Packet.pack`, only the packed size is limited.
+        let packet = match destination.pack_packet(
+            data,
+            Some(encryption_identity),
+            ratchet,
+            DestinationPacketOptions::default(),
+        ) {
+            Ok(packed) => packed.packet,
+            Err(DestinationPacketError::Packet(rns_wire::packet::PacketError::ExceedsMtu(_))) => {
+                return Err(SendError::PayloadTooLarge {
+                    actual: data.len(),
+                    max: max_header1_payload(destination.dest_type),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
         let packet_hash = packet.packet_hash;
         let truncated_hash = packet.truncated_hash;
 
@@ -1585,14 +1734,17 @@ impl ReticulumHandle {
     }
 
     async fn default_packet_receipt_timeout(&self, destination_hash: [u8; 16]) -> Duration {
-        let first_hop = match self.first_hop_timeout(destination_hash).await {
-            Ok(timeout) => timeout,
-            Err(_) => return Duration::from_secs(180),
-        };
-        let hops = match self.hops_to(destination_hash).await {
-            Ok(hops) => hops,
-            Err(_) => return Duration::from_secs(180),
-        };
+        // Reticulum.py and Transport.py fallbacks.
+        let first_hop =
+            self.first_hop_timeout(destination_hash)
+                .await
+                .unwrap_or(Duration::from_secs_f64(
+                    rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT,
+                ));
+        let hops = self
+            .hops_to(destination_hash)
+            .await
+            .unwrap_or(rns_transport::constants::PATHFINDER_M);
         rns_wire::receipt::receipt_timeout_for_route(first_hop, hops)
     }
 
@@ -1649,8 +1801,10 @@ impl ReticulumHandle {
     }
 
     /// Read identity and announce metadata from this process's transport cache
-    /// without extending its lifetime. This remains a local lookup in Client
-    /// mode, even when the shared owner knows more.
+    /// and mark the destination used, like Python's `Identity.recall`. The
+    /// lookup stays local in Client mode; the use mark goes to the shared owner
+    /// over RPC, as Python's `_used_destination_data` does. A failed use mark
+    /// does not fail the recall.
     ///
     /// The helper does not verify a fresh signature or check current presence.
     /// Stored cache metadata can be restored with structural checks alone; keep
@@ -1660,17 +1814,86 @@ impl ReticulumHandle {
         &self,
         destination_hash: [u8; 16],
     ) -> Result<Option<RecalledDestination>, ControlError> {
-        let response = self
+        let recalled = self.recall_without_use(destination_hash).await?;
+        if recalled.is_some() {
+            let _ = self
+                .query_control_result(TransportQuery::UseDestination {
+                    dest: destination_hash,
+                })
+                .await;
+        }
+        Ok(recalled)
+    }
+
+    /// `recall` without marking the destination used (Python `_no_use=True`),
+    /// for displays and internal lookups that must not extend retention.
+    pub async fn recall_without_use(
+        &self,
+        destination_hash: [u8; 16],
+    ) -> Result<Option<RecalledDestination>, ControlError> {
+        let mut recalled = self.recall_identity(destination_hash).await?;
+        if let Some(recalled) = recalled.as_mut() {
+            recalled.stamp_value = self.recall_stamp_value(destination_hash).await?;
+            recalled.link_cost = self.recall_link_cost(destination_hash).await?;
+        }
+        Ok(recalled)
+    }
+
+    /// `recall` without the stamp fields, for callers that need only the identity.
+    async fn recall_identity(
+        &self,
+        destination_hash: [u8; 16],
+    ) -> Result<Option<RecalledDestination>, ControlError> {
+        match self
             .query_transport_result(TransportQuery::RecallDestination {
                 dest: destination_hash,
             })
-            .await?;
-        match response {
+            .await?
+        {
             TransportQueryResponse::RecalledDestination(entry) => {
                 entry.map(recalled_destination_from_rpc).transpose()
             }
             _ => Err(ControlError::UnexpectedResponse {
                 operation: "destination recall",
+            }),
+        }
+    }
+
+    /// Python `Identity.recall_stamp_value`: the last heard announce stamp
+    /// value, 0 when the destination announced without a stamp, `None` when
+    /// it is unknown. Local to this process, like `recall`.
+    pub async fn recall_stamp_value(
+        &self,
+        destination_hash: [u8; 16],
+    ) -> Result<Option<f64>, ControlError> {
+        match self
+            .query_transport_result(TransportQuery::RecallStampValue {
+                dest: destination_hash,
+            })
+            .await?
+        {
+            TransportQueryResponse::FloatResult(value) => Ok(value),
+            _ => Err(ControlError::UnexpectedResponse {
+                operation: "stamp value recall",
+            }),
+        }
+    }
+
+    /// Python `Identity.recall_link_cost`: the link-request stamp cost the
+    /// destination announced, `None` when unknown or not announced.
+    pub async fn recall_link_cost(
+        &self,
+        destination_hash: [u8; 16],
+    ) -> Result<Option<f64>, ControlError> {
+        match self
+            .query_transport_result(TransportQuery::RecallLinkCost {
+                dest: destination_hash,
+            })
+            .await?
+        {
+            TransportQueryResponse::FloatResult(value) => Ok(value),
+            _ => Err(ControlError::UnexpectedResponse {
+                operation: "link cost recall",
             }),
         }
     }
@@ -1760,23 +1983,16 @@ impl ReticulumHandle {
         }
     }
 
-    /// Return the next-hop interface MTU in bytes, when available. In Client
-    /// mode the owner is queried by interface name; an ambiguous name or a zero
-    /// MTU yields `None`. This interface value is not a negotiated Link payload
+    /// Return the next-hop interface MTU in bytes, when available. A Client's
+    /// next hop is its own local shared-instance interface (Transport.py,
+    /// 3517-3524). This interface value is not a negotiated Link payload
     /// budget or the MTU of every hop on the path.
     pub async fn next_hop_hardware_mtu(
         &self,
         destination_hash: [u8; 16],
     ) -> Result<Option<u32>, ControlError> {
-        if self.instance_mode == InstanceMode::Client {
-            return Ok(self
-                .shared_next_hop_interface(destination_hash)
-                .await?
-                .and_then(|interface| (interface.mtu != 0).then_some(interface.mtu)));
-        }
-
         match self
-            .query_control_result(TransportQuery::GetNextHopHardwareMtu {
+            .query_transport_result(TransportQuery::GetNextHopHardwareMtu {
                 dest: destination_hash,
             })
             .await?
@@ -1890,9 +2106,9 @@ impl ReticulumHandle {
     /// Aggregate traffic counters use saturating sums of returned interface records.
     ///
     /// Transport identity/uptime metadata is available here only for a local
-    /// transport node; probe and process-memory fields are `None`. The RPC bridge
-    /// uses `0` for an absent IFAC size and does not retain parent ids, so it cannot
-    /// preserve every distinction present in local runtime records.
+    /// transport node; probe and process-memory fields are `None`. Entries read
+    /// from a shared instance carry what its RPC reply carries: the parent's
+    /// name without its id, and no driver radio keys.
     pub async fn interface_stats(&self) -> Result<InterfaceStats, ControlError> {
         let interfaces = match self
             .query_control_result(TransportQuery::GetInterfaceStats)
@@ -2030,6 +2246,336 @@ impl ReticulumHandle {
         Ok(self.apply_shared_instance_latency(&query, response))
     }
 
+    fn shared_rpc_target(&self) -> Option<SharedRpcTarget> {
+        Some(SharedRpcTarget {
+            endpoint: self.config.shared_rpc_endpoint(&self.socket_base),
+            rpc_key: self.config.rpc_key.clone()?,
+        })
+    }
+
+    async fn local_filter_query(&self, query: TransportQuery) -> bool {
+        matches!(
+            self.query_transport_result(query).await,
+            Ok(TransportQueryResponse::BoolResult(true))
+        )
+    }
+
+    /// A destination type request: registered locally, and on a shared-instance
+    /// client also with the shared instance, whose answer is returned. A failed
+    /// RPC answers false (Reticulum.py).
+    async fn destination_type_request(
+        &self,
+        local: TransportQuery,
+        remote: crate::rpc::RpcRequest,
+    ) -> bool {
+        if self.instance_mode != InstanceMode::Client {
+            return self.local_filter_query(local).await;
+        }
+        self.local_filter_query(local).await;
+        let Some(target) = self.shared_rpc_target() else {
+            return false;
+        };
+        match target.request(&remote).await {
+            Ok(crate::rpc::RpcResponse::BoolResult(v)) => v,
+            Ok(other) => {
+                tracing::debug!(
+                    ?other,
+                    "unexpected shared instance reply to a destination type request"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::debug!(%error, "shared instance RPC failed while setting destination type filters");
+                false
+            }
+        }
+    }
+
+    /// Python `Reticulum.attach_interface`: brings up a configured interface
+    /// that is not running, even one disabled in its section. True, false, or
+    /// `None` when the configuration has no such section. A shared-instance
+    /// client forwards the call to the instance (Reticulum.py).
+    pub async fn attach_interface(&self, name: &str) -> Result<Option<bool>, ControlError> {
+        if self.instance_mode == InstanceMode::Client {
+            return self
+                .forward_manage(crate::rpc::ManageOperation::Attach, name)
+                .await;
+        }
+        if !self.config.enable_interface_management {
+            return Ok(Some(false));
+        }
+        Ok(self.attach_configured_interface(name).await)
+    }
+
+    /// Python `Reticulum.detach_interface`: stops and removes a running
+    /// interface and the connections it spawned. `None` when no interface has
+    /// that name (Reticulum.py).
+    pub async fn detach_interface(&self, name: &str) -> Result<Option<bool>, ControlError> {
+        if self.instance_mode == InstanceMode::Client {
+            return self
+                .forward_manage(crate::rpc::ManageOperation::Detach, name)
+                .await;
+        }
+        if !self.config.enable_interface_management {
+            return Ok(Some(false));
+        }
+        Ok(self.detach_running_interface(name).await)
+    }
+
+    /// Python `Reticulum.reload_interface`: detaches a running interface and
+    /// attaches it again from the current configuration (Reticulum.py).
+    pub async fn reload_interface(&self, name: &str) -> Result<Option<bool>, ControlError> {
+        if self.instance_mode == InstanceMode::Client {
+            return self
+                .forward_manage(crate::rpc::ManageOperation::Reload, name)
+                .await;
+        }
+        if !self.config.enable_interface_management {
+            return Ok(Some(false));
+        }
+        if self.running_interface(name).await.is_none() {
+            return Ok(None);
+        }
+        let reloaded = self.detach_running_interface(name).await == Some(true)
+            && self.attach_configured_interface(name).await == Some(true);
+        if reloaded {
+            rns_transport::notice!("Interface \"{name}\" was reloaded");
+        } else {
+            rns_transport::notice!("Could not reload interface \"{name}\"");
+        }
+        Ok(Some(reloaded))
+    }
+
+    async fn forward_manage(
+        &self,
+        operation: crate::rpc::ManageOperation,
+        name: &str,
+    ) -> Result<Option<bool>, ControlError> {
+        let target = self
+            .shared_rpc_target()
+            .ok_or(ControlError::NotConnectedToSharedInstance)?;
+        let request = crate::rpc::RpcRequest::ManageInterface {
+            operation,
+            name: name.to_string(),
+        };
+        match target
+            .request(&request)
+            .await
+            .map_err(|error| control_error_from_rpc(error, SharedRpcTarget::TIMEOUT))?
+        {
+            crate::rpc::RpcResponse::BoolResult(v) => Ok(Some(v)),
+            crate::rpc::RpcResponse::StringResult(None) => Ok(None),
+            crate::rpc::RpcResponse::Error(error) => Err(ControlError::Rpc(error)),
+            _ => Err(ControlError::UnexpectedResponse {
+                operation: "interface management request",
+            }),
+        }
+    }
+
+    /// The last running interface with this name, as Python's name map keeps
+    /// the last of `Transport.interfaces`, with every interface it spawned.
+    async fn running_interface(
+        &self,
+        name: &str,
+    ) -> Option<(
+        rns_transport::messages::InterfaceStatRpcEntry,
+        Vec<rns_transport::messages::InterfaceId>,
+    )> {
+        let Ok(TransportQueryResponse::InterfaceStats(entries)) = self
+            .query_transport_result(TransportQuery::GetInterfaceStats)
+            .await
+        else {
+            return None;
+        };
+        let entry = entries
+            .iter()
+            .rfind(|entry| {
+                entry
+                    .identity
+                    .as_ref()
+                    .map_or(entry.name.as_str(), |identity| identity.short_name.as_str())
+                    == name
+            })?
+            .clone();
+        let spawned = entries
+            .iter()
+            .filter(|child| child.parent_id == Some(entry.id))
+            .map(|child| child.id)
+            .collect();
+        Some((entry, spawned))
+    }
+
+    async fn detach_running_interface(&self, name: &str) -> Option<bool> {
+        use rns_transport::messages::InterfaceRole;
+        let Some((entry, spawned)) = self.running_interface(name).await else {
+            tracing::warn!("Attempt to detach non-existing interface \"{name}\"");
+            return None;
+        };
+        let i2p = entry
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.class_name == "I2PInterface");
+        let local = [
+            InterfaceRole::SharedServer,
+            InterfaceRole::LocalClient,
+            InterfaceRole::SharedInstancePeer,
+        ]
+        .iter()
+        .any(|role| role.as_str() == entry.role);
+        if i2p || local {
+            return Some(false);
+        }
+        self.discovery
+            .bootstrap_interfaces
+            .lock()
+            .await
+            .retain(|id| *id != entry.id && !spawned.contains(id));
+        self.discovery
+            .local_interfaces
+            .lock()
+            .await
+            .retain(|local| local.id != entry.id && !spawned.contains(&local.id));
+        for id in spawned {
+            teardown_interface(self, id).await;
+        }
+        teardown_interface(self, entry.id).await;
+        // Upstream's detach is synchronous: a reload attaches straight after it.
+        let gone_by = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.running_interface(name).await.is_some() && tokio::time::Instant::now() < gone_by
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rns_transport::notice!("Interface \"{name}\" was detached");
+        Some(true)
+    }
+
+    async fn attach_configured_interface(&self, name: &str) -> Option<bool> {
+        if self.running_interface(name).await.is_some() {
+            tracing::warn!("Attempt to attach existing interface \"{name}\"");
+            return Some(false);
+        }
+        let config = match Config::from_file(&self.config_dir.join("config")) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "Could not parse the configuration during interface attach"
+                );
+                return None;
+            }
+        };
+        if config.section("interfaces").is_none() {
+            return Some(false);
+        }
+        let Some(section) = config.subsection("interfaces", name) else {
+            tracing::error!("Cannot attach interface \"{name}\", no configuration entry exists");
+            return None;
+        };
+        // Python's `force_attach` ignores the section's own flags; subinterfaces still read `enabled`.
+        let mut forced = section.clone();
+        forced.set("interface_enabled", "yes");
+        match attach_interface_section(self, &config, name, &forced).await {
+            Ok(_) => {
+                rns_transport::notice!("Interface \"{name}\" was attached");
+                Some(true)
+            }
+            Err(error) => {
+                tracing::error!("Error while attaching interface \"{name}\": {error}");
+                Some(false)
+            }
+        }
+    }
+
+    /// Python `Reticulum.required_announces_only`: only shared-instance
+    /// clients may restrict their own announce ingress (Reticulum.py).
+    pub async fn required_announces_only(&self, enabled: bool) -> bool {
+        if self.instance_mode != InstanceMode::Client {
+            return false;
+        }
+        self.local_filter_query(TransportQuery::SetRequiredOnly { enabled })
+            .await
+    }
+
+    /// Python `Reticulum.wants_destination_type` with this process's requester.
+    pub async fn wants_destination_type(&self, full_name: &str) -> bool {
+        self.wants_destination_type_as(full_name, &application_requester(), None)
+            .await
+    }
+
+    /// Python `Reticulum.wants_destination_type` with an explicit requester;
+    /// the signature is forwarded but, as upstream, never verified.
+    pub async fn wants_destination_type_as(
+        &self,
+        full_name: &str,
+        requester: &[u8],
+        signature: Option<&[u8]>,
+    ) -> bool {
+        self.destination_type_request(
+            TransportQuery::WantsDestinationType {
+                full_name: full_name.to_string(),
+                requester: requester.to_vec(),
+            },
+            crate::rpc::RpcRequest::WantsDestinationType {
+                full_name: full_name.to_string(),
+                requester: requester.to_vec(),
+                signature: signature.map(<[u8]>::to_vec),
+            },
+        )
+        .await
+    }
+
+    /// Python `Reticulum.unwants_destination_type` with this process's requester.
+    pub async fn unwants_destination_type(&self, full_name: &str) -> bool {
+        self.unwants_destination_type_as(full_name, &application_requester(), None)
+            .await
+    }
+
+    /// Python `Reticulum.unwants_destination_type` with an explicit requester.
+    pub async fn unwants_destination_type_as(
+        &self,
+        full_name: &str,
+        requester: &[u8],
+        signature: Option<&[u8]>,
+    ) -> bool {
+        self.destination_type_request(
+            TransportQuery::UnwantsDestinationType {
+                full_name: full_name.to_string(),
+                requester: requester.to_vec(),
+            },
+            crate::rpc::RpcRequest::UnwantsDestinationType {
+                full_name: full_name.to_string(),
+                requester: requester.to_vec(),
+                signature: signature.map(<[u8]>::to_vec),
+            },
+        )
+        .await
+    }
+
+    /// Python `Reticulum.unwants_all_destination_types` with this process's
+    /// requester. Runtime shutdown also does this on a shared-instance client.
+    pub async fn unwants_all_destination_types(&self) -> bool {
+        self.unwants_all_destination_types_as(&application_requester(), None)
+            .await
+    }
+
+    /// Python `Reticulum.unwants_all_destination_types` with an explicit requester.
+    pub async fn unwants_all_destination_types_as(
+        &self,
+        requester: &[u8],
+        signature: Option<&[u8]>,
+    ) -> bool {
+        self.destination_type_request(
+            TransportQuery::UnwantsAllDestinationTypes {
+                requester: requester.to_vec(),
+            },
+            crate::rpc::RpcRequest::UnwantsAllDestinationTypes {
+                requester: requester.to_vec(),
+                signature: signature.map(<[u8]>::to_vec),
+            },
+        )
+        .await
+    }
+
     /// Query the local actor or shared-owner control plane, converting all errors
     /// to `None`. Client mode supports only queries exposed by the RPC mapping.
     /// Use [`Self::query_control_result`] to distinguish failures and
@@ -2072,7 +2618,24 @@ impl ReticulumHandle {
         } else {
             Some(self.config.interface_discovery_sources.as_slice())
         };
-        store.list(sources).unwrap_or_default()
+        let blackholed = self.blackholed_identity_set().await;
+        store
+            .list_filtered(sources, &blackholed)
+            .unwrap_or_default()
+    }
+
+    /// Blackholed identity hashes, which listing discovered interfaces culls
+    /// (Discovery.py); empty when the query fails.
+    async fn blackholed_identity_set(&self) -> std::collections::HashSet<[u8; 16]> {
+        match self
+            .query_control_result(TransportQuery::GetBlackholedIdentities)
+            .await
+        {
+            Ok(TransportQueryResponse::BlackholeList(entries)) => {
+                entries.into_iter().map(|e| e.identity_hash).collect()
+            }
+            _ => std::collections::HashSet::new(),
+        }
     }
 
     /// Configured publisher identity hashes for blackhole-manifest pulls.
@@ -2106,6 +2669,8 @@ fn recalled_destination_from_rpc(
         ratchet: entry.ratchet,
         hops: entry.hops,
         last_heard,
+        stamp_value: None,
+        link_cost: None,
     })
 }
 
@@ -2149,7 +2714,7 @@ fn transport_query_to_rpc_request(query: &TransportQuery) -> Option<crate::rpc::
         },
         TransportQuery::GetBlackholedIdentities => RpcRequest::GetBlackholedIdentities,
         // Python 1.3.8 is_blackholed() proxies to the shared instance
-        // (Reticulum.py:1655-1659).
+        // (Reticulum.py).
         TransportQuery::IsBlackholed { hash } => RpcRequest::IsBlackholed {
             identity_hash: hash.to_vec(),
         },
@@ -2168,11 +2733,11 @@ fn transport_query_to_rpc_request(query: &TransportQuery) -> Option<crate::rpc::
         } => RpcRequest::BlackholeIdentity {
             identity_hash: hash.to_vec(),
             until: ttl.map(|ttl| unix_now() + ttl),
-            reason: Some(
-                reason_label
-                    .clone()
-                    .unwrap_or_else(|| reason.as_str().to_string()),
-            ),
+            // Reticulum.py forwards the caller's reason, None when unlabelled.
+            reason: reason_label.clone().or_else(|| {
+                (*reason != rns_transport::blackhole::BlackholeReason::Manual)
+                    .then(|| reason.as_str().to_string())
+            }),
         },
         TransportQuery::UnblackholeIdentity { hash } => RpcRequest::UnblackholeIdentity {
             identity_hash: hash.to_vec(),
@@ -2197,87 +2762,47 @@ fn rpc_response_to_transport_response(
     response: crate::rpc::RpcResponse,
 ) -> Option<TransportQueryResponse> {
     use crate::rpc::RpcResponse;
-    use rns_transport::messages::{
-        BlackholeRpcEntry, InterfaceStatRpcEntry, PathTableRpcEntry, RateTableRpcEntry,
-    };
+    use rns_transport::messages::{BlackholeRpcEntry, PathTableRpcEntry, RateTableRpcEntry};
 
     Some(match response {
         RpcResponse::PathTable(entries) => {
             let entries = entries
                 .into_iter()
                 .filter_map(|entry| {
-                    Some(PathTableRpcEntry {
-                        hash: vec_to_16(&entry.hash)?,
-                        timestamp: entry.timestamp,
-                        via: entry.via.as_deref().and_then(vec_to_16),
-                        hops: entry.hops,
-                        expires: entry.expires,
-                        interface: entry.interface,
-                        interface_id: 0,
-                        interface_mode: rns_transport::constants::InterfaceMode::Full,
-                        interface_role: rns_transport::messages::InterfaceRole::Normal,
+                    Some({
+                        let mut out = PathTableRpcEntry::default();
+                        out.hash = vec_to_16(&entry.hash)?;
+                        out.timestamp = entry.timestamp;
+                        out.via = entry.via.as_deref().and_then(vec_to_16);
+                        out.hops = entry.hops;
+                        out.expires = entry.expires;
+                        out.value = entry.value;
+                        out.used = entry.used;
+                        out.lr_cost = entry.lr_cost;
+                        out.interface = entry.interface;
+                        out.interface_id = 0;
+                        out.interface_mode = rns_transport::constants::InterfaceMode::Full;
+                        out.interface_role = rns_transport::messages::InterfaceRole::Normal;
+                        out
                     })
                 })
                 .collect();
             TransportQueryResponse::PathTable(entries)
         }
-        RpcResponse::InterfaceStats(entries) => {
-            let entries = entries
-                .into_iter()
-                .map(|entry| InterfaceStatRpcEntry {
-                    id: entry.id,
-                    name: entry.name,
-                    rx_bytes: entry.rx_bytes,
-                    tx_bytes: entry.tx_bytes,
-                    rx_rate: entry.rx_rate,
-                    tx_rate: entry.tx_rate,
-                    online: entry.online,
-                    bitrate: entry.bitrate,
-                    mtu: entry.mtu,
-                    mode: entry.mode,
-                    role: entry.role,
-                    announce_queue: entry.announce_queue,
-                    held_announces: entry.held_announces,
-                    incoming_announce_frequency: entry.incoming_announce_frequency,
-                    outgoing_announce_frequency: entry.outgoing_announce_frequency,
-                    incoming_pr_frequency: entry.incoming_pr_frequency,
-                    outgoing_pr_frequency: entry.outgoing_pr_frequency,
-                    burst_active: entry.burst_active,
-                    burst_activated: entry.burst_activated,
-                    pr_burst_active: entry.pr_burst_active,
-                    pr_burst_activated: entry.pr_burst_activated,
-                    clients: entry.clients,
-                    blocked_ips: entry.blocked_ips,
-                    announce_rate_target: entry.announce_rate_target,
-                    announce_rate_grace: entry.announce_rate_grace,
-                    announce_rate_penalty: entry.announce_rate_penalty,
-                    announce_cap: entry.announce_cap,
-                    ifac_size: entry.ifac_size.unwrap_or(0),
-                    tx_drops: entry.tx_drops,
-                    tx_dropped_bytes: entry.tx_dropped_bytes,
-                    announces_received: entry.announces_received,
-                    announces_sent: entry.announces_sent,
-                    path_requests_received: entry.path_requests_received,
-                    path_requests_sent: entry.path_requests_sent,
-                    protocol_violations: entry.protocol_violations,
-                    ifac_violations: entry.ifac_violations,
-                    packet_filter_hits: entry.packet_filter_hits,
-                    parent_id: None,
-                })
-                .collect();
-            TransportQueryResponse::InterfaceStats(entries)
-        }
+        RpcResponse::InterfaceStats(entries) => TransportQueryResponse::InterfaceStats(entries),
         RpcResponse::RateTable(entries) => {
             let entries = entries
                 .into_iter()
                 .filter_map(|entry| {
-                    Some(RateTableRpcEntry {
-                        hash: vec_to_16(&entry.hash)?,
-                        rate: entry.rate,
-                        last: entry.last,
-                        rate_violations: entry.rate_violations,
-                        blocked_until: entry.blocked_until,
-                        timestamps: entry.timestamps,
+                    Some({
+                        let mut out = RateTableRpcEntry::default();
+                        out.hash = vec_to_16(&entry.hash)?;
+                        out.rate = entry.rate;
+                        out.last = entry.last;
+                        out.rate_violations = entry.rate_violations;
+                        out.blocked_until = entry.blocked_until;
+                        out.timestamps = entry.timestamps;
+                        out
                     })
                 })
                 .collect();
@@ -2290,27 +2815,30 @@ fn rpc_response_to_transport_response(
         RpcResponse::FloatResult(v) => TransportQueryResponse::FloatResult(v),
         RpcResponse::IntResult(v) => TransportQueryResponse::IntResult(v),
         RpcResponse::BoolResult(v) => TransportQueryResponse::BoolResult(v),
+        RpcResponse::OptBoolResult(v) => TransportQueryResponse::OptBoolResult(v),
         RpcResponse::BlackholeList(entries) => {
             let now = unix_now();
             let entries = entries
                 .into_iter()
                 .filter_map(|entry| {
-                    Some(BlackholeRpcEntry {
-                        identity_hash: vec_to_16(&entry.identity_hash)?,
-                        source: entry.source.as_deref().and_then(vec_to_16),
-                        created: now,
-                        ttl: entry.until.map(|until| (until - now).max(0.0)),
-                        reason: entry
+                    Some({
+                        let mut out = BlackholeRpcEntry::default();
+                        out.identity_hash = vec_to_16(&entry.identity_hash)?;
+                        out.source = entry.source.as_deref().and_then(vec_to_16);
+                        out.created = now;
+                        out.ttl = entry.until.map(|until| (until - now).max(0.0));
+                        out.reason = entry
                             .reason
                             .as_deref()
                             .map(rns_transport::blackhole::BlackholeReason::parse)
-                            .unwrap_or_default(),
-                        reason_label: entry.reason,
+                            .unwrap_or_default();
+                        out.reason_label = entry.reason;
                         // Verification is computed against the *local* actor's
                         // recent_announces, which a remote-RPC bridge cannot
                         // see. Default to false; the local-actor path sets it
                         // correctly.
-                        verified: false,
+                        out.verified = false;
+                        out
                     })
                 })
                 .collect();
@@ -2344,21 +2872,27 @@ pub enum InstanceMode {
     Standalone,
 }
 
-/// Shared-instance transport. The default is AF_UNIX on Linux/Android and
-/// TCP loopback elsewhere. Explicit Unix selection uses filesystem sockets
-/// on other supported Unix hosts; abstract names are Linux/Android-specific.
+/// Shared-instance transport. As in Python, it is AF_UNIX on Linux/Android
+/// unless TCP is requested, and TCP loopback everywhere else, where a Unix
+/// request is served over TCP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharedInstanceType {
     /// TCP loopback on [`ReticulumConfig::shared_instance_port`].
     Tcp,
-    /// AF_UNIX socket; Linux/Android use Python-compatible abstract names.
+    /// AF_UNIX socket with Python-compatible abstract names.
     Unix,
 }
 
 impl SharedInstanceType {
     fn platform_default() -> Self {
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            Self::Unix
+        Self::Unix.on_this_platform()
+    }
+
+    /// Python forces TCP wherever `platformutils.use_af_unix()` is false
+    /// (Reticulum.py): only Linux and Android have abstract sockets.
+    fn on_this_platform(self) -> Self {
+        if cfg!(target_os = "linux") || rns_interface::local::is_android() {
+            self
         } else {
             Self::Tcp
         }
@@ -2367,12 +2901,28 @@ impl SharedInstanceType {
 
 /// Per-construction overrides for [`init_with_options`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InitOptions {
-    /// Attach only to an already-running shared instance. The runtime will not
-    /// claim the shared-instance listener when none exists.
+    /// Python `require_shared_instance`: fail startup rather than become the shared instance.
     pub require_shared_instance: bool,
     /// Override the configured shared-instance transport for this process.
+    /// A Unix request still becomes TCP off Linux/Android.
     pub shared_instance_type: Option<SharedInstanceType>,
+    /// Python `Reticulum(enable_stamping=True)`: stamp emitted announces, path
+    /// requests and link requests. `false` never clears a configured switch.
+    pub enable_stamping: bool,
+    /// Python `Reticulum(enforce_stamps=True)`: enforce announce, path request
+    /// and link request stamps. `false` never clears a configured switch.
+    pub enforce_stamps: bool,
+    /// Embedder choice: an interface that fails to build or start is recorded
+    /// in [`ReticulumHandle::startup_interface_failures`] and the rest start.
+    /// Off, startup stops as upstream does (Reticulum.py).
+    pub keep_starting_after_interface_failure: bool,
+    /// Embedder choice: configured interfaces start at the same time, so a
+    /// slow one (an unreachable TCP server) does not hold up the rest. Ids,
+    /// listing order, and failure handling are those of the one-at-a-time
+    /// start upstream does (Reticulum.py), which stays the default.
+    pub start_interfaces_concurrently: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2419,8 +2969,15 @@ pub fn shared_instance_rpc_socket_path(instance_name: &str, socket_base: &Path) 
     shared_unix_rpc_socket_path(instance_name, socket_base)
 }
 
-fn shared_tcp_client_config(port: u16) -> rns_interface::tcp::TcpClientConfig {
-    rns_interface::tcp::TcpClientConfig::new("SharedInstanceClient", "127.0.0.1", port)
+fn shared_tcp_client_config(
+    port: u16,
+    force_bitrate: Option<u64>,
+) -> rns_interface::local::LocalClientConfig {
+    rns_interface::local::LocalClientConfig {
+        socket_path: rns_interface::local::tcp_socket_path(port),
+        name: "SharedInstanceClient".to_string(),
+        force_bitrate,
+    }
 }
 
 async fn detect_shared_tcp_server(port: u16) -> bool {
@@ -2433,6 +2990,54 @@ async fn detect_shared_tcp_server(port: u16) -> bool {
     .is_ok_and(|r| r.is_ok())
 }
 
+/// Binds without listening; upstream learns the same by binding its server (Reticulum.py).
+fn shared_tcp_port_is_free(port: u16) -> bool {
+    let Ok(socket) = tokio::net::TcpSocket::new_v4() else {
+        return false;
+    };
+    // The listener binds with SO_REUSEADDR off Windows.
+    #[cfg(not(windows))]
+    let _ = socket.set_reuseaddr(true);
+    socket
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .is_ok()
+}
+
+/// Reticulum.py: an unreachable shared instance leaves this process standalone.
+/// Starts the transport's storage once this process knows whether it owns its
+/// directory or is the client of a shared instance. Reticulum.py binds or
+/// connects the local interface before `Identity.load_known_destinations` and
+/// `Transport.start`; the first call here does the same, before the local
+/// interface is registered with the transport.
+struct TransportStorageStart<'a> {
+    transport_tx: &'a mpsc::Sender<TransportMessage>,
+    storage_dir: &'a Path,
+    started: bool,
+}
+
+impl TransportStorageStart<'_> {
+    async fn start(&mut self, role: StorageRole) {
+        if std::mem::replace(&mut self.started, true) {
+            return;
+        }
+        let (done, loaded) = tokio::sync::oneshot::channel();
+        let message = TransportMessage::SetStoragePaths {
+            storage_dir: self.storage_dir.to_path_buf(),
+            role,
+            done: Some(done),
+        };
+        if self.transport_tx.send(message).await.is_ok() {
+            let _ = loaded.await;
+        }
+    }
+}
+
+fn shared_instance_unreachable(error: &dyn std::fmt::Display) -> InstanceMode {
+    tracing::error!("Local shared instance appears to be running, but it could not be connected");
+    tracing::error!("The contained exception was: {error}");
+    InstanceMode::Standalone
+}
+
 fn socket_path_display(path: &str) -> String {
     if path.as_bytes().first() == Some(&0) {
         format!("\\0{}", &path[1..])
@@ -2441,7 +3046,10 @@ fn socket_path_display(path: &str) -> String {
     }
 }
 
+pub use rns_transport::inbound_queues::InboundQueueLengths;
+
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 /// Parsed runtime settings. `Default` supplies values; `try_from_config`
 /// overlays supported keys. Editing this struct after initialization does
 /// not reconfigure already-running actors or interface tasks.
@@ -2464,6 +3072,8 @@ pub struct ReticulumConfig {
     pub panic_on_interface_error: bool,
     pub link_mtu_discovery: bool,
     pub enable_remote_management: bool,
+    /// Whether the `manage` RPC may attach, detach or reload interfaces.
+    pub enable_interface_management: bool,
     pub remote_management_allowed: Vec<Vec<u8>>,
     pub rpc_key: Option<Vec<u8>>,
     /// Simulated shared-link bitrate in bits per second. A positive value
@@ -2473,9 +3083,15 @@ pub struct ReticulumConfig {
     pub default_ar_target: Option<u64>,
     pub default_ar_penalty: Option<u64>,
     pub default_ar_grace: Option<u32>,
+    /// `[reticulum] default_gravity`, for interfaces without a `gravity` key.
+    pub default_gravity: Option<i64>,
     /// Global Reticulum defaults for per-interface ingress/egress control.
     pub ingress_overrides: rns_transport::ingress::IngressOverrides,
+    /// `[logging] loglevel`, 0 (critical) to 8 (extreme). Python's module
+    /// default is 3 (notice) when the key is absent.
     pub loglevel: i32,
+    /// `qlen_in_*` inbound queue lengths per traffic class.
+    pub inbound_queue_lengths: InboundQueueLengths,
 
     /// Optional identity file, loaded or created at startup. It signs discovery
     /// announces and supplies the key for per-interface `discovery_encrypt`.
@@ -2488,14 +3104,22 @@ pub struct ReticulumConfig {
     /// auto-connect. Receiving discovery and installing a stamper are also
     /// required. Other discovered interface types are not auto-connected.
     pub autoconnect_discovered_interfaces: usize,
-    /// Permit Backbone auto-connect when advertised implementation/version
-    /// metadata does not pass the configured release floor, including rsRNS.
-    /// The default check is metadata matching, not software attestation.
+    /// Permit Backbone auto-connect for any advertised implementation/version.
+    /// Without it only `RNS` 1.5.7 and `rsRNS` 1.5.0 or later qualify. The
+    /// default check is metadata matching, not software attestation.
     pub autoconnect_unverified_implementations: bool,
-    /// Minimum received discovery stamp value in leading-zero bits; default 16.
-    /// This does not set generation cost, which comes from each interface's
-    /// `discovery_stamp_value` (or `stamp_value`).
-    pub discover_interfaces_required_value: u8,
+    /// Python `autoconnect_interface_mode`. Unset gives auto-connected
+    /// interfaces Gateway mode on transport nodes and Full mode otherwise.
+    pub autoconnect_interface_mode: Option<rns_interface::traits::InterfaceMode>,
+    /// Python `autoconnect_interface_gravity`; unset gives auto-connected interfaces gravity 0.
+    pub autoconnect_interface_gravity: Option<i64>,
+    /// Python `autoconnect_announces_to_internal`; only `Some(true)` is ever stored.
+    pub autoconnect_announces_to_internal: Option<bool>,
+    /// Minimum fractional stamp value for received discovery announces
+    /// (`required_discovery_value`); unset or not positive means 16. This does
+    /// not set generation cost, which comes from each interface's
+    /// `discovery_stamp_value`.
+    pub discover_interfaces_required_value: f64,
     /// Accepted discovery publisher identity hashes. An empty list permits
     /// any publisher that otherwise passes receiver checks.
     pub interface_discovery_sources: Vec<[u8; 16]>,
@@ -2518,6 +3142,11 @@ pub struct ReticulumConfig {
     /// runtime does not load or merge these files; declare active interfaces
     /// in the primary configuration.
     pub bootstrap_configs: Vec<PathBuf>,
+
+    /// Network stamp policy from the `[stamps]` section.
+    pub stamps: rns_transport::stamps::StampPolicy,
+    /// Destination-type filter and hop limiter from the `[filter]` section.
+    pub filter: rns_transport::destination_filter::FilterPolicy,
 }
 
 impl Default for ReticulumConfig {
@@ -2536,26 +3165,35 @@ impl Default for ReticulumConfig {
             panic_on_interface_error: false,
             link_mtu_discovery: true,
             enable_remote_management: false,
+            enable_interface_management: true,
             remote_management_allowed: Vec::new(),
             rpc_key: None,
             force_shared_instance_bitrate: None,
             default_ar_target: None,
             default_ar_penalty: None,
             default_ar_grace: None,
+            default_gravity: None,
             ingress_overrides: rns_transport::ingress::IngressOverrides::default(),
-            loglevel: 4,
+            loglevel: 3,
+            inbound_queue_lengths: InboundQueueLengths::default(),
             network_identity_path: None,
             discover_interfaces: false,
             autoconnect_discovered_interfaces: 0,
             autoconnect_unverified_implementations: false,
-            discover_interfaces_required_value: rns_transport::discovery::DEFAULT_STAMP_VALUE,
+            autoconnect_interface_mode: None,
+            autoconnect_interface_gravity: None,
+            autoconnect_announces_to_internal: None,
+            discover_interfaces_required_value:
+                rns_transport::discovery::constants::DEFAULT_STAMP_VALUE,
             interface_discovery_sources: Vec::new(),
             blackhole_sources: Vec::new(),
             publish_blackhole: false,
             blackhole_update_interval:
-                rns_transport::discovery::blackhole_subscriber::UPDATE_INTERVAL.as_secs_f64(),
+                rns_transport::discovery::constants::BLACKHOLE_UPDATE_INTERVAL.as_secs_f64(),
             log_timestamps: true,
             bootstrap_configs: Vec::new(),
+            stamps: rns_transport::stamps::StampPolicy::default(),
+            filter: rns_transport::destination_filter::FilterPolicy::default(),
         }
     }
 }
@@ -2635,6 +3273,50 @@ fn config_float(
         .ok_or_else(|| invalid_config_value(section_name, key, "value is not a float"))
 }
 
+/// Python `Reticulum.__apply_config` `[stamps]` keys. Booleans only switch
+/// features on; unknown keys are ignored.
+fn apply_stamps_section(
+    policy: &mut rns_transport::stamps::StampPolicy,
+    sec: &ConfigSection,
+) -> Result<(), ConfigError> {
+    use rns_transport::stamps::StampPolicy;
+    const S: &str = "stamps";
+    if config_bool(S, sec, "enforce_stamps")? == Some(true) {
+        policy.enforce();
+    }
+    if config_bool(S, sec, "stamp_destinations")? == Some(true) {
+        policy.stamp_destinations = true;
+    }
+    if config_bool(S, sec, "stamp_prs")? == Some(true) {
+        policy.stamp_prs = true;
+    }
+    if config_bool(S, sec, "always_stamp_lrs")? == Some(true) {
+        policy.always_stamp_lrs = true;
+    }
+    if let Some(v) = config_float(S, sec, "destination_cost")? {
+        policy.destination_cost = StampPolicy::clamp_cost(v);
+    }
+    if let Some(v) = config_float(S, sec, "destination_value")? {
+        policy.destination_value = StampPolicy::clamp_cost(v);
+    }
+    if let Some(v) = config_float(S, sec, "pr_cost")? {
+        policy.pr_cost = StampPolicy::clamp_cost(v);
+    }
+    if let Some(v) = config_float(S, sec, "pr_value")? {
+        policy.pr_value = StampPolicy::clamp_cost(v);
+    }
+    if let Some(v) = config_float(S, sec, "lr_cost")? {
+        policy.lr_cost = StampPolicy::clamp_link_cost(v);
+    }
+    if let Some(v) = config_float(S, sec, "lr_stamp_timeout")? {
+        policy.lr_stamp_timeout = StampPolicy::clamp_timeout(v);
+    }
+    if let Some(v) = config_float(S, sec, "pr_stamp_timeout")? {
+        policy.pr_stamp_timeout = StampPolicy::clamp_timeout(v);
+    }
+    Ok(())
+}
+
 fn config_u16(
     section_name: &str,
     section: &ConfigSection,
@@ -2648,22 +3330,27 @@ fn config_u16(
     Ok(Some(value))
 }
 
-fn parse_ingress_overrides(
-    section_name: &str,
+/// `[reticulum]` ingress defaults: zero or negative values leave the class default.
+fn parse_global_ingress_overrides(
     section: &ConfigSection,
 ) -> Result<rns_transport::ingress::IngressOverrides, ConfigError> {
+    let positive = |key| -> Result<Option<f64>, ConfigError> {
+        Ok(config_float("reticulum", section, key)?.filter(|v| *v > 0.0))
+    };
     Ok(rns_transport::ingress::IngressOverrides {
-        burst_freq_new: config_float(section_name, section, "ic_burst_freq_new")?,
-        burst_freq: config_float(section_name, section, "ic_burst_freq")?,
-        pr_burst_freq_new: config_float(section_name, section, "ic_pr_burst_freq_new")?,
-        pr_burst_freq: config_float(section_name, section, "ic_pr_burst_freq")?,
-        new_time: config_float(section_name, section, "ic_new_time")?,
-        burst_hold: config_float(section_name, section, "ic_burst_hold")?,
-        burst_penalty: config_float(section_name, section, "ic_burst_penalty")?,
-        max_held: config_uint(section_name, section, "ic_max_held_announces")?.map(|v| v as usize),
-        held_release_interval: config_float(section_name, section, "ic_held_release_interval")?,
-        ec_pr_freq: config_float(section_name, section, "ec_pr_freq")?,
-        egress_control: config_bool(section_name, section, "egress_control")?,
+        burst_freq_new: positive("ic_burst_freq_new")?,
+        burst_freq: positive("ic_burst_freq")?,
+        pr_burst_freq_new: positive("ic_pr_burst_freq_new")?,
+        pr_burst_freq: positive("ic_pr_burst_freq")?,
+        new_time: positive("ic_new_time")?,
+        burst_hold: positive("ic_burst_hold")?,
+        burst_penalty: positive("ic_burst_penalty")?,
+        max_held: config_int("reticulum", section, "ic_max_held_announces")?
+            .filter(|v| *v > 0)
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
+        held_release_interval: positive("ic_held_release_interval")?,
+        ec_pr_freq: positive("ec_pr_freq")?,
+        egress_control: config_bool("reticulum", section, "egress_control")?.filter(|v| *v),
         ..Default::default()
     })
 }
@@ -2688,6 +3375,26 @@ fn merge_ingress_overrides(
     }
 }
 
+fn warn_deprecated_alias(alias: &str, key: &str) {
+    tracing::warn!("The configuration option {alias} is deprecated, use {key} instead");
+}
+
+/// The aliases Python accepts for `autoconnect_interface_mode`; any other
+/// value is ignored (Reticulum.py).
+fn parse_autoconnect_interface_mode(value: &str) -> Option<rns_interface::traits::InterfaceMode> {
+    use rns_interface::traits::InterfaceMode;
+    match value.to_lowercase().as_str() {
+        "full" => Some(InterfaceMode::Full),
+        "access_point" | "accesspoint" | "ap" => Some(InterfaceMode::AccessPoint),
+        "pointtopoint" | "ptp" => Some(InterfaceMode::PointToPoint),
+        "roaming" => Some(InterfaceMode::Roaming),
+        "boundary" => Some(InterfaceMode::Boundary),
+        "gateway" | "gw" => Some(InterfaceMode::Gateway),
+        "internal" => Some(InterfaceMode::Internal),
+        _ => None,
+    }
+}
+
 fn parse_autoconnect_limit(sec: &ConfigSection) -> Result<Option<usize>, ConfigError> {
     if let Some(v) = config_uint("reticulum", sec, "autoconnect_discovered_interfaces")? {
         return Ok(Some(v as usize));
@@ -2698,6 +3405,7 @@ fn parse_autoconnect_limit(sec: &ConfigSection) -> Result<Option<usize>, ConfigE
     // rejects `Yes`/`No` like ConfigObj `as_int()`.
     let key = "discover_interfaces_autoconnect";
     if sec.has(key) {
+        warn_deprecated_alias(key, "autoconnect_discovered_interfaces");
         if let Some(v) = sec.get_uint(key) {
             return Ok(Some(v as usize));
         }
@@ -2735,10 +3443,12 @@ fn parse_hash16_list(key: &str, list: Option<Vec<String>>) -> Result<Vec<[u8; 16
 }
 
 fn expand_home_path(path: &str) -> PathBuf {
-    if (path == "~" || path.starts_with("~/"))
-        && let Ok(home) = std::env::var("HOME")
+    if let Some(rest) = path.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with(std::path::is_separator))
+        && let Some(home) = crate::platform::home_dir()
+        && let Ok(home) = home.into_os_string().into_string()
     {
-        return PathBuf::from(format!("{home}{}", &path[1..]));
+        return PathBuf::from(format!("{home}{rest}"));
     }
     PathBuf::from(path)
 }
@@ -2750,6 +3460,11 @@ impl ReticulumConfig {
     pub fn try_from_config(config: &Config) -> Result<Self, ConfigError> {
         let mut rc = ReticulumConfig::default();
 
+        if let Some(sec) = config.section("stamps") {
+            apply_stamps_section(&mut rc.stamps, sec)?;
+        }
+        rc.filter = config.filter_policy()?;
+
         if let Some(sec) = config.section("reticulum") {
             if let Some(value) = config_bool("reticulum", sec, "share_instance")? {
                 rc.share_instance = value;
@@ -2760,7 +3475,9 @@ impl ReticulumConfig {
             if let Some(kind) = sec.get("shared_instance_type") {
                 match kind.trim().to_lowercase().as_str() {
                     "tcp" => rc.shared_instance_type = SharedInstanceType::Tcp,
-                    "unix" => rc.shared_instance_type = SharedInstanceType::Unix,
+                    "unix" => {
+                        rc.shared_instance_type = SharedInstanceType::Unix.on_this_platform();
+                    }
                     _ => {}
                 }
             }
@@ -2794,18 +3511,34 @@ impl ReticulumConfig {
             if let Some(value) = config_bool("reticulum", sec, "enable_remote_management")? {
                 rc.enable_remote_management = value;
             }
+            if let Some(value) = config_bool("reticulum", sec, "enable_interface_management")? {
+                rc.enable_interface_management = value;
+            }
             rc.force_shared_instance_bitrate =
                 config_uint("reticulum", sec, "force_shared_instance_bitrate")?;
-            if let Some(v) = config_uint("reticulum", sec, "default_ar_target")? {
-                rc.default_ar_target = (v > 0).then_some(v);
+            // Zero or negative falls back to the interface class default, as upstream's getters do.
+            let positive = |key| -> Result<Option<u64>, ConfigError> {
+                Ok(config_int("reticulum", sec, key)?
+                    .filter(|v| *v > 0)
+                    .map(|v| v as u64))
+            };
+            rc.default_ar_target = positive("default_ar_target")?;
+            rc.default_ar_penalty = positive("default_ar_penalty")?;
+            rc.default_ar_grace =
+                positive("default_ar_grace")?.map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+            rc.default_gravity = config_int("reticulum", sec, "default_gravity")?;
+            rc.ingress_overrides = parse_global_ingress_overrides(sec)?;
+            let queues = &mut rc.inbound_queue_lengths;
+            for (key, length) in [
+                ("qlen_in_data", &mut queues.data),
+                ("qlen_in_announce", &mut queues.announce),
+                ("qlen_in_pr", &mut queues.pr),
+                ("qlen_in_il", &mut queues.il),
+            ] {
+                if let Some(v) = config_int("reticulum", sec, key)?.filter(|v| *v > 0) {
+                    *length = usize::try_from(v).unwrap_or(usize::MAX);
+                }
             }
-            if let Some(v) = config_uint("reticulum", sec, "default_ar_penalty")? {
-                rc.default_ar_penalty = Some(v);
-            }
-            if let Some(v) = config_uint("reticulum", sec, "default_ar_grace")? {
-                rc.default_ar_grace = Some(v.min(u32::MAX as u64) as u32);
-            }
-            rc.ingress_overrides = parse_ingress_overrides("reticulum", sec)?;
 
             if let Some(list) = sec.get_list("remote_management_allowed") {
                 rc.remote_management_allowed =
@@ -2834,10 +3567,30 @@ impl ReticulumConfig {
             {
                 rc.autoconnect_unverified_implementations = value;
             }
-            if let Some(v) = config_uint("reticulum", sec, "required_discovery_value")?.or(
-                config_uint("reticulum", sec, "discover_interfaces_required_value")?,
+            if let Some(mode) = sec.get("autoconnect_interface_mode") {
+                rc.autoconnect_interface_mode = parse_autoconnect_interface_mode(mode);
+            }
+            if let Some(gravity) = config_int("reticulum", sec, "autoconnect_interface_gravity")? {
+                rc.autoconnect_interface_gravity = Some(gravity);
+            }
+            if config_bool("reticulum", sec, "autoconnect_announces_to_internal")? == Some(true) {
+                rc.autoconnect_announces_to_internal = Some(true);
+            }
+            if sec.has("discover_interfaces_required_value") {
+                warn_deprecated_alias(
+                    "discover_interfaces_required_value",
+                    "required_discovery_value",
+                );
+            }
+            // Reticulum.py keeps only a positive value; Discovery.py defaults the rest.
+            if let Some(v) = config_float("reticulum", sec, "required_discovery_value")?.or(
+                config_float("reticulum", sec, "discover_interfaces_required_value")?,
             ) {
-                rc.discover_interfaces_required_value = v.min(u8::MAX as u64) as u8;
+                rc.discover_interfaces_required_value = if v > 0.0 {
+                    v
+                } else {
+                    rns_transport::discovery::constants::DEFAULT_STAMP_VALUE
+                };
             }
             rc.interface_discovery_sources = parse_hash16_list(
                 "interface_discovery_sources",
@@ -2850,7 +3603,7 @@ impl ReticulumConfig {
             if let Some(list) = sec.get_list("blackhole_sources") {
                 rc.blackhole_sources = parse_hash16_list("blackhole_sources", Some(list))?;
             }
-            // Reticulum.py:593-596: float minutes, clamped to min 2, stored ×60.
+            // Reticulum.py: float minutes, clamped to min 2, stored ×60.
             if let Some(v) = config_float("reticulum", sec, "blackhole_update_interval")? {
                 rc.blackhole_update_interval = v.max(2.0) * 60.0;
             }
@@ -2859,9 +3612,24 @@ impl ReticulumConfig {
             }
         }
 
+        // Python promotes the identity while synthesizing a discoverable
+        // interface (Reticulum.py).
+        if !rc.enable_transport
+            && !rc.static_transport_identity
+            && config
+                .subsections("interfaces")
+                .iter()
+                .any(|(_, section)| section.get_bool("discoverable") == Some(true))
+        {
+            tracing::warn!(
+                "Discoverable interface was configured, enabling static transport identity on non-transport instance"
+            );
+            rc.static_transport_identity = true;
+        }
+
         if let Some(sec) = config.section("logging") {
             if let Some(level) = config_int("logging", sec, "loglevel")? {
-                rc.loglevel = (level as i32).clamp(0, 7);
+                rc.loglevel = level.clamp(0, 8) as i32;
             }
             if let Some(value) = config_bool("logging", sec, "logtimestamps")? {
                 rc.log_timestamps = value;
@@ -2871,6 +3639,22 @@ impl ReticulumConfig {
         Ok(rc)
     }
 
+    /// Apply constructor overrides after the configuration file, in Python's
+    /// order (Reticulum.py).
+    pub fn apply_init_options(&mut self, options: &InitOptions) {
+        if options.enable_stamping {
+            tracing::debug!("Network stamp generation activated");
+            self.stamps.enable_stamping();
+        }
+        if options.enforce_stamps {
+            tracing::debug!("Network stamp enforcement activated");
+            self.stamps.enforce();
+        }
+        if let Some(shared_instance_type) = options.shared_instance_type {
+            self.shared_instance_type = shared_instance_type.on_this_platform();
+        }
+    }
+
     /// Parse configuration, panicking on a value error. Use `try_from_config`
     /// when configuration comes from users or requires recoverable validation.
     pub fn from_config(config: &Config) -> Self {
@@ -2878,14 +3662,14 @@ impl ReticulumConfig {
     }
 }
 
-/// Python 1.3.8 Transport.py:234-238: the wire-facing transport identity is
+/// Python 1.3.8 Transport.py: the wire-facing transport identity is
 /// ephemeral per boot exactly when transport is disabled and
 /// `static_transport_identity` is unset.
 fn uses_ephemeral_transport_identity(rc: &ReticulumConfig) -> bool {
     !rc.enable_transport && !rc.static_transport_identity
 }
 
-/// Python 1.3.8 Transport.py:240: per-boot random hop delta,
+/// Python 1.3.8 Transport.py: per-boot random hop delta,
 /// `(ord(os.urandom(1)) % 6) + 2` = 2..=7.
 fn generate_local_hops_delta() -> u8 {
     (rns_crypto::random::random_bytes(1)[0] % 6) + 2
@@ -2982,16 +3766,14 @@ pub async fn init_with_policy(
     let config_path = config_dir.join("config");
     let (config, config_created) = load_or_create_config(&config_path)?;
     if config_created {
-        tracing::info!(
+        rns_transport::notice!(
             path = %config_path.display(),
             "created default Reticulum config; continuing after first-run grace period"
         );
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
     let mut rc = ReticulumConfig::try_from_config(&config).map_err(ReticulumError::Config)?;
-    if let Some(shared_instance_type) = options.shared_instance_type {
-        rc.shared_instance_type = shared_instance_type;
-    }
+    rc.apply_init_options(&options);
     match &policy {
         InstancePolicy::Configured => {}
         InstancePolicy::Standalone => rc.share_instance = false,
@@ -3003,28 +3785,34 @@ pub async fn init_with_policy(
         InstancePolicy::SharedClient(credentials) => credentials.apply(&mut rc),
     }
 
-    let (mut actor, transport_tx) = rns_transport::actor::TransportActor::new();
+    let ephemeral_transport_identity =
+        uses_ephemeral_transport_identity(&rc).then(rns_identity::identity::Identity::new);
+    let mut actor_options = rns_transport::actor::TransportActorOptions::default();
+    actor_options.is_foreground = Some(is_foreground.clone());
+    // Python 1.3.8 Transport.py: non-transport nodes get a fresh
+    // per-boot wire-facing transport identity unless static_transport_identity
+    // is set. Pre-seed the actor's hash so runtime-side wire consumers
+    // (discovery announcer, blackhole publisher/subscriber) share the value.
+    actor_options.static_transport_identity = rc.static_transport_identity;
+    actor_options.ephemeral_identity_hash = ephemeral_transport_identity
+        .as_ref()
+        .map(|identity| identity.hash);
+    // Python 1.3.8 Transport.py: one random 2..=7 delta per boot;
+    // should_apply_delta gates actual application.
+    if rc.local_hops_delta {
+        actor_options.local_hops_delta = generate_local_hops_delta();
+    }
+    let (mut actor, transport_tx) = rns_transport::actor::TransportActor::new_with_options(
+        4096,
+        rns_transport::constants::HASHLIST_MAXSIZE,
+        rc.inbound_queue_lengths,
+        actor_options,
+    );
+    let inbound_queues = actor.inbound_queues();
     let persistence_trigger = actor.persistence_trigger();
     let path_recovery = actor.path_recovery_handle();
     let link_endpoint_dispatch = actor.link_endpoint_dispatch_handle();
     let announce_dispatch = actor.announce_dispatch_handle();
-    actor.is_foreground = is_foreground.clone();
-    actor.initialize_storage(paths.storage_dir.clone());
-    // Python 1.3.8 Transport.py:234-238: non-transport nodes get a fresh
-    // per-boot wire-facing transport identity unless static_transport_identity
-    // is set. Pre-seed the actor's hash so runtime-side wire consumers
-    // (discovery announcer, blackhole publisher/subscriber) share the value.
-    actor.static_transport_identity = rc.static_transport_identity;
-    // Python 1.3.8 Transport.py:240: one random 2..=7 delta per boot;
-    // should_apply_delta gates actual application.
-    if rc.local_hops_delta {
-        actor.local_hops_delta = generate_local_hops_delta();
-    }
-    let ephemeral_transport_identity =
-        uses_ephemeral_transport_identity(&rc).then(rns_identity::identity::Identity::new);
-    if let Some(ephemeral) = &ephemeral_transport_identity {
-        actor.ephemeral_identity_hash = Some(ephemeral.hash);
-    }
 
     let transport_completion = Arc::new(TransportCompletion::default());
     let id_gen = Arc::new(AtomicU64::new(1));
@@ -3074,29 +3862,24 @@ pub async fn init_with_policy(
     // Persistent transport identity (Python 1.3.8 Transport._identity /
     // internal_identity()): the actor keeps it for RPC-key parity and swaps
     // in the ephemeral hash itself when the policy applies.
-    let transport_identity_path = paths.storage_dir.join("transport_identity");
-    let transport_identity = match rns_identity::identity::Identity::from_file(
-        &transport_identity_path,
-    ) {
-        Ok(id) => id,
-        Err(_) => {
-            let id = rns_identity::identity::Identity::new();
-            if let Err(e) = id.to_file(&transport_identity_path) {
-                tracing::warn!(path = %transport_identity_path.display(), error = %e,
-                    "failed to persist transport identity — path request identity will change on restart");
-            }
-            id
-        }
-    };
+    let transport_identity =
+        load_or_create_transport_identity(&paths.storage_dir.join("transport_identity"));
     let _ = transport_tx.try_send(TransportMessage::SetTransportIdentity {
         identity_hash: transport_identity.hash,
     });
     let _ = transport_tx.try_send(TransportMessage::SetBlackholeSources {
         sources: rc.blackhole_sources.clone(),
     });
+    let _ = transport_tx.try_send(TransportMessage::SetStampPolicy {
+        policy: rc.stamps.clone(),
+    });
+    crate::destination_stamper::configure(rc.stamps.clone(), Some(paths.storage_dir.clone()));
+    let _ = transport_tx.try_send(TransportMessage::SetFilterPolicy {
+        policy: rc.filter.clone(),
+    });
 
     // Python defaults the local shared-instance RPC key to a hash of the
-    // PERSISTENT transport identity (internal_identity(), Reticulum.py:352),
+    // PERSISTENT transport identity (internal_identity(), Reticulum.py),
     // so RPC auth stays stable across the per-boot ephemeral rotation.
     if rc.rpc_key.is_none()
         && let Some(private_key) = transport_identity.get_private_key()
@@ -3136,7 +3919,14 @@ pub async fn init_with_policy(
         }
     });
     let mut shared_instance_status = None;
+    let interface_manager = Arc::new(OnceLock::new());
+    let mut storage = TransportStorageStart {
+        transport_tx: &transport_tx,
+        storage_dir: &paths.storage_dir,
+        started: false,
+    };
     let configured_policy = matches!(policy, InstancePolicy::Configured);
+    let mut would_own_shared_instance = false;
     let instance_mode = if matches!(
         policy,
         InstancePolicy::SharedOwner
@@ -3158,6 +3948,7 @@ pub async fn init_with_policy(
                     shutdown.clone(),
                 )
                 .await?;
+                storage.start(StorageRole::SharedInstanceClient).await;
                 let mode = adopt_shared_instance_client(
                     client,
                     &transport_tx,
@@ -3175,33 +3966,25 @@ pub async fn init_with_policy(
                 return Ok(mode);
             }
             let control = BoundControlListener::bind(&rc, &socket_base).await?;
-            let mut server = if rc.shared_instance_type == SharedInstanceType::Tcp {
-                rns_interface::tcp::spawn_tcp_server(
-                    rns_interface::tcp::TcpServerConfig::new(
-                        "SharedInstanceServer",
-                        "127.0.0.1",
-                        rc.shared_instance_port,
-                    ),
-                    next_id(&id_gen),
-                    id_gen.clone(),
-                    transport_tx.clone(),
-                    handle_tx.clone(),
-                )
-                .await
+            let socket_path = if rc.shared_instance_type == SharedInstanceType::Tcp {
+                rns_interface::local::tcp_socket_path(rc.shared_instance_port)
             } else {
-                rns_interface::local::spawn_local_server(
-                    rns_interface::local::LocalServerConfig {
-                        socket_path: shared_unix_socket_path(&rc.instance_name, &socket_base),
-                        name: "SharedInstanceServer".to_string(),
-                    },
-                    next_id(&id_gen),
-                    id_gen.clone(),
-                    transport_tx.clone(),
-                    handle_tx.clone(),
-                )
-                .await
-            }
+                shared_unix_socket_path(&rc.instance_name, &socket_base)
+            };
+            let mut server = rns_interface::local::spawn_local_server(
+                rns_interface::local::LocalServerConfig {
+                    socket_path,
+                    name: "SharedInstanceServer".to_string(),
+                    force_bitrate: rc.force_shared_instance_bitrate,
+                },
+                next_id(&id_gen),
+                id_gen.clone(),
+                transport_tx.clone(),
+                handle_tx.clone(),
+            )
+            .await
             .map_err(|_| SharedInstanceError::PacketBindFailed)?;
+            storage.start(StorageRole::Owner).await;
             apply_forced_shared_instance_bitrate(&mut server, rc.force_shared_instance_bitrate);
             register_interface_handle_with_role_and_spawn_permit(
                 &transport_tx,
@@ -3217,11 +4000,10 @@ pub async fn init_with_policy(
             shutdown_coordinator.install_owned_control_task(tokio::spawn(
                 control.run(
                     rpc_key,
-                    crate::rpc_server::RpcBackend::new(
-                        transport_tx.clone(),
-                        Some(InterfaceIfacStats(interface_controls.clone())),
-                    )
-                    .with_transport(transport_stats.clone()),
+                    crate::rpc_server::RpcBackend::new(transport_tx.clone())
+                        .with_transport(transport_stats.clone())
+                        .with_inbound_queues(inbound_queues.clone())
+                        .with_interface_manager(interface_manager.clone()),
                     shutdown.clone(),
                 ),
             ));
@@ -3242,9 +4024,12 @@ pub async fn init_with_policy(
             let live_server_detected = detect_shared_tcp_server(rc.shared_instance_port).await;
 
             if live_server_detected {
-                let client_config = shared_tcp_client_config(rc.shared_instance_port);
+                let client_config = shared_tcp_client_config(
+                    rc.shared_instance_port,
+                    rc.force_shared_instance_bitrate,
+                );
                 let client_id = next_id(&id_gen);
-                match rns_interface::tcp::spawn_tcp_client(
+                match rns_interface::local::spawn_local_client(
                     client_config,
                     client_id,
                     transport_tx.clone(),
@@ -3252,6 +4037,7 @@ pub async fn init_with_policy(
                 .await
                 {
                     Ok(client_handle) => {
+                        storage.start(StorageRole::SharedInstanceClient).await;
                         adopt_shared_instance_client(
                             client_handle,
                             &transport_tx,
@@ -3263,18 +4049,21 @@ pub async fn init_with_policy(
                         )
                         .await?
                     }
-                    Err(_) => InstanceMode::Standalone,
+                    Err(error) => shared_instance_unreachable(&error),
                 }
-            } else if options.require_shared_instance {
+            } else if options.require_shared_instance
+                && shared_tcp_port_is_free(rc.shared_instance_port)
+            {
+                would_own_shared_instance = true;
                 InstanceMode::Standalone
             } else {
-                let server_config = rns_interface::tcp::TcpServerConfig::new(
-                    "SharedInstanceServer",
-                    "127.0.0.1",
-                    rc.shared_instance_port,
-                );
+                let server_config = rns_interface::local::LocalServerConfig {
+                    socket_path: rns_interface::local::tcp_socket_path(rc.shared_instance_port),
+                    name: "SharedInstanceServer".to_string(),
+                    force_bitrate: rc.force_shared_instance_bitrate,
+                };
                 let server_id = next_id(&id_gen);
-                match rns_interface::tcp::spawn_tcp_server(
+                match rns_interface::local::spawn_local_server(
                     server_config,
                     server_id,
                     id_gen.clone(),
@@ -3284,6 +4073,9 @@ pub async fn init_with_policy(
                 .await
                 {
                     Ok(server_handle) => {
+                        if !options.require_shared_instance {
+                            storage.start(StorageRole::Owner).await;
+                        }
                         let mut server_handle = server_handle;
                         apply_forced_shared_instance_bitrate(
                             &mut server_handle,
@@ -3309,11 +4101,14 @@ pub async fn init_with_policy(
                             }
                         }
                     }
-                    Err(_) => {
+                    Err(bind_error) => {
                         if detect_shared_tcp_server(rc.shared_instance_port).await {
-                            let client_config = shared_tcp_client_config(rc.shared_instance_port);
+                            let client_config = shared_tcp_client_config(
+                                rc.shared_instance_port,
+                                rc.force_shared_instance_bitrate,
+                            );
                             let client_id = next_id(&id_gen);
-                            match rns_interface::tcp::spawn_tcp_client(
+                            match rns_interface::local::spawn_local_client(
                                 client_config,
                                 client_id,
                                 transport_tx.clone(),
@@ -3321,6 +4116,7 @@ pub async fn init_with_policy(
                             .await
                             {
                                 Ok(client_handle) => {
+                                    storage.start(StorageRole::SharedInstanceClient).await;
                                     adopt_shared_instance_client(
                                         client_handle,
                                         &transport_tx,
@@ -3332,10 +4128,10 @@ pub async fn init_with_policy(
                                     )
                                     .await?
                                 }
-                                Err(_) => InstanceMode::Standalone,
+                                Err(error) => shared_instance_unreachable(&error),
                             }
                         } else {
-                            InstanceMode::Standalone
+                            shared_instance_unreachable(&bind_error)
                         }
                     }
                 }
@@ -3354,7 +4150,7 @@ pub async fn init_with_policy(
                 if is_abstract || std::path::Path::new(&socket_path).exists() {
                     match tokio::net::UnixStream::connect(&socket_path).await {
                         Ok(_) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 "existing shared instance detected on {}",
                                 socket_path_display(&socket_path)
                             );
@@ -3377,6 +4173,7 @@ pub async fn init_with_policy(
                 let client_config = rns_interface::local::LocalClientConfig {
                     socket_path,
                     name: "SharedInstanceClient".to_string(),
+                    force_bitrate: rc.force_shared_instance_bitrate,
                 };
                 let client_id = next_id(&id_gen);
                 match rns_interface::local::spawn_local_client(
@@ -3387,6 +4184,7 @@ pub async fn init_with_policy(
                 .await
                 {
                     Ok(client_handle) => {
+                        storage.start(StorageRole::SharedInstanceClient).await;
                         adopt_shared_instance_client(
                             client_handle,
                             &transport_tx,
@@ -3398,14 +4196,17 @@ pub async fn init_with_policy(
                         )
                         .await?
                     }
-                    Err(_) => InstanceMode::Standalone,
+                    Err(error) => shared_instance_unreachable(&error),
                 }
             } else if options.require_shared_instance {
+                // No bind probe: a Unix socket nobody answers on can be claimed.
+                would_own_shared_instance = true;
                 InstanceMode::Standalone
             } else {
                 let server_config = rns_interface::local::LocalServerConfig {
                     socket_path: socket_path.clone(),
                     name: "SharedInstanceServer".to_string(),
+                    force_bitrate: rc.force_shared_instance_bitrate,
                 };
                 match rns_interface::local::spawn_local_server(
                     server_config,
@@ -3417,6 +4218,9 @@ pub async fn init_with_policy(
                 .await
                 {
                     Ok(server_handle) => {
+                        if !options.require_shared_instance {
+                            storage.start(StorageRole::Owner).await;
+                        }
                         let mut server_handle = server_handle;
                         apply_forced_shared_instance_bitrate(
                             &mut server_handle,
@@ -3446,6 +4250,7 @@ pub async fn init_with_policy(
                         let client_config = rns_interface::local::LocalClientConfig {
                             socket_path,
                             name: "SharedInstanceClient".to_string(),
+                            force_bitrate: rc.force_shared_instance_bitrate,
                         };
                         let client_id = next_id(&id_gen);
                         match rns_interface::local::spawn_local_client(
@@ -3456,6 +4261,7 @@ pub async fn init_with_policy(
                         .await
                         {
                             Ok(client_handle) => {
+                                storage.start(StorageRole::SharedInstanceClient).await;
                                 adopt_shared_instance_client(
                                     client_handle,
                                     &transport_tx,
@@ -3467,7 +4273,7 @@ pub async fn init_with_policy(
                                 )
                                 .await?
                             }
-                            Err(_) => InstanceMode::Standalone,
+                            Err(error) => shared_instance_unreachable(&error),
                         }
                     }
                 }
@@ -3486,10 +4292,18 @@ pub async fn init_with_policy(
         .into());
     }
 
-    if options.require_shared_instance && instance_mode != InstanceMode::Client {
+    // Reticulum.py: only becoming the shared instance fails the requirement.
+    if options.require_shared_instance
+        && (would_own_shared_instance || instance_mode == InstanceMode::Shared)
+    {
+        tracing::debug!(
+            "Existing shared instance required, but this instance started as shared instance. Aborting startup."
+        );
         shutdown_coordinator.start_and_wait().await;
         return Err(ReticulumError::RequiredSharedInstanceUnavailable.into());
     }
+    // A standalone instance, and one whose shared socket could not be used, owns its directory.
+    storage.start(StorageRole::Owner).await;
 
     if instance_mode == InstanceMode::Client {
         if rc.enable_transport
@@ -3500,7 +4314,7 @@ pub async fn init_with_policy(
             || rc.publish_blackhole
             || !rc.blackhole_sources.is_empty()
         {
-            tracing::info!(
+            tracing::debug!(
                 "shared-instance client mode suppresses local transport, management and discovery features"
             );
         }
@@ -3511,6 +4325,12 @@ pub async fn init_with_policy(
         rc.autoconnect_discovered_interfaces = 0;
         rc.publish_blackhole = false;
         rc.blackhole_sources.clear();
+        if let Some(rpc_key) = rc.rpc_key.clone() {
+            shutdown_coordinator.install_exit_unwants(SharedRpcTarget {
+                endpoint: rc.shared_rpc_endpoint(&socket_base),
+                rpc_key,
+            });
+        }
     }
 
     // Rebroadcast / path forwarding / reverse-path proof routing requires
@@ -3521,7 +4341,24 @@ pub async fn init_with_policy(
         tracing::info!("transport node mode enabled");
     }
 
-    let mut interfaces = match synthesize_interfaces(&config, rc.panic_on_interface_error) {
+    if instance_mode != InstanceMode::Client {
+        for (name, section) in config.subsections("interfaces") {
+            if let Err(e) = interface_factory::validate_stamp_costs(name, section) {
+                shutdown_coordinator.start_and_wait().await;
+                return Err(ReticulumError::Interface(format!(
+                    "failed to synthesize interface {name}: {e}"
+                ))
+                .into());
+            }
+        }
+    }
+    let mut startup_interface_failures = Vec::new();
+    let mut interfaces = match synthesize_interfaces(
+        &config,
+        options
+            .keep_starting_after_interface_failure
+            .then_some(&mut startup_interface_failures),
+    ) {
         Ok(interfaces) => interfaces,
         Err(e) => {
             shutdown_coordinator.start_and_wait().await;
@@ -3529,7 +4366,7 @@ pub async fn init_with_policy(
         }
     };
     if !interfaces.is_empty() {
-        tracing::info!("synthesized {} interfaces from config", interfaces.len());
+        tracing::debug!("synthesized {} interfaces from config", interfaces.len());
     }
     for iface_config in &mut interfaces {
         apply_discovery_mode_autocorrect(&config, iface_config);
@@ -3537,11 +4374,17 @@ pub async fn init_with_policy(
     let interfaces = interfaces;
 
     let discovery_runtime = Arc::new(DiscoveryRuntime::default());
+    discovery_runtime.announcer_configured.store(
+        config
+            .subsections("interfaces")
+            .iter()
+            .any(|(_, section)| section.get_bool("discoverable") == Some(true)),
+        Ordering::Release,
+    );
     if let Ok(store) = DiscoveryStore::open(&paths.storage_dir) {
         *discovery_runtime.store.lock().await = Some(Arc::new(store));
     }
     let mut startup_rnode_runtimes = Vec::new();
-    let mut startup_interface_failures = Vec::new();
     #[cfg(feature = "ble")]
     let deferred_android_ble_rnodes = collect_deferred_android_ble_rnodes(
         &interfaces,
@@ -3550,181 +4393,184 @@ pub async fn init_with_policy(
 
     // Client mode leaves hardware to the Shared sibling.
     if instance_mode != InstanceMode::Client {
-        let tunnel_identity =
-            rns_interface::traits::TunnelIdentity(wire_transport_identity.clone());
-        for iface_config in &interfaces {
-            #[cfg(feature = "ble")]
-            if should_defer_android_ble_rnode(iface_config, cfg!(target_os = "android")) {
-                tracing::info!(
-                    interface = %interface_config_name(iface_config),
-                    "deferring configured BLE RNode to Android native GATT owner"
-                );
-                continue;
+        let starter = InterfaceStarter {
+            config: &config,
+            rc: &rc,
+            transport_tx: &transport_tx,
+            id_gen: &id_gen,
+            handle_tx: &handle_tx,
+            socket_base: &socket_base,
+            storage_dir: &paths.storage_dir,
+            is_foreground: &is_foreground,
+            rnode_startup_options,
+            tunnel_identity: rns_interface::traits::TunnelIdentity(wire_transport_identity.clone()),
+            interface_controls: &interface_controls,
+            interface_registry: &interface_registry,
+            shutdown: &shutdown,
+            shutdown_coordinator: &shutdown_coordinator,
+        };
+        // Upstream starts one interface at a time (Reticulum.py); an embedder
+        // may have them all start together.
+        let together = if options.start_interfaces_concurrently {
+            interfaces.len().max(1)
+        } else {
+            1
+        };
+        for batch in interfaces.chunks(together) {
+            let mut prepared = Vec::with_capacity(batch.len());
+            let mut permits = Vec::with_capacity(batch.len());
+            let mut abort = None;
+            for iface_config in batch {
+                #[cfg(feature = "ble")]
+                if should_defer_android_ble_rnode(iface_config, cfg!(target_os = "android")) {
+                    tracing::info!(
+                        interface = %interface_config_name(iface_config),
+                        "deferring configured BLE RNode to Android native GATT owner"
+                    );
+                    continue;
+                }
+                match starter.prepare(iface_config) {
+                    Ok((start, spawn_permit)) => {
+                        prepared.push(start);
+                        permits.push(spawn_permit);
+                    }
+                    // Interfaces ahead of this one still start and report first.
+                    Err(reason) => {
+                        abort = Some(reason);
+                        break;
+                    }
+                }
             }
-            let spawn_permit = match interface_registry.acquire_spawn_permit() {
-                Ok(permit) => permit,
-                Err(_) => {
+            let outcomes = join_in_order(
+                prepared
+                    .iter()
+                    .zip(permits)
+                    .map(|(start, spawn_permit)| starter.start_and_register(start, spawn_permit)),
+            )
+            .await;
+            for (start, outcome) in prepared.iter().zip(outcomes) {
+                let iface_config = start.iface_config;
+                match outcome {
+                    InterfaceStartOutcome::Interrupted => {
+                        shutdown_coordinator.start_and_wait().await;
+                        return Err(ReticulumError::Interface(
+                            "runtime shutdown during interface initialization".to_string(),
+                        )
+                        .into());
+                    }
+                    InterfaceStartOutcome::Registered {
+                        registered_ids,
+                        rnode_runtime,
+                        discovery_online,
+                        discovery_addresses,
+                    } => {
+                        startup_rnode_runtimes.extend(rnode_runtime);
+                        if let Some((host, port)) = configured_client_target(iface_config) {
+                            for &registered_id in &registered_ids {
+                                record_client_target(
+                                    &interface_controls,
+                                    registered_id,
+                                    &host,
+                                    port,
+                                );
+                            }
+                        }
+                        // Python announces an I2P interface itself, never its
+                        // peers (Discovery.py); without a server the
+                        // first peer stands in.
+                        let announced = match iface_config {
+                            interface_factory::InterfaceConfig::I2P(_) => {
+                                &registered_ids[..registered_ids.len().min(1)]
+                            }
+                            _ => &registered_ids[..],
+                        };
+                        for &registered_id in announced {
+                            if let Some(ref cfg) = start.discovery_config {
+                                discovery_runtime.local_interfaces.lock().await.push(
+                                    LocalDiscoveryInterface {
+                                        id: registered_id,
+                                        config: cfg.clone(),
+                                        online: discovery_online.get(&registered_id).cloned(),
+                                        reachable_on: discovery_addresses
+                                            .get(&registered_id)
+                                            .cloned(),
+                                        location_cmd: interface_section(&config, iface_config)
+                                            .and_then(|section| section.get("location_cmd"))
+                                            .map(ToString::to_string),
+                                    },
+                                );
+                            }
+                            // Python never detaches an I2PInterface
+                            // (Reticulum.py).
+                            if start.bootstrap_only
+                                && !matches!(
+                                    iface_config,
+                                    interface_factory::InterfaceConfig::I2P(_)
+                                )
+                            {
+                                discovery_runtime
+                                    .bootstrap_interfaces
+                                    .lock()
+                                    .await
+                                    .push(registered_id);
+                            }
+                        }
+                        if start.bootstrap_only {
+                            if matches!(iface_config, interface_factory::InterfaceConfig::I2P(_)) {
+                                discovery_runtime
+                                    .i2p_bootstrap
+                                    .store(true, Ordering::Release);
+                            } else {
+                                discovery_runtime.bootstrap_configs.lock().await.push(
+                                    BootstrapConfig {
+                                        config: iface_config.clone(),
+                                        post_init: clone_interface_post_init(&start.post_init),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    InterfaceStartOutcome::RegistrationFailed(error)
+                        if rc.panic_on_interface_error =>
+                    {
+                        shutdown_coordinator.start_and_wait().await;
+                        return Err(ReticulumError::Interface(error.to_string()).into());
+                    }
+                    InterfaceStartOutcome::RegistrationFailed(error) => {
+                        startup_interface_failures.push((
+                            interface_config_name(iface_config).to_string(),
+                            error.to_string(),
+                        ));
+                        tracing::warn!("failed to register interface: {error}");
+                    }
+                    InterfaceStartOutcome::StartFailed(e)
+                        if options.keep_starting_after_interface_failure =>
+                    {
+                        tracing::warn!("failed to start interface: {e}");
+                        startup_interface_failures
+                            .push((interface_config_name(iface_config).to_string(), e));
+                    }
+                    // Upstream panics when a constructor raises, e.g. on an occupied port.
+                    InterfaceStartOutcome::StartFailed(e) => {
+                        shutdown_coordinator.start_and_wait().await;
+                        return Err(ReticulumError::Interface(e).into());
+                    }
+                }
+            }
+            match abort {
+                None => {}
+                Some(InterfaceStartupAbort::ShuttingDown) => {
                     shutdown_coordinator.wait().await;
                     return Err(ReticulumError::Interface(
                         "runtime shutdown during interface initialization".to_string(),
                     )
                     .into());
                 }
-            };
-            let iface_id = next_id(&id_gen);
-            let mut post_init = match get_post_init_for_config(&config, iface_config) {
-                Ok(post_init) => post_init,
-                Err(error) => {
-                    let message = error.to_string();
-                    if rc.panic_on_interface_error {
-                        return Err(ReticulumError::Interface(message).into());
-                    }
-                    startup_interface_failures
-                        .push((interface_config_name(iface_config).to_string(), message));
-                    continue;
+                Some(InterfaceStartupAbort::Failed(error)) => {
+                    shutdown_coordinator.start_and_wait().await;
+                    return Err(error.into());
                 }
-            };
-            finalize_post_init(&mut post_init, &rc);
-            if let Err(error) =
-                interface_factory::validate_config_capacity(iface_config, &post_init)
-            {
-                let message = error.to_string();
-                if rc.panic_on_interface_error {
-                    return Err(ReticulumError::Interface(message).into());
-                }
-                startup_interface_failures
-                    .push((interface_config_name(iface_config).to_string(), message));
-                continue;
-            }
-
-            let discovery_config = discovery_config_for_interface(
-                &config,
-                iface_config,
-                &post_init,
-                rc.enable_transport,
-            );
-            let bootstrap_only = interface_bootstrap_only(&config, iface_config);
-            let ifac_key = derive_ifac_key_from_post_init(&post_init);
-
-            match spawn_interface_with_rnode_startup_options(
-                iface_config,
-                iface_id,
-                transport_tx.clone(),
-                id_gen.clone(),
-                handle_tx.clone(),
-                &socket_base,
-                &paths.storage_dir,
-                &rc.ingress_overrides,
-                is_foreground.clone(),
-                rnode_startup_options,
-                &tunnel_identity,
-            )
-            .await
-            {
-                Ok(iface_handles) => {
-                    let pending_rnode =
-                        pending_configured_rnode_runtime(iface_config, &iface_handles);
-                    let discovery_online: HashMap<_, _> = iface_handles
-                        .iter()
-                        .map(|owned| (owned.interface.id, owned.interface.online.clone()))
-                        .collect();
-                    let discovery_addresses: HashMap<_, _> = iface_handles
-                        .iter()
-                        .filter_map(|owned| {
-                            Some((owned.interface.id, owned.discovery_address.clone()?))
-                        })
-                        .collect();
-                    match register_interfaces_with_post_init_batch(
-                        &transport_tx,
-                        iface_handles,
-                        &post_init,
-                        ifac_key,
-                        &interface_controls,
-                        &interface_registry,
-                        interface_kind_for_config(iface_config),
-                        Some(spawn_permit),
-                    )
-                    .await
-                    {
-                        Ok(registered_ids) => {
-                            if let Some(runtime) =
-                                pending_rnode.and_then(|pending| pending.commit(&registered_ids))
-                            {
-                                startup_rnode_runtimes.push(runtime);
-                            }
-                            if let Some((host, port)) = configured_client_target(iface_config) {
-                                for &registered_id in &registered_ids {
-                                    record_client_target(
-                                        &interface_controls,
-                                        registered_id,
-                                        &host,
-                                        port,
-                                    );
-                                }
-                            }
-                            // Python announces an I2P interface itself, never its
-                            // peers (Discovery.py:112); without a server the
-                            // first peer stands in.
-                            let announced = match iface_config {
-                                interface_factory::InterfaceConfig::I2P(_) => {
-                                    &registered_ids[..registered_ids.len().min(1)]
-                                }
-                                _ => &registered_ids[..],
-                            };
-                            for &registered_id in announced {
-                                if let Some(ref cfg) = discovery_config {
-                                    discovery_runtime.local_interfaces.lock().await.push(
-                                        LocalDiscoveryInterface {
-                                            id: registered_id,
-                                            config: cfg.clone(),
-                                            online: discovery_online.get(&registered_id).cloned(),
-                                            reachable_on: discovery_addresses
-                                                .get(&registered_id)
-                                                .cloned(),
-                                        },
-                                    );
-                                }
-                                // Python never detaches an I2PInterface
-                                // (Reticulum.py:809).
-                                if bootstrap_only
-                                    && !matches!(
-                                        iface_config,
-                                        interface_factory::InterfaceConfig::I2P(_)
-                                    )
-                                {
-                                    discovery_runtime
-                                        .bootstrap_interfaces
-                                        .lock()
-                                        .await
-                                        .push(registered_id);
-                                }
-                            }
-                        }
-                        Err(error) if rc.panic_on_interface_error => {
-                            shutdown_coordinator.start_and_wait().await;
-                            return Err(ReticulumError::Interface(error.to_string()).into());
-                        }
-                        Err(error) => {
-                            startup_interface_failures.push((
-                                interface_config_name(iface_config).to_string(),
-                                error.to_string(),
-                            ));
-                            tracing::warn!("failed to register interface: {error}");
-                        }
-                    }
-                }
-                Err(e) => {
-                    if rc.panic_on_interface_error {
-                        drop(spawn_permit);
-                        shutdown_coordinator.start_and_wait().await;
-                        return Err(ReticulumError::Interface(e).into());
-                    } else {
-                        drop(spawn_permit);
-                        startup_interface_failures
-                            .push((interface_config_name(iface_config).to_string(), e.clone()));
-                        tracing::warn!("failed to spawn interface: {}", e);
-                    }
-                }
+                Some(InterfaceStartupAbort::Unwound(error)) => return Err(error.into()),
             }
         }
     }
@@ -3764,10 +4610,16 @@ pub async fn init_with_policy(
         )
         .into());
     }
+    let _ = interface_manager.set(handle.clone());
 
+    let mut management_announces = Vec::new();
+    let mut blackhole_announce = None;
     if instance_mode != InstanceMode::Client && rc.publish_blackhole {
         match start_blackhole_publisher(&handle).await {
-            Ok(dest) => tracing::info!(dest = %hex::encode(dest), "blackhole publisher started"),
+            Ok((dest, announce)) => {
+                blackhole_announce = Some(announce);
+                rns_transport::notice!(dest = %hex::encode(dest), "blackhole publisher started")
+            }
             Err(e) => tracing::warn!("failed to start blackhole publisher: {}", e),
         }
     }
@@ -3789,11 +4641,10 @@ pub async fn init_with_policy(
         && configured_policy
         && let Some(rpc_key) = rc.rpc_key.clone()
     {
-        let rpc_backend = crate::rpc_server::RpcBackend::new(
-            transport_tx.clone(),
-            Some(InterfaceIfacStats(interface_controls.clone())),
-        )
-        .with_transport(transport_stats.clone());
+        let rpc_backend = crate::rpc_server::RpcBackend::new(transport_tx.clone())
+            .with_transport(transport_stats.clone())
+            .with_inbound_queues(inbound_queues.clone())
+            .with_interface_manager(interface_manager.clone());
         let rpc_shutdown = shutdown.clone();
         if rc.shared_instance_type == SharedInstanceType::Unix {
             let rpc_socket = shared_unix_rpc_socket_path(&rc.instance_name, &socket_base);
@@ -3842,18 +4693,19 @@ pub async fn init_with_policy(
         }
 
         // Python serves remote management on Transport.identity
-        // (Transport.py:367-368), the hash `rnstatus -R` and `rnpath -R` take.
+        // (Transport.py), the hash `rnstatus -R` and `rnpath -R` take.
         match crate::remote_management::start_remote_management_with_stats(
             transport_tx.clone(),
             &handle.transport_identity,
             allowed,
-            Some(InterfaceIfacStats(interface_controls.clone())),
             transport_stats.clone(),
+            Some(inbound_queues.clone()),
         )
         .await
         {
-            Ok(dest) => {
-                tracing::info!(
+            Ok((dest, announce)) => {
+                management_announces.push(announce);
+                rns_transport::notice!(
                     dest = %hex::encode(dest),
                     transport_identity = %hex::encode(handle.transport_identity.hash),
                     "remote management started"
@@ -3865,37 +4717,44 @@ pub async fn init_with_policy(
         }
     }
 
-    // `respond_to_probes = Yes` registers `rnstransport.probe` (PROVE_ALL).
-    if instance_mode != InstanceMode::Client && rc.respond_to_probes {
-        let probe_path = paths.storage_dir.join("probe_identity");
-        let probe_identity = match rns_identity::identity::Identity::from_file(&probe_path) {
-            Ok(id) => id,
-            Err(_) => {
-                let id = rns_identity::identity::Identity::new();
-                if let Err(e) = id.to_file(&probe_path) {
-                    tracing::warn!(path = %probe_path.display(), error = %e,
-                        "failed to persist probe identity — destination hash will change on restart");
-                }
-                id
-            }
-        };
-        match crate::probe::spawn_probe_responder(
+    management_announces.extend(blackhole_announce);
+    if instance_mode != InstanceMode::Client
+        && let Some(network_identity) = handle.network_identity.as_ref()
+    {
+        management_announces.extend(start_network_destinations(&transport_tx, network_identity));
+    }
+
+    // Transport.py: only a transport instance has a probe destination,
+    // and it is built on Transport.identity.
+    if instance_mode != InstanceMode::Client && rc.enable_transport && rc.respond_to_probes {
+        match crate::probe::spawn_announced_probe_responder(
             transport_tx.clone(),
-            probe_identity,
+            (*handle.transport_identity).clone(),
             crate::probe::default_probe_app_name(),
         )
         .await
         {
-            Ok(dest) => {
+            Ok((dest, announce)) => {
+                management_announces.push(announce);
                 if let Some(transport_stats) = &transport_stats {
                     transport_stats.set_probe_responder(dest);
                 }
-                tracing::info!(dest = %hex::encode(dest), "probe responder started");
+                rns_transport::notice!(
+                    dest = %hex::encode(dest),
+                    "Transport Instance will respond to probe requests"
+                );
             }
             Err(e) => {
                 tracing::warn!("failed to start probe responder: {}", e);
             }
         }
+    }
+
+    if !management_announces.is_empty() {
+        tokio::spawn(run_management_announcer(
+            management_announces,
+            shutdown.clone(),
+        ));
     }
 
     let _ = INSTANCE.set(handle.clone());
@@ -3926,8 +4785,11 @@ async fn run_accepted_child_registration_pump(
         };
         let (role, ingress_overrides, ifac_key, ifac_size) =
             child_registration_from_parent(&interface_controls, sub_handle.parent_id);
-        if role == rns_transport::messages::InterfaceRole::LocalClient {
-            apply_forced_shared_instance_bitrate(&mut sub_handle, forced_shared_bitrate);
+        // LocalInterface.py: a spawned client copies the bitrate, not the MTU.
+        if role == rns_transport::messages::InterfaceRole::LocalClient
+            && let Some(bitrate) = forced_shared_bitrate.filter(|bitrate| *bitrate > 0)
+        {
+            sub_handle.bitrate = bitrate;
         }
         // The coordinator retains and joins this pump before waiting producer
         // permits, so accepted children do not need a separate spawn permit.
@@ -4004,7 +4866,9 @@ fn child_registration_from_parent(
 fn discovered_backbone_client_mode(
     config: &ReticulumConfig,
 ) -> rns_interface::traits::InterfaceMode {
-    if config.enable_transport {
+    if let Some(mode) = config.autoconnect_interface_mode {
+        mode
+    } else if config.enable_transport {
         rns_interface::traits::InterfaceMode::Gateway
     } else {
         rns_interface::traits::InterfaceMode::Full
@@ -4040,6 +4904,227 @@ fn collect_deferred_android_ble_rnodes(
         .collect()
 }
 
+/// An interface's own id, then one for each further interface it starts with
+/// (I2P peers, RNodeMulti subinterfaces): taken before the start, so ids
+/// follow config order however long each start takes.
+fn reserve_interface_ids(
+    config: &interface_factory::InterfaceConfig,
+    id_gen: &Arc<AtomicU64>,
+) -> (u64, Vec<u64>) {
+    let further = match config {
+        interface_factory::InterfaceConfig::I2P(c) => {
+            (usize::from(c.connectable) + c.peers.len()).saturating_sub(1)
+        }
+        #[cfg(feature = "serial")]
+        interface_factory::InterfaceConfig::RNodeMulti(c) => c.subinterfaces.len(),
+        _ => 0,
+    };
+    let id = next_id(id_gen);
+    (id, (0..further).map(|_| next_id(id_gen)).collect())
+}
+
+/// Drive every future on this task at once; outputs keep the input order.
+async fn join_in_order<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, output) in futures.iter_mut().zip(&mut outputs) {
+            if output.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => *output = Some(value),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
+/// What starting one configured interface needs from `init`.
+struct InterfaceStarter<'a> {
+    config: &'a Config,
+    rc: &'a ReticulumConfig,
+    transport_tx: &'a mpsc::Sender<TransportMessage>,
+    id_gen: &'a Arc<AtomicU64>,
+    handle_tx: &'a mpsc::Sender<rns_interface::traits::InterfaceHandle>,
+    socket_base: &'a Path,
+    storage_dir: &'a Path,
+    is_foreground: &'a Arc<AtomicBool>,
+    rnode_startup_options: rns_interface::rnode::RNodeStartupOptions,
+    tunnel_identity: rns_interface::traits::TunnelIdentity,
+    interface_controls: &'a InterfaceControlMap,
+    interface_registry: &'a InterfaceRegistry,
+    shutdown: &'a ShutdownSignal,
+    shutdown_coordinator: &'a RuntimeShutdownCoordinator,
+}
+
+/// A configured interface with its ids taken and its settings validated.
+struct PreparedInterfaceStart<'a> {
+    iface_config: &'a interface_factory::InterfaceConfig,
+    id: u64,
+    further_ids: Vec<u64>,
+    post_init: interface_factory::InterfacePostInit,
+    ifac_key: Option<IfacKey>,
+    discovery_config: Option<DiscoveryInterfaceConfig>,
+    bootstrap_only: bool,
+}
+
+/// Why start-up stops before an interface starts.
+enum InterfaceStartupAbort {
+    /// The registry is closed: a shutdown is already running.
+    ShuttingDown,
+    /// The interface's settings are refused; start-up shuts down and fails.
+    Failed(ReticulumError),
+    /// Returned without waiting for the shutdown the init guard starts.
+    Unwound(ReticulumError),
+}
+
+enum InterfaceStartOutcome {
+    /// Shutdown arrived while a client waited for its first connect.
+    Interrupted,
+    StartFailed(String),
+    RegistrationFailed(InterfaceRegistrationError),
+    Registered {
+        registered_ids: Vec<u64>,
+        rnode_runtime: Option<StartupRNodeRuntime>,
+        discovery_online: HashMap<u64, Arc<AtomicBool>>,
+        discovery_addresses: HashMap<u64, watch::Receiver<Option<String>>>,
+    },
+}
+
+impl<'a> InterfaceStarter<'a> {
+    fn prepare(
+        &self,
+        iface_config: &'a interface_factory::InterfaceConfig,
+    ) -> Result<(PreparedInterfaceStart<'a>, InterfaceSpawnPermit), InterfaceStartupAbort> {
+        let spawn_permit = self
+            .interface_registry
+            .acquire_spawn_permit()
+            .map_err(|_| InterfaceStartupAbort::ShuttingDown)?;
+        let (id, further_ids) = reserve_interface_ids(iface_config, self.id_gen);
+        let refused = |error: interface_factory::InterfaceFactoryError| {
+            InterfaceStartupAbort::Failed(ReticulumError::Interface(error.to_string()))
+        };
+        let mut post_init = get_post_init_for_config(self.config, iface_config).map_err(refused)?;
+        finalize_post_init(&mut post_init, self.rc);
+        interface_factory::validate_config_capacity(iface_config, &post_init).map_err(refused)?;
+        let discovery_config = discovery_config_for_interface(
+            self.config,
+            iface_config,
+            &post_init,
+            self.rc.enable_transport,
+            &self.rc.stamps,
+        )
+        .map_err(|error| InterfaceStartupAbort::Unwound(ReticulumError::Config(error)))?;
+        let prepared = PreparedInterfaceStart {
+            iface_config,
+            id,
+            further_ids,
+            ifac_key: derive_ifac_key_from_post_init(&post_init),
+            post_init,
+            discovery_config,
+            bootstrap_only: interface_bootstrap_only(self.config, iface_config),
+        };
+        Ok((prepared, spawn_permit))
+    }
+
+    /// Start the interface and register it as soon as it has started, so no
+    /// interface waits on another between the two.
+    async fn start_and_register(
+        &self,
+        start: &PreparedInterfaceStart<'_>,
+        spawn_permit: InterfaceSpawnPermit,
+    ) -> InterfaceStartOutcome {
+        let iface_config = start.iface_config;
+        let spawning = spawn_interface_with_rnode_startup_options(
+            iface_config,
+            start.id,
+            &start.further_ids,
+            self.transport_tx.clone(),
+            self.id_gen.clone(),
+            self.handle_tx.clone(),
+            self.socket_base,
+            self.storage_dir,
+            self.is_foreground.clone(),
+            self.rnode_startup_options,
+            &self.tunnel_identity,
+        );
+        let spawned = tokio::select! {
+            biased;
+            _ = self.shutdown.wait(), if spawn_awaits_first_connect(iface_config) => None,
+            spawned = spawning => Some(spawned),
+        };
+        let mut iface_handles = match spawned {
+            None => return InterfaceStartOutcome::Interrupted,
+            Some(Err(error)) => return InterfaceStartOutcome::StartFailed(error),
+            Some(Ok(iface_handles)) => iface_handles,
+        };
+        apply_configured_bitrate_mtu(iface_config, &start.post_init, &mut iface_handles);
+        let pending_rnode = pending_configured_rnode_runtime(iface_config, &iface_handles);
+        let hardware_failures: Vec<_> = iface_handles
+            .iter()
+            .filter_map(|owned| owned.hardware_failures.clone())
+            .collect();
+        let discovery_online: HashMap<_, _> = iface_handles
+            .iter()
+            .map(|owned| (owned.interface.id, owned.interface.online.clone()))
+            .collect();
+        let discovery_addresses: HashMap<_, _> = iface_handles
+            .iter()
+            .filter_map(|owned| Some((owned.interface.id, owned.discovery_address.clone()?)))
+            .collect();
+        match register_interfaces_with_post_init_batch(
+            self.transport_tx,
+            iface_handles,
+            &start.post_init,
+            start.ifac_key.clone(),
+            self.interface_controls,
+            self.interface_registry,
+            interface_kind_for_config(iface_config),
+            Some(spawn_permit),
+        )
+        .await
+        {
+            Ok(registered_ids) => {
+                if self.rc.panic_on_interface_error {
+                    for failures in hardware_failures {
+                        spawn_interface_panic_monitor(
+                            interface_config_name(iface_config).to_string(),
+                            failures,
+                            self.shutdown_coordinator,
+                        );
+                    }
+                }
+                InterfaceStartOutcome::Registered {
+                    rnode_runtime: pending_rnode
+                        .and_then(|pending| pending.commit(&registered_ids)),
+                    registered_ids,
+                    discovery_online,
+                    discovery_addresses,
+                }
+            }
+            Err(error) => InterfaceStartOutcome::RegistrationFailed(error),
+        }
+    }
+}
+
+/// TCP and Backbone clients spawn nothing before their first connect returns,
+/// so a shutdown may drop the spawn while it waits (up to 5 s).
+fn spawn_awaits_first_connect(config: &interface_factory::InterfaceConfig) -> bool {
+    match config {
+        interface_factory::InterfaceConfig::TcpClient(_) => true,
+        interface_factory::InterfaceConfig::Backbone(c) => c.target_host.is_some(),
+        _ => false,
+    }
+}
+
 fn interface_kind_for_config(config: &interface_factory::InterfaceConfig) -> InterfaceKind {
     match config {
         #[cfg(any(feature = "serial", feature = "rnode-tcp", target_os = "android"))]
@@ -4068,11 +5153,103 @@ fn interface_kind_for_config(config: &interface_factory::InterfaceConfig) -> Int
 struct OwnedInterfaceHandle {
     interface: rns_interface::traits::InterfaceHandle,
     driver: Option<rns_interface::rnode::RNodeDriverHandle>,
-    /// An I2P peer that Python's `I2PInterface` creates for a configured peer,
-    /// with the `[reticulum]` ingress settings it takes.
-    configured_peer: Option<rns_transport::ingress::IngressOverrides>,
     /// The address a discoverable interface learns at runtime (I2P b32).
     discovery_address: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    hardware_failures: Option<InterfaceFailureWatch>,
+}
+
+/// A driver's failures Python answers with `RNS.panic()` when
+/// `panic_on_interface_error` is set.
+#[derive(Clone)]
+enum InterfaceFailureWatch {
+    #[cfg(any(feature = "serial", feature = "rnode-tcp", target_os = "android"))]
+    RNode(rns_interface::rnode::RNodeDriverSubscription),
+    #[cfg(feature = "serial")]
+    RNodeMulti(rns_interface::rnode_multi::RNodeMultiFailures),
+    /// TCP or Backbone client teardown (TCPInterface.py).
+    ClientTeardown(rns_interface::tcp::ClientTeardown),
+    /// Serial, KISS or AX.25 KISS runtime port error (SerialInterface.py).
+    #[cfg(feature = "serial")]
+    Serial(rns_interface::serial::SerialFailures),
+}
+
+impl InterfaceFailureWatch {
+    /// True at the first failure, false if the driver ends without one.
+    async fn failed(&mut self) -> bool {
+        match self {
+            #[cfg(any(feature = "serial", feature = "rnode-tcp", target_os = "android"))]
+            Self::RNode(state) => loop {
+                if state.snapshot().hardware_failure_total > 0 {
+                    return true;
+                }
+                if state.changed().await.is_none() {
+                    return false;
+                }
+            },
+            #[cfg(feature = "serial")]
+            Self::RNodeMulti(failures) => loop {
+                if failures.total() > 0 {
+                    return true;
+                }
+                if failures.changed().await.is_none() {
+                    return false;
+                }
+            },
+            Self::ClientTeardown(teardown) => teardown.torn_down().await,
+            #[cfg(feature = "serial")]
+            Self::Serial(failures) => loop {
+                if failures.total() > 0 {
+                    return true;
+                }
+                if failures.changed().await.is_none() {
+                    return false;
+                }
+            },
+        }
+    }
+}
+
+fn client_with_teardown(
+    spawned: rns_interface::tcp::SpawnedClientInterface,
+) -> Vec<OwnedInterfaceHandle> {
+    vec![OwnedInterfaceHandle {
+        hardware_failures: Some(InterfaceFailureWatch::ClientTeardown(spawned.teardown)),
+        ..spawned.interface.into()
+    }]
+}
+
+#[cfg(feature = "serial")]
+fn serial_with_failures(
+    spawned: rns_interface::serial::SpawnedSerialInterface,
+) -> Vec<OwnedInterfaceHandle> {
+    vec![OwnedInterfaceHandle {
+        hardware_failures: Some(InterfaceFailureWatch::Serial(spawned.failures)),
+        ..spawned.interface.into()
+    }]
+}
+
+fn spawn_interface_panic_monitor(
+    name: String,
+    mut failures: InterfaceFailureWatch,
+    coordinator: &RuntimeShutdownCoordinator,
+) {
+    let shutdown = coordinator.inner.shutdown.clone();
+    let interface_panic = coordinator.inner.interface_panic.clone();
+    tokio::spawn(async move {
+        let failed = tokio::select! {
+            biased;
+            _ = shutdown.wait() => false,
+            failed = failures.failed() => failed,
+        };
+        if failed {
+            tracing::error!(
+                interface = %name,
+                "interface failed and panic_on_interface_error is set, shutting down"
+            );
+            let _ = interface_panic.set(name);
+            shutdown.trigger();
+        }
+    });
 }
 
 /// Startup-only observation captured before ownership moves into the
@@ -4154,8 +5331,8 @@ impl From<rns_interface::traits::InterfaceHandle> for OwnedInterfaceHandle {
         Self {
             interface,
             driver: None,
-            configured_peer: None,
             discovery_address: None,
+            hardware_failures: None,
         }
     }
 }
@@ -4165,8 +5342,8 @@ impl From<rns_interface::rnode::SpawnedRNodeInterface> for OwnedInterfaceHandle 
         Self {
             interface: spawned.interface,
             driver: Some(spawned.driver),
-            configured_peer: None,
             discovery_address: None,
+            hardware_failures: None,
         }
     }
 }
@@ -4181,6 +5358,12 @@ fn apply_forced_shared_instance_bitrate(
     handle.bitrate = bitrate;
     handle.mtu =
         rns_interface::traits::optimise_mtu(bitrate).unwrap_or(rns_wire::constants::MTU as u32);
+    // HDLC.py ReceiveBuffer and Transport.py bound frames by the optimised HW_MTU.
+    handle.packet_capacity = rns_transport::messages::InterfacePacketCapacity::new(
+        handle.mtu,
+        handle.mtu,
+        handle.packet_capacity.link_mtu_upgrade,
+    );
 }
 
 /// Register a freshly connected shared-instance client (TCP or local socket)
@@ -4213,7 +5396,8 @@ async fn adopt_shared_instance_client(
             role: rns_transport::messages::InterfaceRole::SharedInstancePeer,
             ingress_overrides: rns_transport::ingress::IngressOverrides::default(),
             ifac_key: None,
-            ifac_size: 0,
+            // LocalInterface.py bounds frames at HW_MTU + DEFAULT_IFAC_SIZE.
+            ifac_size: rns_interface::tcp::DEFAULT_IFAC_SIZE,
             kind: InterfaceKind::Standard,
             multipoint: false,
         },
@@ -4622,7 +5806,7 @@ async fn register_owned_interface_handle_with_role_and_overrides(
 
 #[allow(clippy::too_many_arguments)]
 async fn prepare_interface_with_role_and_overrides(
-    owned: OwnedInterfaceHandle,
+    mut owned: OwnedInterfaceHandle,
     role: rns_transport::messages::InterfaceRole,
     ingress_overrides: rns_transport::ingress::IngressOverrides,
     ifac_key: Option<IfacKey>,
@@ -4632,6 +5816,16 @@ async fn prepare_interface_with_role_and_overrides(
     kind: InterfaceKind,
     multipoint: bool,
 ) -> Result<PreparedInterfaceRegistration, InterfaceRegistrationError> {
+    let inherited = owned.interface.parent_id.and_then(|parent| {
+        interface_controls
+            .lock()
+            .expect("interface_controls mutex poisoned")
+            .get(&parent)
+            .and_then(|parent| parent.spawn.clone())
+    });
+    if let Some(parent) = &inherited {
+        parent.apply(&mut owned.interface);
+    }
     let ingress = match ingress_for_role(role, &ingress_overrides) {
         Ok(ingress) => ingress,
         Err(error) => {
@@ -4697,6 +5891,8 @@ async fn prepare_interface_with_role_and_overrides(
         }
     };
     let registry_owner = registration.owner();
+    let child_stamp_costs;
+    let child_ifac_netname;
     {
         let mut controls = interface_controls
             .lock()
@@ -4707,6 +5903,13 @@ async fn prepare_interface_with_role_and_overrides(
             .and(handle.parent_id)
             .and_then(|parent| controls.get(&parent))
             .and_then(|parent| parent.ifac_netname.clone());
+        let (destination_cost, pr_cost) = handle
+            .parent_id
+            .and_then(|parent| controls.get(&parent))
+            .map(|parent| (parent.destination_cost, parent.pr_cost))
+            .unwrap_or_default();
+        child_stamp_costs = (destination_cost, pr_cost);
+        child_ifac_netname = ifac_netname.clone();
         controls.insert(
             id,
             InterfaceControlMetadata {
@@ -4718,48 +5921,49 @@ async fn prepare_interface_with_role_and_overrides(
                 ifac_size,
                 ifac_netname,
                 client_target: None,
-                autoconnect_source: None,
+                destination_cost,
+                pr_cost,
+                spawn: None,
             },
         );
     }
-    let entry = rns_transport::messages::InterfaceEntry {
-        owner: handle.owner.clone(),
-        packet_capacity: handle.packet_capacity,
-        name: handle.name.clone(),
-        mode: convert_mode(handle.mode),
-        role,
-        parent_id: handle.parent_id,
-        direction: rns_transport::constants::InterfaceDirection {
+    let mut entry = rns_transport::messages::InterfaceEntry::new(
+        handle.name.clone(),
+        convert_mode(handle.mode),
+        rns_transport::constants::InterfaceDirection {
             inbound: handle.direction.inbound,
             outbound: handle.direction.outbound,
         },
-        bitrate: handle.bitrate,
-        mtu: handle.mtu,
-        tx: handle.tx,
-        ifac_key,
-        ifac_size,
-        announce_cap: ANNOUNCE_CAP,
-        announce_allowed_at: 0.0,
-        announce_rate_target: None,
-        announce_rate_grace: None,
-        announce_rate_penalty: None,
-        online: Some(online.clone()),
-        rxb: handle.rxb,
-        txb: handle.txb,
-        inspection: handle.inspection,
-        tx_drops: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tx_dropped_bytes: 0,
-        protocol_violations: 0,
-        ifac_violations: 0,
-        packet_filter_hits: 0,
-        ingress,
-        announce_queue: Vec::new(),
-        multipoint,
-        // Interface.py class defaults; Python spawned sub-interfaces do not
-        // inherit recursive_prs/announces_from_internal (TCPInterface.py:579+).
-        recursive_prs: false,
-        announces_from_internal: true,
-    };
+        handle.bitrate,
+        handle.mtu,
+        handle.tx,
+    );
+    entry.owner = handle.owner.clone();
+    entry.packet_capacity = handle.packet_capacity;
+    entry.role = role;
+    entry.parent_id = handle.parent_id;
+    entry.accepted = handle.parent_id.is_some();
+    entry.ifac_key = ifac_key;
+    entry.ifac_size = ifac_size;
+    entry.ifac_netname = child_ifac_netname;
+    entry.online = Some(online.clone());
+    entry.rxb = handle.rxb;
+    entry.txb = handle.txb;
+    entry.inspection = handle.inspection;
+    entry.ingress = ingress;
+    entry.multipoint = multipoint;
+    if let Some(parent) = inherited.as_ref() {
+        entry.announce_cap = parent.announce_cap;
+        entry.announce_rate_target = parent.announce_rate_target;
+        entry.announce_rate_grace = parent.announce_rate_grace;
+        entry.announce_rate_penalty = parent.announce_rate_penalty;
+        entry.recursive_prs = parent.recursive_prs;
+        entry.announces_from_internal = parent.announces_from_internal;
+        entry.announces_to_internal = parent.announces_to_internal;
+        entry.gravity = parent.gravity;
+    }
+    entry.destination_cost = child_stamp_costs.0;
+    entry.pr_cost = child_stamp_costs.1;
     Ok(PreparedInterfaceRegistration {
         transport_owner: handle.owner.clone(),
         id,
@@ -4837,7 +6041,7 @@ async fn register_owned_interface_with_post_init(
         interface_registry.clone(),
         SingleRegistrationSpec::PostInit {
             owned,
-            post_init: clone_interface_post_init(post_init),
+            post_init: Box::new(clone_interface_post_init(post_init)),
             ifac_key,
             kind,
         },
@@ -4845,6 +6049,34 @@ async fn register_owned_interface_with_post_init(
     )
     .await
     .map(|_| ())
+}
+
+/// Python's configured `bitrate`, which counts from `MINIMUM_BITRATE` (Reticulum.py).
+fn configured_bitrate(post_init: &interface_factory::InterfacePostInit) -> Option<u64> {
+    post_init
+        .bitrate
+        .filter(|bitrate| *bitrate >= MINIMUM_BITRATE)
+}
+
+/// Python's post-init `optimise_mtu` after a configured bitrate (Reticulum.py),
+/// for the interface classes with `AUTOCONFIGURE_MTU`.
+fn apply_configured_bitrate_mtu(
+    iface_config: &interface_factory::InterfaceConfig,
+    post_init: &interface_factory::InterfacePostInit,
+    handles: &mut [OwnedInterfaceHandle],
+) {
+    let autoconfigures = match iface_config {
+        interface_factory::InterfaceConfig::TcpClient(c) => c.fixed_mtu.is_none(),
+        interface_factory::InterfaceConfig::TcpServer(_)
+        | interface_factory::InterfaceConfig::Backbone(_) => true,
+        _ => false,
+    };
+    let Some(bitrate) = configured_bitrate(post_init).filter(|_| autoconfigures) else {
+        return;
+    };
+    for owned in handles {
+        rns_interface::traits::apply_autoconfigured_mtu(&mut owned.interface, bitrate);
+    }
 }
 
 fn clone_interface_post_init(
@@ -4862,14 +6094,20 @@ fn clone_interface_post_init(
         ifac_size: post_init.ifac_size,
         default_ifac_size: post_init.default_ifac_size,
         ingress_control: post_init.ingress_control,
+        announce_ingress_exempt: post_init.announce_ingress_exempt,
         ingress_overrides: post_init.ingress_overrides.clone(),
         recursive_prs: post_init.recursive_prs,
         announces_from_internal: post_init.announces_from_internal,
+        announces_to_internal: post_init.announces_to_internal,
+        gravity: post_init.gravity,
+        destination_cost: post_init.destination_cost,
+        pr_cost: post_init.pr_cost,
+        autoconnect_source: post_init.autoconnect_source.clone(),
     }
 }
 
 /// Python's I2P key file for an interface: the old name when that file
-/// exists, else one bound to the transport identity (I2PInterface.py:229-238).
+/// exists, else one bound to the transport identity (I2PInterface.py).
 fn i2p_key_path(storage_dir: &Path, name: &str, transport_identity_hash: &[u8; 16]) -> PathBuf {
     let dir = storage_dir.join("i2p");
     let name_hash = rns_crypto::sha::sha256(name.as_bytes());
@@ -4888,31 +6126,6 @@ fn i2p_key_path(storage_dir: &Path, name: &str, transport_identity_hash: &[u8; 1
     ))
 }
 
-/// Python's configured I2P peers take IFAC from their interface and every
-/// other default (I2PInterface.py:359-381), the `[reticulum]` ingress settings
-/// included (Interface.py:140-150).
-fn configured_peer_post_init(
-    post_init: &interface_factory::InterfacePostInit,
-    ingress_overrides: &rns_transport::ingress::IngressOverrides,
-) -> interface_factory::InterfacePostInit {
-    interface_factory::InterfacePostInit {
-        outgoing: true,
-        bitrate: None,
-        announce_cap: None,
-        announce_rate_target: None,
-        announce_rate_grace: None,
-        announce_rate_penalty: None,
-        ifac_network_name: post_init.ifac_network_name.clone(),
-        ifac_passphrase: post_init.ifac_passphrase.clone(),
-        ifac_size: post_init.ifac_size,
-        default_ifac_size: post_init.default_ifac_size,
-        ingress_control: true,
-        ingress_overrides: ingress_overrides.clone(),
-        recursive_prs: false,
-        announces_from_internal: true,
-    }
-}
-
 async fn prepare_interface_with_post_init(
     owned: OwnedInterfaceHandle,
     post_init: &interface_factory::InterfacePostInit,
@@ -4921,15 +6134,7 @@ async fn prepare_interface_with_post_init(
     interface_registry: &InterfaceRegistry,
     kind: InterfaceKind,
 ) -> Result<PreparedInterfaceRegistration, InterfaceRegistrationError> {
-    let peer_post_init;
-    let post_init = match &owned.configured_peer {
-        Some(ingress_overrides) => {
-            peer_post_init = configured_peer_post_init(post_init, ingress_overrides);
-            &peer_post_init
-        }
-        None => post_init,
-    };
-    let ingress = if post_init.ingress_overrides.is_empty() {
+    let mut ingress = if post_init.ingress_overrides.is_empty() {
         rns_transport::ingress::IngressController::new()
     } else {
         match rns_transport::ingress::IngressController::try_with_overrides(
@@ -4942,6 +6147,10 @@ async fn prepare_interface_with_post_init(
             }
         }
     };
+    // RNodeMulti subinterfaces receive the traffic and keep the base limiter.
+    if post_init.announce_ingress_exempt && owned.interface.parent_id.is_none() {
+        ingress.exempt_announce_limit();
+    }
     if ifac_key.is_some()
         && !(1..=64).contains(&post_init.ifac_size.unwrap_or(post_init.default_ifac_size))
     {
@@ -4968,10 +6177,21 @@ async fn prepare_interface_with_post_init(
         interface, driver, ..
     } = owned;
     let handle = interface;
-    // Outbound = physical capability AND `outgoing` config flag.
+    // Outbound = physical capability AND `outgoing` config flag. An
+    // RNodeMulti section's `outgoing` applies to its parent only.
+    let rnode_multi_child = {
+        #[cfg(feature = "serial")]
+        {
+            kind == InterfaceKind::RNodeMulti && handle.parent_id.is_some()
+        }
+        #[cfg(not(feature = "serial"))]
+        {
+            false
+        }
+    };
     let direction = rns_transport::constants::InterfaceDirection {
         inbound: handle.direction.inbound,
-        outbound: handle.direction.outbound && post_init.outgoing,
+        outbound: handle.direction.outbound && (post_init.outgoing || rnode_multi_child),
     };
     let name = handle.name.clone();
     let id = handle.id;
@@ -5011,6 +6231,10 @@ async fn prepare_interface_with_post_init(
         }
     };
     let registry_owner = registration.owner();
+    let bitrate = configured_bitrate(post_init).unwrap_or(handle.bitrate);
+    let announce_cap = post_init.announce_cap.unwrap_or(ANNOUNCE_CAP);
+    let announce_rate_target = post_init.announce_rate_target.map(|v| v as f64);
+    let announce_rate_penalty = post_init.announce_rate_penalty.map(|v| v as f64);
     interface_controls
         .lock()
         .expect("interface_controls mutex poisoned")
@@ -5025,42 +6249,55 @@ async fn prepare_interface_with_post_init(
                 ifac_key: ifac_key.clone(),
                 ifac_size: post_init.ifac_size.unwrap_or(post_init.default_ifac_size),
                 client_target: None,
-                autoconnect_source: None,
+                destination_cost: post_init.destination_cost,
+                pr_cost: post_init.pr_cost,
+                spawn: Some(SpawnInheritance {
+                    mode: handle.mode,
+                    outgoing: post_init.outgoing,
+                    bitrate,
+                    mtu: handle.mtu,
+                    packet_capacity: handle.packet_capacity,
+                    announce_cap,
+                    announce_rate_target,
+                    announce_rate_grace: post_init.announce_rate_grace,
+                    announce_rate_penalty,
+                    recursive_prs: post_init.recursive_prs,
+                    announces_from_internal: post_init.announces_from_internal,
+                    announces_to_internal: post_init.announces_to_internal,
+                    gravity: post_init.gravity.unwrap_or(0),
+                }),
             },
         );
-    let entry = rns_transport::messages::InterfaceEntry {
-        owner: handle.owner.clone(),
-        packet_capacity: handle.packet_capacity,
-        name: handle.name.clone(),
-        mode: convert_mode(handle.mode),
-        role: rns_transport::messages::InterfaceRole::Normal,
-        parent_id: handle.parent_id,
+    let mut entry = rns_transport::messages::InterfaceEntry::new(
+        handle.name.clone(),
+        convert_mode(handle.mode),
         direction,
-        bitrate: post_init.bitrate.unwrap_or(handle.bitrate),
-        mtu: handle.mtu,
-        tx: handle.tx,
-        ifac_key,
-        ifac_size: post_init.ifac_size.unwrap_or(post_init.default_ifac_size),
-        announce_cap: post_init.announce_cap.unwrap_or(ANNOUNCE_CAP),
-        announce_allowed_at: 0.0,
-        announce_rate_target: post_init.announce_rate_target.map(|v| v as f64),
-        announce_rate_grace: post_init.announce_rate_grace,
-        announce_rate_penalty: post_init.announce_rate_penalty.map(|v| v as f64),
-        online: Some(online.clone()),
-        rxb: handle.rxb,
-        txb: handle.txb,
-        inspection: handle.inspection,
-        tx_drops: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tx_dropped_bytes: 0,
-        protocol_violations: 0,
-        ifac_violations: 0,
-        packet_filter_hits: 0,
-        ingress,
-        announce_queue: Vec::new(),
-        multipoint: false,
-        recursive_prs: post_init.recursive_prs,
-        announces_from_internal: post_init.announces_from_internal,
-    };
+        bitrate,
+        handle.mtu,
+        handle.tx,
+    );
+    entry.owner = handle.owner.clone();
+    entry.packet_capacity = handle.packet_capacity;
+    entry.parent_id = handle.parent_id;
+    entry.ifac_netname = ifac_key.as_ref().and(post_init.ifac_network_name.clone());
+    entry.ifac_key = ifac_key;
+    entry.ifac_size = post_init.ifac_size.unwrap_or(post_init.default_ifac_size);
+    entry.autoconnect_source = post_init.autoconnect_source.clone();
+    entry.announce_cap = announce_cap;
+    entry.announce_rate_target = announce_rate_target;
+    entry.announce_rate_grace = post_init.announce_rate_grace;
+    entry.announce_rate_penalty = announce_rate_penalty;
+    entry.online = Some(online.clone());
+    entry.rxb = handle.rxb;
+    entry.txb = handle.txb;
+    entry.inspection = handle.inspection;
+    entry.ingress = ingress;
+    entry.recursive_prs = post_init.recursive_prs;
+    entry.announces_from_internal = post_init.announces_from_internal;
+    entry.announces_to_internal = post_init.announces_to_internal;
+    entry.gravity = post_init.gravity.unwrap_or(0);
+    entry.destination_cost = post_init.destination_cost;
+    entry.pr_cost = post_init.pr_cost;
     Ok(PreparedInterfaceRegistration {
         transport_owner: handle.owner.clone(),
         id,
@@ -5133,7 +6370,7 @@ enum SingleRegistrationSpec {
     },
     PostInit {
         owned: OwnedInterfaceHandle,
-        post_init: interface_factory::InterfacePostInit,
+        post_init: Box<interface_factory::InterfacePostInit>,
         ifac_key: Option<IfacKey>,
         kind: InterfaceKind,
     },
@@ -5811,8 +7048,8 @@ fn derive_ifac_key_from_post_init(
 
 #[derive(Clone, Default)]
 /// Optional IFAC settings for runtime-spawned TCP/Backbone interfaces.
-/// `ifac_size` is bytes (1..=64), default 16 when active. Empty name and
-/// passphrase disable IFAC. IFAC restricts interface access; it does not
+/// `ifac_size` is bytes (1..=64), default 16 when active. An empty or "None" name or
+/// passphrase is ignored, as in config files. IFAC restricts interface access; it does not
 /// provide application end-to-end encryption. `Debug` redacts the passphrase,
 /// but the owned `String` is not itself a zeroizing container.
 pub struct RuntimeInterfaceIfacConfig {
@@ -5864,8 +7101,8 @@ fn runtime_ifac_post_init(
         return Err(format!("Invalid IFAC size {size}; expected 1..=64 bytes"));
     }
 
-    let network_name = ifac.network_name.filter(|s| !s.is_empty());
-    let passphrase = ifac.passphrase.filter(|s| !s.is_empty());
+    let network_name = ifac.network_name.filter(|s| !s.is_empty() && s != "None");
+    let passphrase = ifac.passphrase.filter(|s| !s.is_empty() && s != "None");
     if network_name.is_none() && passphrase.is_none() {
         return Ok(None);
     }
@@ -5938,6 +7175,9 @@ fn finalize_post_init(
 ) {
     apply_default_announce_rate(post_init, config);
     apply_reticulum_ingress_defaults(post_init, config);
+    if post_init.gravity.is_none() {
+        post_init.gravity = Some(config.default_gravity.unwrap_or(0));
+    }
 }
 
 fn interface_config_name(iface_config: &interface_factory::InterfaceConfig) -> &str {
@@ -6000,7 +7240,7 @@ fn interface_config_mode_mut(
     }
 }
 
-/// Python Reticulum.py:841-848: a `discoverable` interface must run in
+/// Python Reticulum.py: a `discoverable` interface must run in
 /// Gateway, Internal, or Access Point mode for discovery to be useful, so
 /// other modes are auto-corrected (AP for RNode radios, Gateway otherwise)
 /// with a notice.
@@ -6057,7 +7297,7 @@ fn apply_discovery_mode_autocorrect(
     } else {
         InterfaceMode::Gateway
     };
-    tracing::warn!(
+    rns_transport::notice!(
         interface = %name,
         mode = ?*mode,
         "discovery enabled without gateway or AP mode — auto-configured; \
@@ -6079,22 +7319,43 @@ fn discovery_config_for_interface(
     iface_config: &interface_factory::InterfaceConfig,
     post_init: &interface_factory::InterfacePostInit,
     transport_enabled: bool,
-) -> Option<DiscoveryInterfaceConfig> {
-    let section = interface_section(config, iface_config)?;
-    if !section.get_bool("discoverable").unwrap_or(false) {
-        return None;
+    stamps: &rns_transport::stamps::StampPolicy,
+) -> Result<Option<DiscoveryInterfaceConfig>, ConfigError> {
+    let Some(section) = interface_section(config, iface_config) else {
+        return Ok(None);
+    };
+    let iface_name = interface_config_name(iface_config);
+    // Upstream parses these only for a discoverable interface, and a bad value
+    // stops startup (Reticulum.py).
+    let key_error = |key: &str, what: &str| {
+        invalid_config_value(&format!("interfaces.{iface_name}"), key, what)
+    };
+    let bool_key = |key: &str| config_bool(&format!("interfaces.{iface_name}"), section, key);
+    let float_key = |key: &str| config_float(&format!("interfaces.{iface_name}"), section, key);
+    let uint_key = |key: &str| {
+        section
+            .has(key)
+            .then(|| {
+                section
+                    .get_uint(key)
+                    .ok_or_else(|| key_error(key, "value is not an integer"))
+            })
+            .transpose()
+    };
+    if bool_key("discoverable")? != Some(true) {
+        return Ok(None);
     }
 
-    let name = section
-        .get("discovery_name")
-        .unwrap_or_else(|| interface_config_name(iface_config))
-        .to_string();
+    let name = section.get("discovery_name").map(sanitize_discovery_value);
 
     let (interface_type, reachable_on, port, frequency, bandwidth, spreading_factor, coding_rate) =
         match iface_config {
             interface_factory::InterfaceConfig::TcpServer(c) => (
                 "TCPServerInterface",
-                Some(server_reachable_on(section, iface_config)?),
+                match server_reachable_on(section, iface_config) {
+                    Some(reachable_on) => Some(reachable_on),
+                    None => return Ok(None),
+                },
                 Some(c.listen_port),
                 None,
                 None,
@@ -6102,18 +7363,21 @@ fn discovery_config_for_interface(
                 None,
             ),
             // Python announces a KISS-framed TCP client as a KISS interface
-            // (Discovery.py:230-234).
+            // (Discovery.py).
             interface_factory::InterfaceConfig::TcpClient(c) if c.kiss_framing => {
                 ("KISSInterface", None, None, None, None, None, None)
             }
             // A target host makes a BackboneClientInterface, which Python never
-            // announces (Reticulum.py:1120-1122, BackboneInterface.py:154).
+            // announces (Reticulum.py, BackboneInterface.py).
             interface_factory::InterfaceConfig::Backbone(c) if c.target_host.is_some() => {
-                return None;
+                return Ok(None);
             }
             interface_factory::InterfaceConfig::Backbone(c) => (
                 "BackboneInterface",
-                Some(server_reachable_on(section, iface_config)?),
+                match server_reachable_on(section, iface_config) {
+                    Some(reachable_on) => Some(reachable_on),
+                    None => return Ok(None),
+                },
                 Some(c.port),
                 None,
                 None,
@@ -6121,14 +7385,14 @@ fn discovery_config_for_interface(
                 None,
             ),
             // The server announces its own b32 once SAM assigns it
-            // (Discovery.py:215-216).
+            // (Discovery.py).
             interface_factory::InterfaceConfig::I2P(_) => {
                 ("I2PInterface", None, None, None, None, None, None)
             }
             #[cfg(any(feature = "serial", feature = "rnode-tcp", target_os = "android"))]
             interface_factory::InterfaceConfig::RNode(c) => (
                 "RNodeInterface",
-                configured_reachable_on(section),
+                None,
                 None,
                 Some(c.frequency as u64),
                 Some(c.bandwidth as u64),
@@ -6138,60 +7402,59 @@ fn discovery_config_for_interface(
             #[cfg(feature = "ble")]
             interface_factory::InterfaceConfig::BleRNode(c) => (
                 "RNodeInterface",
-                configured_reachable_on(section),
+                None,
                 None,
                 Some(c.frequency as u64),
                 Some(c.bandwidth as u64),
                 Some(c.spreading_factor),
                 Some(c.coding_rate),
             ),
-            #[cfg(feature = "serial")]
-            interface_factory::InterfaceConfig::KissSerial(_c) => (
-                "KISSInterface",
-                configured_reachable_on(section),
-                None,
-                section.get_uint("discovery_frequency"),
-                section.get_uint("discovery_bandwidth"),
-                section
-                    .get_uint("discovery_spreading_factor")
-                    .map(|v| v.min(u8::MAX as u64) as u8),
-                section
-                    .get_uint("discovery_coding_rate")
-                    .map(|v| v.min(u8::MAX as u64) as u8),
-            ),
-            #[cfg(feature = "serial")]
-            interface_factory::InterfaceConfig::AX25KISS(_c) => (
-                "KISSInterface",
-                configured_reachable_on(section),
-                None,
-                section.get_uint("discovery_frequency"),
-                section.get_uint("discovery_bandwidth"),
-                section
-                    .get_uint("discovery_spreading_factor")
-                    .map(|v| v.min(u8::MAX as u64) as u8),
-                section
-                    .get_uint("discovery_coding_rate")
-                    .map(|v| v.min(u8::MAX as u64) as u8),
-            ),
-            _ => return None,
+            _ => return Ok(None),
         };
 
-    let publish_ifac = section
-        .get_bool("discovery_publish_ifac")
-        .or_else(|| section.get_bool("publish_ifac"))
+    let publish_ifac = bool_key("discovery_publish_ifac")?
+        .or(bool_key("publish_ifac")?)
         .unwrap_or(false);
+    let modulation = if section.has("discovery_modulation") {
+        let value = section
+            .get_int("discovery_modulation")
+            .ok_or_else(|| key_error("discovery_modulation", "value is not an integer"))?;
+        (interface_type == "KISSInterface")
+            .then_some(rns_transport::discovery::app_data::DiscoveryModulation::Int(value))
+    } else {
+        None
+    };
+    let operator_lxmf_address = section.get("discovery_lxmf_address").and_then(|hex| {
+        let address = (hex.len() == 32).then(|| hex_to_16(hex)).flatten();
+        if address.is_none() {
+            tracing::error!(interface = %iface_name, address = %hex, "invalid interface discovery LXMF address");
+        }
+        address
+    });
+    // Only KISS announces the discovery_* radio keys; RNode sends its own (Discovery.py).
+    let discovery_frequency = uint_key("discovery_frequency")?;
+    let discovery_bandwidth = uint_key("discovery_bandwidth")?;
+    let (frequency, bandwidth) = if interface_type == "KISSInterface" {
+        (discovery_frequency, discovery_bandwidth)
+    } else {
+        (frequency, bandwidth)
+    };
+    let latitude = float_key("discovery_latitude")?.or(float_key("latitude")?);
+    let longitude = float_key("discovery_longitude")?.or(float_key("longitude")?);
+    let height = float_key("discovery_height")?.or(float_key("height")?);
+    let encrypt = bool_key("discovery_encrypt")?.unwrap_or(false);
+    let announce_interval_secs = discovery_announce_interval_secs(section, &key_error)?;
+    let stamp_value = discovery_stamp_value(&float_key)?;
 
-    Some(DiscoveryInterfaceConfig {
+    Ok(Some(DiscoveryInterfaceConfig {
         interface_type: interface_type.to_string(),
         discoverable: true,
         name,
         transport_enabled,
-        announce_interval_secs: discovery_announce_interval_secs(section),
-        stamp_value: section
-            .get_uint("discovery_stamp_value")
-            .or_else(|| section.get_uint("stamp_value"))
-            .map(|v| v.min(u8::MAX as u64) as u8)
-            .unwrap_or(rns_transport::discovery::DEFAULT_STAMP_VALUE),
+        announce_interval_secs,
+        stamp_value,
+        dst_cost: Some(stamps.interface_destination_cost(post_init.destination_cost)),
+        pr_cost: Some(stamps.interface_pr_cost(post_init.pr_cost)),
         reachable_on,
         port,
         ifac_netname: publish_ifac
@@ -6200,43 +7463,66 @@ fn discovery_config_for_interface(
         ifac_netkey: publish_ifac
             .then(|| post_init.ifac_passphrase.as_deref().cloned())
             .flatten(),
-        frequency: section.get_uint("discovery_frequency").or(frequency),
-        bandwidth: section.get_uint("discovery_bandwidth").or(bandwidth),
-        spreading_factor: section
-            .get_uint("discovery_spreading_factor")
-            .map(|v| v.min(u8::MAX as u64) as u8)
-            .or(spreading_factor),
-        coding_rate: section
-            .get_uint("discovery_coding_rate")
-            .map(|v| v.min(u8::MAX as u64) as u8)
-            .or(coding_rate),
-        modulation: section.get("discovery_modulation").map(ToString::to_string),
-        channel: section
-            .get_uint("discovery_channel")
-            .map(|v| v.min(u16::MAX as u64) as u16),
-        latitude: section
-            .get_float("discovery_latitude")
-            .or_else(|| section.get_float("latitude")),
-        longitude: section
-            .get_float("discovery_longitude")
-            .or_else(|| section.get_float("longitude")),
-        height: section
-            .get_float("discovery_height")
-            .or_else(|| section.get_float("height")),
-        encrypt: section.get_bool("discovery_encrypt").unwrap_or(false),
+        frequency,
+        bandwidth,
+        spreading_factor,
+        coding_rate,
+        modulation,
+        channel: None,
+        operator_lxmf_address,
+        latitude,
+        longitude,
+        height,
+        encrypt,
         signed: false,
-    })
+    }))
 }
 
+/// Upstream's announcer `sanitize`: drop CR and LF, then strip (Discovery.py).
+fn sanitize_discovery_value(value: &str) -> String {
+    value.replace(['\n', '\r'], "").trim().to_string()
+}
+
+fn hex_to_16(hex: &str) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Python reads `discovery_stamp_value` with `as_float` and generates at 16
+/// when it is unset or 0 (Reticulum.py, Discovery.py).
+fn discovery_stamp_value(
+    float_key: &dyn Fn(&str) -> Result<Option<f64>, ConfigError>,
+) -> Result<f64, ConfigError> {
+    if let Some(value) = float_key("discovery_stamp_value")? {
+        return Ok(value);
+    }
+    let legacy = float_key("stamp_value")?;
+    if legacy.is_some() {
+        tracing::warn!("interface key stamp_value is deprecated, use discovery_stamp_value");
+    }
+    Ok(legacy.unwrap_or(0.0))
+}
+
+/// Upstream announces only an IP address or hostname and logs an error for
+/// anything else (Discovery.py).
 fn configured_reachable_on(section: &ConfigSection) -> Option<String> {
-    section
-        .get("reachable_on")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let reachable_on = sanitize_discovery_value(section.get("reachable_on")?);
+    if rns_transport::discovery::address::is_valid_address(&reachable_on) == Some(true) {
+        Some(reachable_on)
+    } else {
+        tracing::error!(
+            reachable_on = %reachable_on,
+            "the configured reachable_on is not a valid IP address or hostname, not announcing it for discovery"
+        );
+        None
+    }
 }
 
 /// Python announces a server only with a configured `reachable_on`, and logs
-/// an error at each announce it skips (Discovery.py:120, :186-188).
+/// an error at each announce it skips (Discovery.py).
 fn server_reachable_on(
     section: &ConfigSection,
     iface_config: &interface_factory::InterfaceConfig,
@@ -6251,15 +7537,25 @@ fn server_reachable_on(
     reachable_on
 }
 
-fn discovery_announce_interval_secs(section: &ConfigSection) -> u64 {
+fn discovery_announce_interval_secs(
+    section: &ConfigSection,
+    key_error: &dyn Fn(&str, &str) -> ConfigError,
+) -> Result<u64, ConfigError> {
     if let Some(seconds) = section.get_uint("discovery_announce_interval_secs") {
-        return seconds.max(1);
+        return Ok(seconds.max(1));
     }
-    section
-        .get_float("discovery_announce_interval")
-        .or_else(|| section.get_float("announce_interval"))
-        .map(|minutes| (minutes.max(0.0) * 60.0).round().max(1.0) as u64)
-        .unwrap_or(6 * 60 * 60)
+    if let Some(minutes) = section.get_float("discovery_announce_interval") {
+        return Ok((minutes.max(0.0) * 60.0).round().max(1.0) as u64);
+    }
+    // Upstream: whole minutes, at least five, six hours when unset (Reticulum.py).
+    match section.get("announce_interval") {
+        None => Ok(6 * 60 * 60),
+        Some(value) => value
+            .trim()
+            .parse::<i64>()
+            .map(|minutes| minutes.saturating_mul(60).max(5 * 60) as u64)
+            .map_err(|_| key_error("announce_interval", "value is not an integer")),
+    }
 }
 
 struct IdentityDiscoveryDecryptor {
@@ -6311,7 +7607,7 @@ async fn start_on_network_discovery(handle: ReticulumHandle) {
             };
             let subscription = handle
                 .subscribe_announces_with_capacity(
-                    Some(rns_transport::discovery::DISCOVERY_ASPECT_FILTER.to_string()),
+                    Some(rns_transport::discovery::constants::DISCOVERY_ASPECT_FILTER.to_string()),
                     false,
                     128,
                 )
@@ -6346,14 +7642,18 @@ async fn start_on_network_discovery(handle: ReticulumHandle) {
         }
     }
 
-    let locals = handle.discovery.local_interfaces.lock().await.clone();
-    if handle.instance_mode != InstanceMode::Client && !locals.is_empty() {
+    let announcing = handle
+        .discovery
+        .announcer_configured
+        .load(Ordering::Acquire)
+        || !handle.discovery.local_interfaces.lock().await.is_empty();
+    if handle.instance_mode != InstanceMode::Client && announcing {
         let mut started = handle.discovery.announcer_started.lock().await;
         if !*started {
             *started = true;
             drop(started);
             tokio::spawn(async move {
-                run_discovery_announcer(handle, stamper, locals).await;
+                run_discovery_announcer(handle, stamper).await;
             });
         }
     }
@@ -6395,16 +7695,14 @@ async fn run_discovery_subscription(
 async fn run_discovery_announcer(
     handle: ReticulumHandle,
     stamper: Arc<dyn DiscoveryStamper + Send + Sync>,
-    locals: Vec<LocalDiscoveryInterface>,
 ) {
-    run_discovery_publisher(&handle, stamper, locals).await;
+    run_discovery_publisher(&handle, stamper).await;
     *handle.discovery.announcer_started.lock().await = false;
 }
 
 async fn run_discovery_publisher(
     handle: &ReticulumHandle,
     stamper: Arc<dyn DiscoveryStamper + Send + Sync>,
-    locals: Vec<LocalDiscoveryInterface>,
 ) {
     use rns_transport::announce_dispatch::AnnounceDispatchResult;
     use rns_transport::discovery::announcer::PreparedAnnounce;
@@ -6417,7 +7715,7 @@ async fn run_discovery_publisher(
         _ = handle.shutdown.wait() => return,
         registration = handle.register_destination(
             (**announce_identity).clone(),
-            rns_transport::discovery::DISCOVERY_ASPECT_FILTER,
+            rns_transport::discovery::constants::DISCOVERY_ASPECT_FILTER,
             crate::destination_runtime::DestinationRuntimeOptions {
                 accepts_links: false,
                 ..Default::default()
@@ -6435,12 +7733,40 @@ async fn run_discovery_publisher(
         prepared: PreparedAnnounce,
         pending: Option<oneshot::Receiver<AnnounceDispatchResult>>,
         last_failure: Option<AnnounceDispatchResult>,
-        retry_at: std::time::Instant,
+        retry_at: tokio::time::Instant,
     }
     let mut publications: HashMap<u64, Publication> = HashMap::new();
-    let mut announcer = Announcer::new(stamper);
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    // A blocking thread owns the announcer while it generates stamps.
+    let announcer = Announcer::new(stamper);
+    let cancel_generation = CancelOnDrop(announcer.stamp_control().cancel.clone());
+    let mut announcer = Some(announcer);
+    let mut preparing: Option<tokio::task::JoinHandle<(Announcer, Vec<PreparedAnnounce>)>> = None;
+    let mut deferred_commits: Vec<(PreparedAnnounce, f64)> = Vec::new();
+    let mut discovery_destination = match rns_identity::destination::Destination::new(
+        Some(announce_identity),
+        rns_identity::destination::Direction::In,
+        rns_identity::destination::DestType::Single,
+        rns_transport::discovery::constants::DISCOVERY_ASPECT_FILTER,
+    ) {
+        Ok(destination) => destination,
+        Err(error) => {
+            tracing::warn!(%error, "failed to build discovery destination");
+            return;
+        }
+    };
+    crate::destination_stamper::load_stored_stamp(&mut discovery_destination, announce_identity);
+    let mut discovery_stamps = crate::destination_stamper::DestinationStamps::<()>::new();
     let mut registered: HashMap<u64, Option<String>> = HashMap::new();
-    let mut next_prepare = std::time::Instant::now();
+    // Python's last_discovery_announce and job sleep (Discovery.py).
+    let mut last_announce: HashMap<u64, tokio::time::Instant> = HashMap::new();
+    let mut next_prepare = tokio::time::Instant::now()
+        + Duration::from_secs(rns_transport::discovery::constants::ANNOUNCE_JOB_INTERVAL_SECS);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -6451,8 +7777,60 @@ async fn run_discovery_publisher(
             _ = handle.transport_tx.closed() => break,
             _ = tick.tick() => {}
         }
-        let now = std::time::Instant::now();
+        // Python walks the live interface list on every pass (Discovery.py).
+        let locals = handle.discovery.local_interfaces.lock().await.clone();
+        publications.retain(|id, _| locals.iter().any(|local| local.id == *id));
+        if let Some(announcer) = announcer.as_mut() {
+            registered.retain(|id, _| {
+                let live = locals.iter().any(|local| local.id == *id);
+                if !live {
+                    announcer.deregister(*id);
+                    last_announce.remove(id);
+                }
+                live
+            });
+        }
+        let now = tokio::time::Instant::now();
+        if preparing.as_ref().is_some_and(|job| job.is_finished()) {
+            let job = preparing.take().expect("checked above");
+            match job.await {
+                Ok((mut returned, prepared)) => {
+                    // Python sleeps a full job interval after each pass's work.
+                    next_prepare = now
+                        + Duration::from_secs(
+                            rns_transport::discovery::constants::ANNOUNCE_JOB_INTERVAL_SECS,
+                        );
+                    // The job saw these as unsent; they must not go out again.
+                    let mut committed = Vec::new();
+                    for (prepared, at) in deferred_commits.drain(..) {
+                        if returned.commit(&prepared, at) {
+                            committed.push(prepared.request().interface_id);
+                        }
+                    }
+                    announcer = Some(returned);
+                    for prepared in prepared {
+                        let id = prepared.request().interface_id;
+                        if committed.contains(&id) || !locals.iter().any(|local| local.id == id) {
+                            continue;
+                        }
+                        publications.entry(id).or_insert(Publication {
+                            prepared,
+                            pending: None,
+                            last_failure: None,
+                            retry_at: now,
+                        });
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "discovery announce preparation failed");
+                    break;
+                }
+            }
+        }
         for local in &locals {
+            let Some(announcer) = announcer.as_mut() else {
+                break;
+            };
             let online = local
                 .online
                 .as_ref()
@@ -6469,12 +7847,14 @@ async fn run_discovery_publisher(
                 if let Some(reachable_on) = reachable_on.clone() {
                     config.reachable_on = reachable_on;
                 }
+                // The runtime picks what is due; the announcer only builds it.
+                config.discoverable = false;
+                config.announce_interval_secs = 0;
                 if registered
                     .insert(local.id, reachable_on.flatten())
                     .is_none()
                 {
                     announcer.register(local.id, handle.transport_identity.hash, config);
-                    next_prepare = now;
                 } else {
                     // A new address goes out with the next due announce, as
                     // Python announces discovery only on its interval.
@@ -6483,26 +7863,75 @@ async fn run_discovery_publisher(
                 }
             }
         }
-        if now >= next_prepare {
-            let encrypt = |plaintext: &[u8]| {
-                handle
-                    .network_identity
-                    .as_ref()
-                    .and_then(|identity| identity.encrypt(plaintext, None).ok())
-            };
-            let (prepared, _) = announcer.prepare(unix_now(), Some(&encrypt));
-            for prepared in prepared {
-                publications
-                    .entry(prepared.request().interface_id)
-                    .or_insert(Publication {
-                        prepared,
-                        pending: None,
-                        last_failure: None,
-                        retry_at: now,
-                    });
+        if now >= next_prepare && announcer.is_some() {
+            next_prepare = now
+                + Duration::from_secs(
+                    rns_transport::discovery::constants::ANNOUNCE_JOB_INTERVAL_SECS,
+                );
+            // Python announces only the most overdue due interface per pass.
+            let selected = locals
+                .iter()
+                .filter(|local| registered.contains_key(&local.id))
+                .filter(|local| {
+                    last_announce.get(&local.id).is_none_or(|last| {
+                        now.duration_since(*last).as_secs_f64()
+                            > local.config.announce_interval_secs as f64
+                    })
+                })
+                // First of the most overdue, as Python's stable sort keeps.
+                .min_by_key(|local| {
+                    std::cmp::Reverse(
+                        last_announce
+                            .get(&local.id)
+                            .map_or(Duration::MAX, |last| now.duration_since(*last)),
+                    )
+                });
+            if let Some(local) = selected {
+                last_announce.insert(local.id, now);
+                let mut config = local.config.clone();
+                if let Some(reachable_on) = &local.reachable_on {
+                    config.reachable_on = reachable_on.borrow().clone();
+                }
+                let resolved = tokio::select! {
+                    _ = handle.shutdown.wait() => break,
+                    resolved = resolve_discovery_inputs(config, local.location_cmd.as_deref()) => resolved,
+                };
+                next_prepare = tokio::time::Instant::now()
+                    + Duration::from_secs(
+                        rns_transport::discovery::constants::ANNOUNCE_JOB_INTERVAL_SECS,
+                    );
+                if let (Some(mut config), Some(mut owned)) = (resolved, announcer.take()) {
+                    for other in &locals {
+                        if other.id != local.id && registered.contains_key(&other.id) {
+                            let mut idle = other.config.clone();
+                            if let Some(reachable_on) = &other.reachable_on {
+                                idle.reachable_on = reachable_on.borrow().clone();
+                            }
+                            idle.discoverable = false;
+                            idle.announce_interval_secs = 0;
+                            owned.reconfigure(other.id, idle);
+                        }
+                    }
+                    config.discoverable = true;
+                    config.announce_interval_secs = 0;
+                    owned.reconfigure(local.id, config);
+                    let network_identity = handle.network_identity.clone();
+                    preparing = Some(tokio::task::spawn_blocking(move || {
+                        let encrypt = |plaintext: &[u8]| {
+                            network_identity
+                                .as_ref()
+                                .and_then(|identity| identity.encrypt(plaintext, None).ok())
+                        };
+                        let (prepared, _) = owned.prepare(unix_now(), Some(&encrypt));
+                        (owned, prepared)
+                    }));
+                } else {
+                    tracing::error!(
+                        interface_id = local.id,
+                        "Could not generate interface discovery announce data"
+                    );
+                }
             }
-            next_prepare =
-                now + Duration::from_secs(rns_transport::discovery::ANNOUNCE_JOB_INTERVAL_SECS);
         }
         let mut admitted = Vec::new();
         for local in &locals {
@@ -6516,7 +7945,14 @@ async fn run_discovery_publisher(
             if let Some(pending) = publication.pending.as_mut() {
                 match pending.try_recv() {
                     Ok(AnnounceDispatchResult::Admitted) => {
-                        announcer.commit(&publication.prepared, unix_now());
+                        match announcer.as_mut() {
+                            Some(announcer) => {
+                                announcer.commit(&publication.prepared, unix_now());
+                            }
+                            None => {
+                                deferred_commits.push((publication.prepared.clone(), unix_now()))
+                            }
+                        }
                         admitted.push(local.id);
                         continue;
                     }
@@ -6548,11 +7984,34 @@ async fn run_discovery_publisher(
             if !online || now < publication.retry_at {
                 continue;
             }
-            let request = publication.prepared.request();
-            match build_announce_packet(
+            if let Some(outcome) = discovery_stamps.try_recv() {
+                discovery_stamps.complete(&mut discovery_destination, announce_identity, outcome);
+            }
+            // Wait for the destination stamp on later ticks without blocking the loop.
+            let stamp_ext = match discovery_stamps.admit(
+                &discovery_destination,
                 announce_identity,
-                rns_transport::discovery::DISCOVERY_ASPECT_FILTER,
-                Some(&request.app_data),
+                false,
+                (),
+            ) {
+                crate::destination_stamper::Admission::Ready((), ext) => ext,
+                crate::destination_stamper::Admission::Queued
+                | crate::destination_stamper::Admission::Dropped(()) => continue,
+            };
+            let request = publication.prepared.request();
+            let wire_now = unix_now();
+            match rns_identity::destination::AnnounceTime::new(wire_now as u64, wire_now).and_then(
+                |time| {
+                    discovery_destination.announce_packet_with_ext_at(
+                        announce_identity,
+                        Some(&request.app_data),
+                        None,
+                        false,
+                        None,
+                        time,
+                        stamp_ext.as_ref(),
+                    )
+                },
             ) {
                 Ok(raw) => {
                     // A full admission lane is retried on the next bounded
@@ -6568,13 +8027,19 @@ async fn run_discovery_publisher(
                 Err(error) => {
                     tracing::warn!(%error, "failed to build discovery announce");
                     publication.retry_at = now
-                        + Duration::from_secs(rns_transport::discovery::ANNOUNCE_JOB_INTERVAL_SECS);
+                        + Duration::from_secs(
+                            rns_transport::discovery::constants::ANNOUNCE_JOB_INTERVAL_SECS,
+                        );
                 }
             }
         }
         for id in admitted {
             publications.remove(&id);
         }
+    }
+    drop(cancel_generation);
+    if let Some(job) = preparing {
+        let _ = job.await;
     }
     // Stop unacknowledged dispatch before retiring its local destination.
     drop(publications);
@@ -6583,6 +8048,144 @@ async fn run_discovery_publisher(
     }
 }
 
+/// Evaluate executable `reachable_on` and `location_cmd` values and validate
+/// the address before an announce, as Python does; `None` aborts this
+/// announce (Discovery.py).
+async fn resolve_discovery_inputs(
+    mut config: DiscoveryInterfaceConfig,
+    location_cmd: Option<&str>,
+) -> Option<DiscoveryInterfaceConfig> {
+    let sanitize = |value: &str| value.replace(['\n', '\r'], "").trim().to_string();
+    #[cfg(unix)]
+    if let Some(location_cmd) = location_cmd {
+        let path = expand_home_path(&sanitize(location_cmd));
+        if is_executable_file(&path) {
+            tracing::debug!(path = %path.display(), "Evaluating discovery location from executable");
+            match run_discovery_command(&path)
+                .await
+                .and_then(|output| parse_discovery_location(&sanitize(&output)))
+            {
+                Ok((lat, lon, height)) => {
+                    config.latitude = Some(lat);
+                    config.longitude = Some(lon);
+                    config.height = Some(height);
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Error while getting discovery location from executable, aborting discovery announce");
+                    return None;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = location_cmd;
+
+    if matches!(
+        config.interface_type.as_str(),
+        "BackboneInterface" | "TCPServerInterface"
+    ) {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut reachable_on = sanitize(config.reachable_on.as_deref()?);
+        #[cfg(unix)]
+        {
+            let path = expand_home_path(&reachable_on);
+            if is_executable_file(&path) {
+                tracing::debug!(path = %path.display(), "Evaluating reachable_on from executable");
+                match run_discovery_command(&path).await {
+                    Ok(output) => reachable_on = sanitize(&output),
+                    Err(error) => {
+                        tracing::error!(%error, "Error while getting reachable_on from executable, aborting discovery announce");
+                        return None;
+                    }
+                }
+            }
+        }
+        if !(is_ip_address(&reachable_on) || is_hostname(&reachable_on)) {
+            tracing::error!(
+                "The configured reachable_on parameter \"{reachable_on}\" is not a valid IP address or hostname, aborting discovery announce"
+            );
+            return None;
+        }
+        config.reachable_on = Some(reachable_on);
+    }
+    Some(config)
+}
+
+/// Python's `lat,lon,height` checks for `location_cmd` output
+/// (Discovery.py).
+// Plain comparisons let NaN through, as upstream's do.
+#[allow(clippy::manual_range_contains)]
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_discovery_location(output: &str) -> Result<(f64, f64, f64), String> {
+    let output = output.replace(' ', "");
+    let parts: Vec<&str> = output.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid location component count: {}", parts.len()));
+    }
+    let number = |part: &str| {
+        part.parse::<f64>()
+            .map_err(|_| format!("could not convert string to float: '{part}'"))
+    };
+    let (lat, lon, height) = (number(parts[0])?, number(parts[1])?, number(parts[2])?);
+    if lat < -90.0 || lat > 90.0 {
+        return Err(format!("Invalid latitude: {lat}"));
+    }
+    // Upstream tests the latitude, not the longitude, against 180.
+    if lon < -180.0 || lat > 180.0 {
+        return Err(format!("Invalid longitude: {lon}"));
+    }
+    if height < -4000.0 || height > 1e6 {
+        return Err(format!("Invalid height: {height}"));
+    }
+    Ok((lat, lon, height))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file() && nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
+}
+
+#[cfg(unix)]
+async fn run_discovery_command(path: &Path) -> Result<String, String> {
+    let output = tokio::process::Command::new(path)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .await
+        .map_err(|error| error.to_string())?;
+    let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("Non-zero exit code from subprocess".to_string());
+    }
+    Ok(stdout)
+}
+
+/// Python's `is_ip_address` (Discovery.py).
+fn is_ip_address(value: &str) -> bool {
+    value.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Python's `is_hostname` (Discovery.py).
+fn is_hostname(hostname: &str) -> bool {
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    if hostname.len() > 253 {
+        return false;
+    }
+    let last = hostname.rsplit('.').next().unwrap_or_default();
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    hostname.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+/// Python's `connect_discovered` (Discovery.py): one pass over the
+/// stored transport records, then each new discovery.
 async fn run_discovery_autoconnect(
     handle: ReticulumHandle,
     mut rx: mpsc::Receiver<DiscoveredInterface>,
@@ -6593,10 +8196,26 @@ async fn run_discovery_autoconnect(
         } else {
             Some(handle.config.interface_discovery_sources.as_slice())
         };
-        for record in store.list(sources).unwrap_or_default() {
+        let blackholed = handle.blackholed_identity_set().await;
+        for record in store
+            .list_filtered(sources, &blackholed)
+            .unwrap_or_default()
+        {
+            if !record.info.transport_enabled {
+                continue;
+            }
+            if handle.discovery.autoconnected.lock().await.len()
+                >= handle.config.autoconnect_discovered_interfaces
+            {
+                break;
+            }
             maybe_autoconnect_discovered(&handle, record).await;
         }
     }
+    handle
+        .discovery
+        .initial_autoconnect_ran
+        .store(true, Ordering::Release);
 
     loop {
         tokio::select! {
@@ -6613,7 +8232,11 @@ async fn maybe_autoconnect_discovered(handle: &ReticulumHandle, record: Discover
         return;
     }
     let limit = handle.config.autoconnect_discovered_interfaces;
-    if limit == 0 || !autoconnect_admits(&record, &handle.config) {
+    if limit == 0
+        || handle.discovery.autoconnected.lock().await.len() >= limit
+        || !autoconnect_admits(&record, &handle.config)
+        || !autoconnect_costs_acceptable(&record, &handle.config.stamps)
+    {
         return;
     }
     let Some(host) = record.info.reachable_on.clone() else {
@@ -6635,20 +8258,41 @@ async fn maybe_autoconnect_discovered(handle: &ReticulumHandle, record: Discover
         return;
     }
 
-    // Python's `endpoint_hash` (Discovery.py:747-752).
+    let _autoconnecting = handle.discovery.autoconnect_lock.lock().await;
+    if discovered_endpoint_exists(handle, &host, port).await {
+        return;
+    }
+    // Python's `endpoint_hash` (Discovery.py).
     let key = rns_crypto::sha::sha256(format!("{host}:{port}").as_bytes());
     {
         let mut connected = handle.discovery.autoconnected.lock().await;
         if connected.contains_key(&key) || connected.len() >= limit {
             return;
         }
-        connected.insert(key, u64::MAX);
+        connected.insert(
+            key,
+            AutoconnectedInterface {
+                id: None,
+                online: None,
+                down_since: None,
+            },
+        );
     }
 
-    match spawn_discovered_backbone_client(handle, &record, &host, port).await {
-        Ok(id) => {
-            handle.discovery.autoconnected.lock().await.insert(key, id);
-            maybe_teardown_bootstrap_interfaces(handle).await;
+    let name = autoconnect_interface_name(handle, &record.info.name).await;
+    match spawn_discovered_backbone_client(handle, &record, &name, &host, port).await {
+        Ok((id, online)) => {
+            if let Some(entry) = handle.discovery.autoconnected.lock().await.get_mut(&key) {
+                entry.id = Some(id);
+                entry.online = Some(online);
+            }
+            if !handle
+                .discovery
+                .autoconnect_monitor_started
+                .swap(true, Ordering::AcqRel)
+            {
+                tokio::spawn(run_autoconnect_monitor(handle.clone()));
+            }
         }
         Err(e) => {
             handle.discovery.autoconnected.lock().await.remove(&key);
@@ -6662,8 +8306,9 @@ async fn maybe_autoconnect_discovered(handle: &ReticulumHandle, record: Discover
     }
 }
 
-/// Python auto-connects only Backbone interfaces of a trusted stack and
-/// release, unless unverified stacks are allowed (Discovery.py:782-798).
+/// Auto-connects only Backbone interfaces of a transport node running a
+/// trusted stack and release (Python's, plus rsRNS), unless unverified stacks
+/// are allowed; the transport requirement holds either way (Discovery.py).
 fn autoconnect_admits(record: &DiscoveredInterface, config: &ReticulumConfig) -> bool {
     let admitted = rns_transport::discovery::autoconnect::qualifies(
         &record.info,
@@ -6681,40 +8326,109 @@ fn autoconnect_admits(record: &DiscoveredInterface, config: &ReticulumConfig) ->
     admitted
 }
 
+/// Older nodes published the literal "None"; like an empty value it sets no credential.
+fn discovered_ifac_value(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .filter(|v| !v.is_empty() && *v != "None")
+        .map(str::to_string)
+}
+
+/// Python refuses an interface whose advertised costs exceed the stamp values
+/// this node generates (Discovery.py).
+fn autoconnect_costs_acceptable(
+    record: &DiscoveredInterface,
+    stamps: &rns_transport::stamps::StampPolicy,
+) -> bool {
+    let quantize = |cost: f64| rns_identity::stamps::quantize_cost(cost).unwrap_or(0.0);
+    let dst_value = quantize(stamps.destination_value);
+    let pr_value = quantize(stamps.pr_value);
+    let dst_cost = quantize(record.info.dst_cost.unwrap_or(0.0));
+    let pr_cost = quantize(record.info.pr_cost.unwrap_or(0.0));
+    if dst_cost > dst_value {
+        tracing::debug!(
+            name = %record.info.name,
+            "Destination cost {dst_cost} higher than configured value {dst_value}, not auto-connecting"
+        );
+    }
+    if pr_cost > pr_value {
+        tracing::debug!(
+            name = %record.info.name,
+            "Path request cost {pr_cost} higher than configured value {pr_value}, not auto-connecting"
+        );
+    }
+    dst_cost <= dst_value && pr_cost <= pr_value
+}
+
+/// Python's `autoconnect_interface_name` (Discovery.py).
+async fn autoconnect_interface_name(handle: &ReticulumHandle, name: &str) -> String {
+    let names: std::collections::HashSet<String> = match handle
+        .query_transport(TransportQuery::GetInterfaceStats)
+        .await
+    {
+        Some(TransportQueryResponse::InterfaceStats(entries)) => {
+            entries.into_iter().map(|entry| entry.name).collect()
+        }
+        _ => Default::default(),
+    };
+    let chosen = unique_interface_name(&names, name);
+    if chosen != name {
+        tracing::info!("Auto-connect name collision for \"{name}\", connecting as \"{chosen}\"");
+    }
+    chosen
+}
+
+fn unique_interface_name(names: &std::collections::HashSet<String>, name: &str) -> String {
+    if !names.contains(name) {
+        return name.to_string();
+    }
+    (2..)
+        .map(|n| format!("{name} ({n})"))
+        .find(|candidate| !names.contains(candidate))
+        .expect("an unused suffix exists")
+}
+
 async fn spawn_discovered_backbone_client(
     handle: &ReticulumHandle,
     record: &DiscoveredInterface,
+    name: &str,
     host: &str,
     port: u16,
-) -> Result<u64, String> {
+) -> Result<(u64, Arc<AtomicBool>), String> {
     let spawn_permit = ensure_runtime_interface_admission(handle)?;
     let id = next_id(&handle.id_gen);
-    let name = format!(
-        "Discovered/{}",
-        record
-            .info
-            .name
-            .chars()
-            .map(|c| if c == '/' { '_' } else { c })
-            .collect::<String>()
-    );
-    let mut config = rns_interface::backbone::BackboneClientConfig::new(&name, host, port);
+    let mut config = rns_interface::backbone::BackboneClientConfig::new(name, host, port);
     config.mode = discovered_backbone_client_mode(&handle.config);
     config.tunnel_identity = Some(rns_interface::traits::TunnelIdentity(
         handle.transport_identity.clone(),
     ));
-    let iface_handle =
-        rns_interface::backbone::spawn_backbone_client(config, id, handle.transport_tx.clone())
-            .await
-            .map_err(|e| format!("Backbone client spawn failed: {e}"))?;
+    // Discovery.py adds the interface with configured_bitrate=5E6.
+    config.bitrate = 5_000_000;
+    let spawned = rns_interface::backbone::spawn_backbone_client_observed(
+        config,
+        id,
+        handle.transport_tx.clone(),
+    )
+    .await
+    .map_err(|e| format!("Backbone client spawn failed: {e}"))?;
+    let iface_handle = spawned.interface;
+    let online = iface_handle.online.clone();
 
     let mut post_init =
         interface_factory::InterfacePostInit::try_from_section(&ConfigSection::new())
             .expect("empty interface defaults are valid")
             .with_default_ifac_size(16);
     finalize_post_init(&mut post_init, &handle.config);
-    post_init.ifac_network_name = record.info.ifac_netname.clone();
-    post_init.ifac_passphrase = record.info.ifac_netkey.clone().map(zeroize::Zeroizing::new);
+    // Python's `configured_bitrate=5E6` (Discovery.py).
+    post_init.bitrate = Some(5_000_000);
+    // Discovery.py: autoconnect_interface_gravity, else AC_GRAVITY (0).
+    post_init.gravity = Some(handle.config.autoconnect_interface_gravity.unwrap_or(0));
+    // Discovery.py: True when configured, otherwise None.
+    post_init.announces_to_internal = handle.config.autoconnect_announces_to_internal;
+    post_init.ifac_network_name = discovered_ifac_value(&record.info.ifac_netname);
+    post_init.ifac_passphrase =
+        discovered_ifac_value(&record.info.ifac_netkey).map(zeroize::Zeroizing::new);
+    post_init.autoconnect_source = Some(hex::encode(record.network_id));
     let ifac_key = derive_ifac_key_from_post_init(&post_init);
     register_interface_with_post_init_and_spawn_permit(
         &handle.transport_tx,
@@ -6728,15 +8442,347 @@ async fn spawn_discovered_backbone_client(
     )
     .await
     .map_err(|error| format!("Backbone client registration failed: {error}"))?;
-    update_interface_control(&handle.interface_controls, id, |control| {
-        control.client_target = Some((host.to_string(), port));
-        control.autoconnect_source = Some(hex::encode(record.network_id));
-    });
-    tracing::info!(name = %name, id, endpoint = %format!("{host}:{port}"), "auto-connected discovered interface");
-    Ok(id)
+    record_client_target(&handle.interface_controls, id, host, port);
+    watch_runtime_client_teardown(handle, name, spawned.teardown);
+    rns_transport::notice!(name = %name, id, endpoint = %format!("{host}:{port}"), "auto-connected discovered interface");
+    Ok((id, online))
 }
 
-/// Python's `interface_exists` (Discovery.py:754-770): a client interface
+/// Python's `__monitor_job` (Discovery.py): detach interfaces that
+/// stay down, forget ones detached elsewhere, trade bootstrap interfaces for
+/// online auto-connected ones and refill free slots.
+async fn run_autoconnect_monitor(handle: ReticulumHandle) {
+    let interval = Duration::from_secs(rns_transport::discovery::constants::MONITOR_INTERVAL_SECS);
+    loop {
+        tokio::select! {
+            _ = handle.shutdown.wait() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+        if !handle.interface_registry.is_open() {
+            break;
+        }
+        autoconnect_monitor_tick(&handle).await;
+    }
+}
+
+async fn autoconnect_monitor_tick(handle: &ReticulumHandle) {
+    // Upstream DETACH_THRESHOLD is in seconds (Discovery.py).
+    let threshold =
+        Duration::from_secs(rns_transport::discovery::constants::DETACH_THRESHOLD_TICKS);
+    let limit = handle.config.autoconnect_discovered_interfaces;
+    let registered: std::collections::HashSet<u64> = handle
+        .interface_controls
+        .lock()
+        .expect("interface_controls mutex poisoned")
+        .keys()
+        .copied()
+        .collect();
+    let mut detached = Vec::new();
+    let mut online = 0;
+    let autoconnected_count = {
+        let now = std::time::Instant::now();
+        let mut connected = handle.discovery.autoconnected.lock().await;
+        for (key, entry) in connected.iter_mut() {
+            let Some(id) = entry.id else {
+                continue;
+            };
+            if !registered.contains(&id) {
+                tracing::debug!(
+                    "A monitored auto-connected interface was manually detached, removing from monitoring"
+                );
+                detached.push((*key, None));
+            } else if entry
+                .online
+                .as_ref()
+                .is_none_or(|flag| flag.load(Ordering::Acquire))
+            {
+                online += 1;
+                if entry.down_since.take().is_some() {
+                    tracing::info!(id, "Auto-discovered interface reconnected");
+                }
+            } else if let Some(since) = entry.down_since {
+                if now.duration_since(since) >= threshold {
+                    tracing::debug!(
+                        id,
+                        "Auto-discovered interface has been down too long, detaching"
+                    );
+                    detached.push((*key, Some(id)));
+                }
+            } else {
+                tracing::debug!(id, "Auto-discovered interface disconnected");
+                entry.down_since = Some(now);
+            }
+        }
+        connected.len()
+    };
+
+    let free_slots = limit.saturating_sub(autoconnected_count);
+    let reserved_slots = limit / 4;
+    let bootstrap: Vec<u64> = handle
+        .discovery
+        .bootstrap_interfaces
+        .lock()
+        .await
+        .iter()
+        .copied()
+        .filter(|id| registered.contains(id))
+        .collect();
+    let teardown_bootstrap = online >= limit;
+    if teardown_bootstrap && !bootstrap.is_empty() {
+        tracing::info!(
+            "Tearing down bootstrap-only interfaces since target connected auto-discovered interface count has been reached"
+        );
+    }
+    if online == 0
+        && bootstrap.is_empty()
+        && !handle.discovery.i2p_bootstrap.load(Ordering::Acquire)
+    {
+        respawn_bootstrap_interfaces(handle).await;
+    }
+
+    if handle
+        .discovery
+        .initial_autoconnect_ran
+        .load(Ordering::Acquire)
+        && free_slots > reserved_slots
+        && let Some(store) = handle.discovery.store.lock().await.clone()
+    {
+        let sources = (!handle.config.interface_discovery_sources.is_empty())
+            .then_some(handle.config.interface_discovery_sources.as_slice());
+        let blackholed = handle.blackholed_identity_set().await;
+        let candidates: Vec<DiscoveredInterface> = store
+            .list_filtered(sources, &blackholed)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|record| {
+                record.info.transport_enabled
+                    && record.status == Some(rns_transport::discovery::DiscoveryStatus::Available)
+            })
+            .collect();
+        if !candidates.is_empty() {
+            let mut random = [0u8; 8];
+            random.copy_from_slice(&rns_crypto::random::random_bytes(8));
+            let pick = (u64::from_le_bytes(random) % candidates.len() as u64) as usize;
+            let selected = candidates.into_iter().nth(pick).expect("index in range");
+            autoconnect_from_monitor(handle, selected).await;
+        }
+    }
+
+    for (key, id) in detached {
+        if let Some(id) = id {
+            teardown_interface(handle, id).await;
+        }
+        handle.discovery.autoconnected.lock().await.remove(&key);
+    }
+    if teardown_bootstrap && !bootstrap.is_empty() {
+        handle
+            .discovery
+            .bootstrap_interfaces
+            .lock()
+            .await
+            .retain(|id| !bootstrap.contains(id));
+        for id in bootstrap {
+            teardown_interface(handle, id).await;
+        }
+    }
+}
+
+// Boxed to break the type cycle with the monitor that auto-connecting starts.
+fn autoconnect_from_monitor(
+    handle: &ReticulumHandle,
+    record: DiscoveredInterface,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    Box::pin(maybe_autoconnect_discovered(handle, record))
+}
+
+/// Python re-synthesizes every bootstrap-only interface config once no
+/// auto-connected interface is online (Discovery.py).
+async fn respawn_bootstrap_interfaces(handle: &ReticulumHandle) {
+    let configs: Vec<(
+        interface_factory::InterfaceConfig,
+        interface_factory::InterfacePostInit,
+    )> = handle
+        .discovery
+        .bootstrap_configs
+        .lock()
+        .await
+        .iter()
+        .map(|bootstrap| {
+            (
+                bootstrap.config.clone(),
+                clone_interface_post_init(&bootstrap.post_init),
+            )
+        })
+        .collect();
+    if configs.is_empty() {
+        return;
+    }
+    tracing::info!("No auto-discovered interfaces connected, re-enabling bootstrap interfaces");
+    for (config, post_init) in configs {
+        match spawn_configured_interface(handle, &config, &post_init).await {
+            Ok(ids) => handle
+                .discovery
+                .bootstrap_interfaces
+                .lock()
+                .await
+                .extend(ids),
+            Err(error) => tracing::warn!(
+                interface = %interface_config_name(&config),
+                %error,
+                "failed to re-enable bootstrap interface"
+            ),
+        }
+    }
+}
+
+/// Spawn and register an interface from its configuration after startup.
+async fn spawn_configured_interface(
+    handle: &ReticulumHandle,
+    config: &interface_factory::InterfaceConfig,
+    post_init: &interface_factory::InterfacePostInit,
+) -> Result<Vec<u64>, String> {
+    spawn_configured_interface_for_discovery(handle, config, post_init)
+        .await
+        .map(|spawned| spawned.into_iter().map(|(id, _, _)| id).collect())
+}
+
+/// Each registered id with its online flag and runtime-learned address.
+type SpawnedForDiscovery = Vec<(
+    u64,
+    Arc<AtomicBool>,
+    Option<tokio::sync::watch::Receiver<Option<String>>>,
+)>;
+
+async fn spawn_configured_interface_for_discovery(
+    handle: &ReticulumHandle,
+    config: &interface_factory::InterfaceConfig,
+    post_init: &interface_factory::InterfacePostInit,
+) -> Result<SpawnedForDiscovery, String> {
+    let spawn_permit = ensure_runtime_interface_admission(handle)?;
+    let (id, further_ids) = reserve_interface_ids(config, &handle.id_gen);
+    let storage_dir = StoragePaths::from_config_dir(&handle.config_dir).storage_dir;
+    let tunnel_identity = rns_interface::traits::TunnelIdentity(handle.transport_identity.clone());
+    let handles = spawn_interface_with_rnode_startup_options(
+        config,
+        id,
+        &further_ids,
+        handle.transport_tx.clone(),
+        handle.id_gen.clone(),
+        handle.handle_tx.clone(),
+        &handle.socket_base,
+        &storage_dir,
+        handle.is_foreground.clone(),
+        Default::default(),
+        &tunnel_identity,
+    )
+    .await?;
+    let mut handles = handles;
+    apply_configured_bitrate_mtu(config, post_init, &mut handles);
+    let mut discovery: HashMap<_, _> = handles
+        .iter()
+        .map(|owned| {
+            (
+                owned.interface.id,
+                (
+                    owned.interface.online.clone(),
+                    owned.discovery_address.clone(),
+                ),
+            )
+        })
+        .collect();
+    let ids = register_interfaces_with_post_init_batch(
+        &handle.transport_tx,
+        handles,
+        post_init,
+        derive_ifac_key_from_post_init(post_init),
+        &handle.interface_controls,
+        &handle.interface_registry,
+        interface_kind_for_config(config),
+        Some(spawn_permit),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Some((host, port)) = configured_client_target(config) {
+        for &id in &ids {
+            record_client_target(&handle.interface_controls, id, &host, port);
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| {
+            let (online, address) = discovery.remove(&id)?;
+            Some((id, online, address))
+        })
+        .collect())
+}
+
+/// Synthesize and start one interface section after startup, as the startup
+/// loop does for each enabled section.
+async fn attach_interface_section(
+    handle: &ReticulumHandle,
+    config: &Config,
+    name: &str,
+    section: &ConfigSection,
+) -> Result<Vec<u64>, String> {
+    interface_factory::validate_stamp_costs(name, section).map_err(|e| e.to_string())?;
+    let mut iface_config =
+        interface_factory::synthesize_interface(name, section).map_err(|e| e.to_string())?;
+    apply_discovery_mode_autocorrect(config, &mut iface_config);
+    let mut post_init =
+        get_post_init_for_config(config, &iface_config).map_err(|e| e.to_string())?;
+    finalize_post_init(&mut post_init, &handle.config);
+    interface_factory::validate_config_capacity(&iface_config, &post_init)
+        .map_err(|e| e.to_string())?;
+    let discovery_config = discovery_config_for_interface(
+        config,
+        &iface_config,
+        &post_init,
+        handle.config.enable_transport,
+        &handle.config.stamps,
+    )
+    .map_err(|e| e.to_string())?;
+    let spawned =
+        spawn_configured_interface_for_discovery(handle, &iface_config, &post_init).await?;
+    if let Some(discovery_config) = discovery_config {
+        // As at startup, an I2P interface is announced itself, never its peers.
+        let announced = match iface_config {
+            interface_factory::InterfaceConfig::I2P(_) => &spawned[..spawned.len().min(1)],
+            _ => &spawned[..],
+        };
+        let location_cmd = section.get("location_cmd").map(ToString::to_string);
+        handle
+            .discovery
+            .local_interfaces
+            .lock()
+            .await
+            .extend(
+                announced
+                    .iter()
+                    .map(|(id, online, address)| LocalDiscoveryInterface {
+                        id: *id,
+                        config: discovery_config.clone(),
+                        online: Some(online.clone()),
+                        reachable_on: address.clone(),
+                        location_cmd: location_cmd.clone(),
+                    }),
+            );
+    }
+    let ids: Vec<u64> = spawned.into_iter().map(|(id, _, _)| id).collect();
+    // Python never detaches an I2PInterface (Reticulum.py).
+    if interface_bootstrap_only(config, &iface_config)
+        && !matches!(iface_config, interface_factory::InterfaceConfig::I2P(_))
+    {
+        handle
+            .discovery
+            .bootstrap_interfaces
+            .lock()
+            .await
+            .extend(&ids);
+    }
+    Ok(ids)
+}
+
+/// Python's `interface_exists` (Discovery.py): a client interface
 /// already aimed at this host and port, or an I2P interface at this address.
 async fn discovered_endpoint_exists(handle: &ReticulumHandle, host: &str, port: u16) -> bool {
     let aimed = handle
@@ -6764,7 +8810,7 @@ async fn discovered_endpoint_exists(handle: &ReticulumHandle, host: &str, port: 
 }
 
 /// Python never auto-connects to an onion address, nor to the literal
-/// addresses 127.0.0.1 and 0.0.0.0 (Discovery.py:814-825, :978-985).
+/// addresses 127.0.0.1 and 0.0.0.0 (Discovery.py).
 fn refused_autoconnect_host(host: &str) -> bool {
     host.to_lowercase().ends_with(".onion") || ["127.0.0.1", "0.0.0.0"].contains(&host)
 }
@@ -6812,66 +8858,23 @@ fn is_yggdrasil_ipv6(host: &str) -> bool {
     first == 0x02 || first == 0x03
 }
 
-async fn maybe_teardown_bootstrap_interfaces(handle: &ReticulumHandle) {
-    let limit = handle.config.autoconnect_discovered_interfaces;
-    let connected = handle.discovery.autoconnected.lock().await.len();
-    if limit == 0 || connected < limit {
-        return;
-    }
-    let ids = {
-        let mut bootstrap = handle.discovery.bootstrap_interfaces.lock().await;
-        if bootstrap.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *bootstrap)
-    };
-    for id in ids {
-        teardown_interface(handle, id).await;
-    }
-}
+/// Link-request cost of the blackhole list destination.
+pub const BLACKHOLE_LINK_COST: f64 = 5.25;
 
-fn build_announce_packet(
-    identity: &Identity,
-    app_name: &str,
-    app_data: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
-    let announce = rns_identity::announce::AnnounceData::create(identity, app_name, app_data, None)
-        .map_err(|e| e.to_string())?;
-    let dest_hash = rns_identity::destination::Destination::hash_from_name_and_identity(
-        app_name,
-        Some(&identity.hash),
-    );
-    let flags = rns_wire::flags::PacketFlags {
-        header_type: rns_wire::flags::HeaderType::Header1,
-        context_flag: false,
-        transport_type: rns_wire::flags::TransportType::Broadcast,
-        destination_type: rns_wire::flags::DestinationType::Single,
-        packet_type: rns_wire::flags::PacketType::Announce,
-    };
-    let header = rns_wire::header::PacketHeader {
-        flags,
-        hops: 0,
-        transport_id: None,
-        destination_hash: dest_hash,
-        context: rns_wire::context::PacketContext::None,
-    };
-    let mut raw = header.pack();
-    raw.extend_from_slice(&announce.pack());
-    Ok(raw)
-}
-
-async fn start_blackhole_publisher(handle: &ReticulumHandle) -> Result<[u8; 16], String> {
+async fn start_blackhole_publisher(
+    handle: &ReticulumHandle,
+) -> Result<([u8; 16], ManagementAnnounce), String> {
     let identity = handle.transport_identity.clone();
     let signing_key = identity
         .get_signing_key()
         .ok_or_else(|| "No signing key available for blackhole publisher".to_string())?;
-    let app_name = rns_transport::discovery::BLACKHOLE_ASPECT_FILTER;
+    let app_name = rns_transport::discovery::constants::BLACKHOLE_ASPECT_FILTER;
     let dest_hash = rns_identity::destination::Destination::hash_from_name_and_identity(
         app_name,
         Some(&identity.hash),
     );
-    let event_rx =
-        crate::link_manager::register_destination(&handle.transport_tx, dest_hash, app_name);
+    let (event_rx, announce) =
+        register_management_destination(&handle.transport_tx, dest_hash, app_name);
     let mut lm = LinkManager::with_destination(
         handle.transport_tx.clone(),
         event_rx,
@@ -6900,18 +8903,128 @@ async fn start_blackhole_publisher(handle: &ReticulumHandle) -> Result<[u8; 16],
         }
     });
 
-    let announce_tx = handle.transport_tx.clone();
-    let announce_identity = identity.clone();
-    lm.set_announce_handler(move || {
-        send_announce_try(&announce_tx, &announce_identity, app_name, None);
-    });
-
+    // Transport.py
+    if let Some(destination) = lm.destination_mut() {
+        destination.set_link_cost(BLACKHOLE_LINK_COST);
+    }
+    let (command_tx, command_rx) = mpsc::channel(8);
+    let shutdown = handle.shutdown.clone();
     tokio::spawn(async move {
-        lm.run().await;
+        shutdown.wait().await;
+        drop(command_tx);
+    });
+    tokio::spawn(async move {
+        lm.run_with_commands(command_rx).await;
     });
 
-    send_announce_try(&handle.transport_tx, &identity, app_name, None);
-    Ok(dest_hash)
+    Ok((dest_hash, announce))
+}
+
+/// Interval between management announces (Transport.py).
+const MGMT_ANNOUNCE_INTERVAL: Duration =
+    Duration::from_secs(rns_transport::constants::MGMT_ANNOUNCE_INTERVAL as u64);
+/// Delay before the first management announce (Transport.py).
+const MGMT_ANNOUNCE_FIRST_DELAY: Duration = Duration::from_secs(15);
+
+/// Asks one of the transport's management destinations to announce itself.
+#[derive(Clone)]
+pub(crate) struct ManagementAnnounce {
+    // Weak, so the destination's event channel still closes with transport.
+    delivery_tx: mpsc::WeakSender<rns_transport::link_messages::DestinationEvent>,
+    app_name: String,
+}
+
+impl ManagementAnnounce {
+    pub(crate) fn new(
+        delivery_tx: &mpsc::Sender<rns_transport::link_messages::DestinationEvent>,
+        app_name: &str,
+    ) -> Self {
+        Self {
+            delivery_tx: delivery_tx.downgrade(),
+            app_name: app_name.to_string(),
+        }
+    }
+
+    fn announce(&self) {
+        let Some(delivery_tx) = self.delivery_tx.upgrade() else {
+            return;
+        };
+        let request = rns_transport::link_messages::AnnounceRequest::normal(self.app_name.clone());
+        if let Err(e) = delivery_tx
+            .try_send(rns_transport::link_messages::DestinationEvent::AnnounceRequested(request))
+        {
+            tracing::warn!(app_name = %self.app_name, error = %e, "management announce not sent");
+        }
+    }
+}
+
+/// Register a management destination with transport, keeping a handle that
+/// can ask it to announce.
+pub(crate) fn register_management_destination(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    dest_hash: [u8; 16],
+    app_name: &str,
+) -> (
+    mpsc::Receiver<rns_transport::link_messages::DestinationEvent>,
+    ManagementAnnounce,
+) {
+    let (tx, rx) = mpsc::channel(256);
+    if let Err(e) = transport_tx.try_send(TransportMessage::RegisterDestination {
+        hash: dest_hash,
+        app_name: app_name.to_string(),
+        delivery_tx: Some(tx.clone()),
+    }) {
+        tracing::warn!(dest = hex::encode(dest_hash), err = %e,
+            "failed to register management destination with transport");
+    }
+    (rx, ManagementAnnounce::new(&tx, app_name))
+}
+
+/// The `rnstransport.network.instance.<hash>` and `rnstransport.network`
+/// destinations on the network identity (Transport.py).
+fn start_network_destinations(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    network_identity: &Identity,
+) -> Vec<ManagementAnnounce> {
+    let instance_name = format!(
+        "rnstransport.network.instance.{}",
+        hex::encode(network_identity.hash)
+    );
+    let mut announces = Vec::new();
+    for app_name in [instance_name.as_str(), "rnstransport.network"] {
+        let dest_hash = rns_identity::destination::Destination::hash_from_name_and_identity(
+            app_name,
+            Some(&network_identity.hash),
+        );
+        let (event_rx, announce) =
+            register_management_destination(transport_tx, dest_hash, app_name);
+        let lm = LinkManager::with_destination(
+            transport_tx.clone(),
+            event_rx,
+            network_identity,
+            app_name,
+            network_identity.get_signing_key(),
+        );
+        tokio::spawn(lm.run());
+        announces.push(announce);
+    }
+    announces
+}
+
+/// Announce every management destination 15 s after start and then every
+/// two hours (Transport.py).
+async fn run_management_announcer(destinations: Vec<ManagementAnnounce>, shutdown: ShutdownSignal) {
+    let mut wait = MGMT_ANNOUNCE_FIRST_DELAY;
+    loop {
+        tokio::select! {
+            _ = shutdown.wait() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        for destination in &destinations {
+            destination.announce();
+        }
+        wait = MGMT_ANNOUNCE_INTERVAL;
+    }
 }
 
 async fn start_blackhole_subscriber(handle: ReticulumHandle) {
@@ -6921,6 +9034,10 @@ async fn start_blackhole_subscriber(handle: ReticulumHandle) {
     }
     *started = true;
     drop(started);
+    // BlackholeUpdater.start registers its announce type (Discovery.py).
+    handle
+        .wants_destination_type("rnstransport.info.blackhole")
+        .await;
 
     let identity = match clone_identity(&handle.transport_identity) {
         Some(identity) => identity,
@@ -6952,10 +9069,32 @@ async fn start_blackhole_subscriber(handle: ReticulumHandle) {
             let now = unix_now();
             for source in state.due_sources(&sources, now) {
                 let source_hash = source.into_bytes();
+                let destination_hash =
+                    rns_identity::destination::Destination::hash_from_name_and_identity(
+                        rns_transport::discovery::constants::BLACKHOLE_ASPECT_FILTER,
+                        Some(&source_hash),
+                    );
+                // Discovery.py: without a path, retry on the next job
+                // run; once a path exists the source waits a full interval.
+                if handle
+                    .await_path(
+                        destination_hash,
+                        Duration::from_secs_f64(rns_transport::constants::PATH_REQUEST_TIMEOUT),
+                    )
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!(
+                        source = %hex::encode(source_hash),
+                        "no path for blackhole list update, retrying later"
+                    );
+                    continue;
+                }
+                state.mark_updated(source, unix_now());
                 match client
                     .query(
                         source_hash,
-                        rns_transport::discovery::BLACKHOLE_ASPECT_FILTER,
+                        rns_transport::discovery::constants::BLACKHOLE_ASPECT_FILTER,
                         "/list",
                         Vec::new(),
                         8,
@@ -6966,23 +9105,23 @@ async fn start_blackhole_subscriber(handle: ReticulumHandle) {
                     Ok(payload) => {
                         match handle
                             .query_transport(TransportQuery::ApplyBlackholeManifest {
-                                payload: payload.data,
+                                publisher: source_hash,
+                                payload,
                             })
                             .await
                         {
-                            Some(TransportQueryResponse::IntResult(applied)) => {
-                                state.mark_updated(source, unix_now());
+                            Some(TransportQueryResponse::IntResult(added)) => {
                                 tracing::debug!(
                                     source = %hex::encode(source_hash),
-                                    applied,
-                                    "blackhole manifest applied"
+                                    added,
+                                    "blackhole list update completed"
                                 );
                             }
                             Some(TransportQueryResponse::Error(e)) => {
-                                tracing::warn!(
+                                tracing::debug!(
                                     source = %hex::encode(source_hash),
                                     error = %e,
-                                    "blackhole manifest rejected"
+                                    "blackhole list reply is not a list"
                                 );
                             }
                             _ => {}
@@ -6992,7 +9131,7 @@ async fn start_blackhole_subscriber(handle: ReticulumHandle) {
                         tracing::debug!(
                             source = %hex::encode(source_hash),
                             error = %e,
-                            "blackhole manifest pull failed"
+                            "blackhole list update failed"
                         );
                     }
                 }
@@ -7013,29 +9152,6 @@ fn clone_identity(identity: &Identity) -> Option<Identity> {
     } else {
         None
     }
-}
-
-fn send_announce_try(
-    tx: &mpsc::Sender<TransportMessage>,
-    identity: &Identity,
-    app_name: &str,
-    app_data: Option<&[u8]>,
-) {
-    let raw = match build_announce_packet(identity, app_name, app_data) {
-        Ok(raw) => raw,
-        Err(e) => {
-            tracing::warn!(error = %e, app_name, "failed to build announce");
-            return;
-        }
-    };
-    let dest_hash = rns_identity::destination::Destination::hash_from_name_and_identity(
-        app_name,
-        Some(&identity.hash),
-    );
-    let _ = tx.try_send(TransportMessage::Outbound(OutboundRequest {
-        raw: Bytes::from(raw),
-        destination_hash: dest_hash,
-    }));
 }
 
 fn blocking_transport_query(
@@ -7067,6 +9183,21 @@ fn ensure_runtime_interface_admission(
         .map_err(|_| "runtime is shutting down; interface spawn rejected".to_string())
 }
 
+/// Any initiator that gives up panics the instance (TCPInterface.py).
+fn watch_runtime_client_teardown(
+    handle: &ReticulumHandle,
+    name: &str,
+    teardown: rns_interface::tcp::ClientTeardown,
+) {
+    if handle.config.panic_on_interface_error {
+        spawn_interface_panic_monitor(
+            name.to_string(),
+            InterfaceFailureWatch::ClientTeardown(teardown),
+            &handle.shutdown_coordinator,
+        );
+    }
+}
+
 /// Spawn a TCP client interface at runtime; returns the interface ID.
 pub async fn spawn_tcp_client_runtime(
     handle: &ReticulumHandle,
@@ -7095,6 +9226,9 @@ pub async fn spawn_tcp_client_runtime_with_ifac(
         handle.transport_identity.clone(),
     ));
     if let Some(post_init) = &post_init {
+        config.ifac_size = post_init.ifac_size.unwrap_or(post_init.default_ifac_size);
+    }
+    if let Some(post_init) = &post_init {
         interface_factory::validate_config_capacity(
             &interface_factory::InterfaceConfig::TcpClient(config.clone()),
             post_init,
@@ -7102,10 +9236,11 @@ pub async fn spawn_tcp_client_runtime_with_ifac(
         .map_err(|e| e.to_string())?;
     }
 
-    let iface_handle =
-        rns_interface::tcp::spawn_tcp_client(config, id, handle.transport_tx.clone())
+    let spawned =
+        rns_interface::tcp::spawn_tcp_client_observed(config, id, handle.transport_tx.clone())
             .await
             .map_err(|e| format!("TCP client spawn failed: {e}"))?;
+    let iface_handle = spawned.interface;
 
     if let Some(post_init) = post_init {
         let ifac_key = derive_ifac_key_from_post_init(&post_init);
@@ -7133,6 +9268,7 @@ pub async fn spawn_tcp_client_runtime_with_ifac(
         .map_err(|error| format!("TCP client registration failed: {error}"))?;
     }
     record_client_target(&handle.interface_controls, id, host, port);
+    watch_runtime_client_teardown(handle, name, spawned.teardown);
     tracing::info!(name = %name, id, "runtime TCP client interface spawned");
     Ok(id)
 }
@@ -7159,7 +9295,10 @@ pub async fn spawn_tcp_server_runtime_with_ifac(
     let spawn_permit = ensure_runtime_interface_admission(handle)?;
     let id = next_id(&handle.id_gen);
     let post_init = runtime_ifac_post_init(ifac, 16)?;
-    let config = rns_interface::tcp::TcpServerConfig::new(name, listen_ip, port);
+    let mut config = rns_interface::tcp::TcpServerConfig::new(name, listen_ip, port);
+    if let Some(post_init) = &post_init {
+        config.ifac_size = post_init.ifac_size.unwrap_or(post_init.default_ifac_size);
+    }
     if let Some(post_init) = &post_init {
         interface_factory::validate_config_capacity(
             &interface_factory::InterfaceConfig::TcpServer(config.clone()),
@@ -7255,11 +9394,18 @@ pub async fn spawn_backbone_client_runtime_with_ifac(
     config.tunnel_identity = Some(rns_interface::traits::TunnelIdentity(
         handle.transport_identity.clone(),
     ));
+    if let Some(post_init) = &post_init {
+        config.ifac_size = post_init.ifac_size.unwrap_or(post_init.default_ifac_size);
+    }
 
-    let iface_handle =
-        rns_interface::backbone::spawn_backbone_client(config, id, handle.transport_tx.clone())
-            .await
-            .map_err(|e| format!("Backbone client spawn failed: {e}"))?;
+    let spawned = rns_interface::backbone::spawn_backbone_client_observed(
+        config,
+        id,
+        handle.transport_tx.clone(),
+    )
+    .await
+    .map_err(|e| format!("Backbone client spawn failed: {e}"))?;
+    let iface_handle = spawned.interface;
 
     if let Some(post_init) = post_init {
         let ifac_key = derive_ifac_key_from_post_init(&post_init);
@@ -7292,6 +9438,7 @@ pub async fn spawn_backbone_client_runtime_with_ifac(
         runtime_config.host,
         runtime_config.port,
     );
+    watch_runtime_client_teardown(handle, runtime_config.name, spawned.teardown);
     tracing::info!(name = %runtime_config.name, id, "runtime Backbone client interface spawned");
     Ok(id)
 }
@@ -7334,6 +9481,9 @@ pub async fn spawn_backbone_server_runtime_with_ifac(
     let mut config = rns_interface::backbone::BackboneServerConfig::new(name, listen_ip, port);
     config.prefer_ipv6 = prefer_ipv6;
     config.device = device.map(ToString::to_string);
+    if let Some(post_init) = &post_init {
+        config.ifac_size = post_init.ifac_size.unwrap_or(post_init.default_ifac_size);
+    }
 
     let iface_handle = rns_interface::backbone::spawn_backbone_server(
         config,
@@ -7396,10 +9546,10 @@ pub struct BleRnodeRuntimeArgs<'a> {
     pub mode: rns_interface::traits::InterfaceMode,
     /// Short-term airtime limit in percent (0.0..=100.0). `None` sends no
     /// limit command and does not clear a limit retained on the radio.
-    pub st_alock: Option<f32>,
+    pub st_alock: Option<f64>,
     /// Long-term airtime limit in percent (0.0..=100.0). `None` sends no
     /// limit command and does not clear a limit retained on the radio.
-    pub lt_alock: Option<f32>,
+    pub lt_alock: Option<f64>,
     /// Enable KISS flow control.
     pub flow_control: bool,
 }
@@ -7539,10 +9689,10 @@ pub struct RnodeRuntimeArgs<'a> {
     pub mode: rns_interface::traits::InterfaceMode,
     /// Short-term airtime limit in percent (0.0..=100.0). `None` sends no
     /// limit command and does not clear a limit retained on the radio.
-    pub st_alock: Option<f32>,
+    pub st_alock: Option<f64>,
     /// Long-term airtime limit in percent (0.0..=100.0). `None` sends no
     /// limit command and does not clear a limit retained on the radio.
-    pub lt_alock: Option<f32>,
+    pub lt_alock: Option<f64>,
     /// Enable KISS flow control.
     pub flow_control: bool,
 }
@@ -7644,6 +9794,13 @@ pub async fn spawn_rnode_runtime_observed_with_options(
     .map_err(|error| {
         RNodeRuntimeSpawnError::Registration(format!("RNode registration failed: {error}"))
     })?;
+    if handle.config.panic_on_interface_error {
+        spawn_interface_panic_monitor(
+            name.to_string(),
+            InterfaceFailureWatch::RNode(state.clone()),
+            &handle.shutdown_coordinator,
+        );
+    }
     tracing::info!(name = %name, id, "runtime RNode interface spawned");
     Ok(SpawnedRNodeRuntime {
         interface_id: id,
@@ -7724,6 +9881,7 @@ pub async fn spawn_ble_rnode_runtime_native_observed_with_options(
             lt_alock,
             id_interval: None,
             id_callsign: None,
+            pair_unbonded: false,
         },
         tcp_port,
         rnode_startup_options,
@@ -7753,6 +9911,7 @@ fn native_ble_driver_config(
     config.flow_control = source.flow_control;
     config.id_interval = source.id_interval;
     config.id_callsign = source.id_callsign.map(String::into_bytes);
+    config.pair_unbonded = source.pair_unbonded;
     config.validate().map_err(|error| {
         RNodeRuntimeSpawnError::InvalidConfiguration(format!(
             "invalid value for '{name}.{}': {error}",
@@ -7835,7 +9994,9 @@ pub async fn spawn_auto_interface_runtime_with_config(
     let iface_handle = rns_interface::auto::spawn_auto_interface(
         config,
         id,
+        handle.id_gen.clone(),
         handle.transport_tx.clone(),
+        handle.handle_tx.clone(),
         handle.is_foreground.clone(),
     )
     .await
@@ -7976,8 +10137,8 @@ pub async fn spawn_android_usb_rnode_runtime(
     coding_rate: u8,
     tx_power: i8,
     mode: rns_interface::traits::InterfaceMode,
-    st_alock: Option<f32>,
-    lt_alock: Option<f32>,
+    st_alock: Option<f64>,
+    lt_alock: Option<f64>,
     flow_control: bool,
 ) -> Result<u64, String> {
     let spawned = spawn_android_usb_rnode_runtime_observed(
@@ -8013,8 +10174,8 @@ pub async fn spawn_android_usb_rnode_runtime_observed(
     coding_rate: u8,
     tx_power: i8,
     mode: rns_interface::traits::InterfaceMode,
-    st_alock: Option<f32>,
-    lt_alock: Option<f32>,
+    st_alock: Option<f64>,
+    lt_alock: Option<f64>,
     flow_control: bool,
 ) -> Result<SpawnedRNodeRuntime, String> {
     spawn_android_usb_rnode_runtime_observed_with_options(
@@ -8049,8 +10210,8 @@ pub async fn spawn_android_usb_rnode_runtime_observed_with_options(
     coding_rate: u8,
     tx_power: i8,
     mode: rns_interface::traits::InterfaceMode,
-    st_alock: Option<f32>,
-    lt_alock: Option<f32>,
+    st_alock: Option<f64>,
+    lt_alock: Option<f64>,
     flow_control: bool,
     rnode_startup_options: rns_interface::rnode::RNodeStartupOptions,
 ) -> Result<SpawnedRNodeRuntime, RNodeRuntimeSpawnError> {
@@ -8283,12 +10444,12 @@ async fn finish_interface_shutdown(
 async fn spawn_interface_with_rnode_startup_options(
     iface_config: &interface_factory::InterfaceConfig,
     id: u64,
+    further_ids: &[u64],
     transport_tx: mpsc::Sender<TransportMessage>,
     id_gen: Arc<AtomicU64>,
     handle_tx: mpsc::Sender<rns_interface::traits::InterfaceHandle>,
     socket_base: &Path,
     storage_dir: &Path,
-    global_ingress_overrides: &rns_transport::ingress::IngressOverrides,
     is_foreground: Arc<AtomicBool>,
     rnode_startup_options: rns_interface::rnode::RNodeStartupOptions,
     tunnel_identity: &rns_interface::traits::TunnelIdentity,
@@ -8305,9 +10466,9 @@ async fn spawn_interface_with_rnode_startup_options(
         interface_factory::InterfaceConfig::TcpClient(c) => {
             let mut config = c.clone();
             config.tunnel_identity = Some(tunnel_identity.clone());
-            rns_interface::tcp::spawn_tcp_client(config, id, transport_tx)
+            rns_interface::tcp::spawn_tcp_client_observed(config, id, transport_tx)
                 .await
-                .map(|h| vec![h.into()])
+                .map(client_with_teardown)
                 .map_err(|e| format!("TCP client: {e}"))
         }
         interface_factory::InterfaceConfig::TcpServer(c) => {
@@ -8332,9 +10493,9 @@ async fn spawn_interface_with_rnode_startup_options(
             serial_config.data_bits = data;
             serial_config.parity = parity;
             serial_config.stop_bits = stop;
-            rns_interface::serial::spawn_serial_interface(serial_config, id, transport_tx)
+            rns_interface::serial::spawn_serial_interface_observed(serial_config, id, transport_tx)
                 .await
-                .map(|h| vec![h.into()])
+                .map(serial_with_failures)
                 .map_err(|e| format!("Serial: {e}"))
         }
         #[cfg(feature = "serial")]
@@ -8357,9 +10518,9 @@ async fn spawn_interface_with_rnode_startup_options(
             kiss_config.flow_control = c.flow_control;
             kiss_config.id_interval = c.id_interval;
             kiss_config.id_callsign = c.id_callsign.as_ref().map(|s| s.as_bytes().to_vec());
-            rns_interface::kiss_iface::spawn_kiss_interface(kiss_config, id, transport_tx)
+            rns_interface::kiss_iface::spawn_kiss_interface_observed(kiss_config, id, transport_tx)
                 .await
-                .map(|h| vec![h.into()])
+                .map(serial_with_failures)
                 .map_err(|e| format!("KISS: {e}"))
         }
         interface_factory::InterfaceConfig::Auto(c) => {
@@ -8375,10 +10536,17 @@ async fn spawn_interface_with_rnode_startup_options(
                 configured_bitrate: c.configured_bitrate,
                 mode: c.mode,
             };
-            rns_interface::auto::spawn_auto_interface(auto_config, id, transport_tx, is_foreground)
-                .await
-                .map(|h| vec![h.into()])
-                .map_err(|e| format!("Auto: {e}"))
+            rns_interface::auto::spawn_auto_interface(
+                auto_config,
+                id,
+                id_gen,
+                transport_tx,
+                handle_tx,
+                is_foreground,
+            )
+            .await
+            .map(|h| vec![h.into()])
+            .map_err(|e| format!("Auto: {e}"))
         }
         #[cfg(any(feature = "serial", feature = "rnode-tcp", target_os = "android"))]
         interface_factory::InterfaceConfig::RNode(c) => {
@@ -8419,7 +10587,13 @@ async fn spawn_interface_with_rnode_startup_options(
                     rnode_startup_options,
                 )
                 .await
-                .map(|spawned| vec![spawned.into()])
+                .map(|spawned| {
+                    let failures = InterfaceFailureWatch::RNode(spawned.driver.watch());
+                    vec![OwnedInterfaceHandle {
+                        hardware_failures: Some(failures),
+                        ..spawned.into()
+                    }]
+                })
                 .map_err(|error| format!("Android USB RNode: {error}"));
             }
 
@@ -8435,7 +10609,13 @@ async fn spawn_interface_with_rnode_startup_options(
                     rnode_startup_options,
                 )
                 .await
-                .map(|spawned| vec![spawned.into()])
+                .map(|spawned| {
+                    let failures = InterfaceFailureWatch::RNode(spawned.driver.watch());
+                    vec![OwnedInterfaceHandle {
+                        hardware_failures: Some(failures),
+                        ..spawned.into()
+                    }]
+                })
                 .map_err(|e| format!("RNode: {e}"))
             }
 
@@ -8454,6 +10634,7 @@ async fn spawn_interface_with_rnode_startup_options(
                     .to_string_lossy()
                     .to_string(),
                 name: c.name.clone(),
+                force_bitrate: None,
             };
             rns_interface::local::spawn_local_client(local_config, id, transport_tx)
                 .await
@@ -8468,9 +10649,9 @@ async fn spawn_interface_with_rnode_startup_options(
                 ));
             }
             // Python runs the server and one peer interface per configured
-            // peer, each named "<name> to <peer>" (I2PInterface.py:793-819).
+            // peer, each named "<name> to <peer>" (I2PInterface.py).
             let mut handles = Vec::new();
-            let mut next = Some(id);
+            let mut ids = std::iter::once(id).chain(further_ids.iter().copied());
             if c.connectable {
                 let mut server_config = rns_interface::i2p::I2PServerConfig::new(&c.name);
                 server_config.sam_host = c.i2p_sam_host.clone();
@@ -8480,7 +10661,7 @@ async fn spawn_interface_with_rnode_startup_options(
                     Some(i2p_key_path(storage_dir, &c.name, &tunnel_identity.0.hash));
                 let (b32_tx, b32_rx) = tokio::sync::watch::channel(None);
                 server_config.b32 = Some(b32_tx);
-                let server_id = next.take().unwrap_or_else(|| next_id(&id_gen));
+                let server_id = ids.next().unwrap_or_else(|| next_id(&id_gen));
                 let server = rns_interface::i2p::spawn_i2p_server(
                     server_config,
                     server_id,
@@ -8502,8 +10683,9 @@ async fn spawn_interface_with_rnode_startup_options(
                 );
                 client_config.sam_host = c.i2p_sam_host.clone();
                 client_config.sam_port = c.i2p_sam_port;
+                client_config.mode = c.mode;
                 client_config.tunnel_identity = Some(tunnel_identity.clone());
-                let peer_id = next.take().unwrap_or_else(|| next_id(&id_gen));
+                let peer_id = ids.next().unwrap_or_else(|| next_id(&id_gen));
                 match rns_interface::i2p::spawn_i2p_client(
                     client_config,
                     peer_id,
@@ -8511,10 +10693,7 @@ async fn spawn_interface_with_rnode_startup_options(
                 )
                 .await
                 {
-                    Ok(client) => handles.push(OwnedInterfaceHandle {
-                        configured_peer: Some(global_ingress_overrides.clone()),
-                        ..client.into()
-                    }),
+                    Ok(client) => handles.push(client.into()),
                     Err(e) => {
                         for spawned in handles {
                             rollback_unreserved_interface(spawned, InterfaceKind::Standard).await;
@@ -8529,7 +10708,7 @@ async fn spawn_interface_with_rnode_startup_options(
             let pipe_config = rns_interface::pipe::PipeInterfaceConfig {
                 name: c.name.clone(),
                 command: c.command.clone(),
-                respawn_delay: c.respawn_delay as f64,
+                respawn_delay: c.respawn_delay,
                 mode: c.mode,
             };
             rns_interface::pipe::spawn_pipe_interface(pipe_config, id, transport_tx)
@@ -8542,7 +10721,7 @@ async fn spawn_interface_with_rnode_startup_options(
             let mut multi_config =
                 rns_interface::rnode_multi::RNodeMultiConfig::new(&c.name, &c.port);
             multi_config.baud_rate = c.baud_rate;
-            multi_config.flow_control = c.flow_control;
+            multi_config.mode = c.mode;
             multi_config.id_interval = c.id_interval;
             multi_config.id_callsign = c.id_callsign.as_ref().map(|s| s.as_bytes().to_vec());
             for sub in &c.subinterfaces {
@@ -8555,7 +10734,6 @@ async fn spawn_interface_with_rnode_startup_options(
                 sub_config.spreading_factor = sub.spreading_factor;
                 sub_config.coding_rate = sub.coding_rate;
                 sub_config.tx_power = sub.tx_power;
-                sub_config.mode = sub.mode;
                 sub_config.flow_control = sub.flow_control;
                 sub_config.outgoing = sub.outgoing;
                 sub_config.st_alock = sub.st_alock;
@@ -8568,18 +10746,26 @@ async fn spawn_interface_with_rnode_startup_options(
                     c.name
                 ));
             }
-            let mut sub_ids = Vec::with_capacity(multi_config.subinterfaces.len());
+            // The parent takes `id`, then one reserved ID per subinterface.
+            let mut reserved = further_ids.iter().copied();
+            let mut sub_ids = Vec::with_capacity(multi_config.subinterfaces.len() + 1);
             sub_ids.push(id);
-            for _ in 1..multi_config.subinterfaces.len() {
-                sub_ids.push(id_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            for _ in 0..multi_config.subinterfaces.len() {
+                sub_ids.push(reserved.next().unwrap_or_else(|| next_id(&id_gen)));
             }
-            rns_interface::rnode_multi::spawn_rnode_multi_interface(
+            rns_interface::rnode_multi::spawn_rnode_multi_interface_observed(
                 multi_config,
                 &sub_ids,
                 transport_tx,
             )
             .await
-            .map(|handles| handles.into_iter().map(Into::into).collect())
+            .map(|spawned| {
+                let mut handles: Vec<OwnedInterfaceHandle> =
+                    spawned.handles.into_iter().map(Into::into).collect();
+                handles[0].hardware_failures =
+                    Some(InterfaceFailureWatch::RNodeMulti(spawned.failures));
+                handles
+            })
             .map_err(|e| format!("RNodeMulti: {e}"))
         }
         #[cfg(feature = "serial")]
@@ -8597,10 +10783,14 @@ async fn spawn_interface_with_rnode_startup_options(
             ax25_config.slottime = c.slottime as u16;
             ax25_config.flow_control = c.flow_control;
             ax25_config.mode = c.mode;
-            rns_interface::ax25kiss::spawn_ax25kiss_interface(ax25_config, id, transport_tx)
-                .await
-                .map(|h| vec![h.into()])
-                .map_err(|e| format!("AX25KISS: {e}"))
+            rns_interface::ax25kiss::spawn_ax25kiss_interface_observed(
+                ax25_config,
+                id,
+                transport_tx,
+            )
+            .await
+            .map(serial_with_failures)
+            .map_err(|e| format!("AX25KISS: {e}"))
         }
         #[cfg(feature = "ble")]
         interface_factory::InterfaceConfig::BleRNode(c) => {
@@ -8616,6 +10806,7 @@ async fn spawn_interface_with_rnode_startup_options(
             config.lt_alock = c.lt_alock;
             config.id_interval = c.id_interval;
             config.id_callsign = c.id_callsign.as_ref().map(|s| s.as_bytes().to_vec());
+            config.pair_unbonded = c.pair_unbonded;
             rns_interface::ble_rnode::spawn_ble_rnode_interface_with_driver_and_options(
                 config,
                 id,
@@ -8636,14 +10827,16 @@ async fn spawn_interface_with_rnode_startup_options(
                 config.connect_timeout_secs = c.connect_timeout;
                 config.max_reconnect_tries = c.max_reconnect_tries;
                 config.tunnel_identity = Some(tunnel_identity.clone());
-                rns_interface::backbone::spawn_backbone_client(config, id, transport_tx)
+                config.bitrate = c.bitrate;
+                config.ifac_size = c.ifac_size;
+                rns_interface::backbone::spawn_backbone_client_observed(config, id, transport_tx)
                     .await
-                    .map(|h| vec![h.into()])
+                    .map(client_with_teardown)
                     .map_err(|e| format!("Backbone client: {e}"))
             } else {
-                let listen_ip = c.listen_on.as_deref().unwrap_or("0.0.0.0");
                 let mut config =
-                    rns_interface::backbone::BackboneServerConfig::new(&c.name, listen_ip, c.port);
+                    rns_interface::backbone::BackboneServerConfig::new(&c.name, "", c.port);
+                config.listen_ip = c.listen_on.clone();
                 config.mode = c.mode;
                 config.prefer_ipv6 = c.prefer_ipv6;
                 config.device = c.device.clone();
@@ -8651,6 +10844,8 @@ async fn spawn_interface_with_rnode_startup_options(
                 config.fast_flapping_threshold = c.fast_flapping_threshold;
                 config.fast_flapping_grace = c.fast_flapping_grace;
                 config.fast_flapping_block_time = c.fast_flapping_block_time;
+                config.bitrate = c.bitrate;
+                config.ifac_size = c.ifac_size;
                 rns_interface::backbone::spawn_backbone_server(
                     config,
                     id,
@@ -8687,6 +10882,47 @@ fn load_or_create_config(path: &Path) -> Result<(Config, bool), ReticulumError> 
     }
 }
 
+/// The persistent transport identity, created when absent. Creation is
+/// exclusive: a daemon and a tool starting together on a fresh directory must
+/// end with one identity, or the RPC key each derives from it differs.
+fn load_or_create_transport_identity(path: &Path) -> Identity {
+    if let Ok(identity) = Identity::from_file(path) {
+        return identity;
+    }
+    let identity = Identity::new();
+    let warn = |error: &dyn std::fmt::Display| {
+        tracing::warn!(path = %path.display(), %error,
+            "failed to persist transport identity — path request identity will change on restart");
+    };
+    if path.exists() {
+        // An unreadable file is replaced.
+        if let Err(e) = identity.to_file(path) {
+            warn(&e);
+        }
+        return identity;
+    }
+    // Unique per call, so two creators never share a staged file.
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+    let staged = path.with_extension(format!(
+        "new.{}.{}",
+        std::process::id(),
+        STAGED.fetch_add(1, Ordering::Relaxed)
+    ));
+    let created = match identity.to_file(&staged) {
+        // A hard link fails when the name exists, so only one creator wins.
+        Ok(()) => std::fs::hard_link(&staged, path),
+        Err(e) => Err(std::io::Error::other(e.to_string())),
+    };
+    let _ = std::fs::remove_file(&staged);
+    match created {
+        Ok(()) => identity,
+        Err(e) => Identity::from_file(path).unwrap_or_else(|_| {
+            warn(&e);
+            identity
+        }),
+    }
+}
+
 fn load_or_create_network_identity(path: &Path) -> Result<Arc<Identity>, ReticulumError> {
     let identity = if path.is_file() {
         Identity::from_file(path).map_err(|e| {
@@ -8711,30 +10947,39 @@ fn load_or_create_network_identity(path: &Path) -> Result<Arc<Identity>, Reticul
     Ok(Arc::new(identity))
 }
 
+/// A section that fails to build stops startup whatever
+/// `panic_on_interface_error` says (Reticulum.py); an unknown type
+/// is only logged, as upstream does for a missing external module. With
+/// `failures`, a failed section is recorded there and the rest are built.
 fn synthesize_interfaces(
     config: &Config,
-    panic_on_interface_error: bool,
+    mut failures: Option<&mut Vec<(String, String)>>,
 ) -> Result<Vec<interface_factory::InterfaceConfig>, ReticulumError> {
     let mut interfaces = Vec::new();
 
     for (name, section) in config.subsections("interfaces") {
         match interface_factory::synthesize_interface(name, section) {
             Ok(iface) => {
-                tracing::info!("configured interface: {name}");
+                tracing::debug!("configured interface: {name}");
                 interfaces.push(iface);
             }
             Err(interface_factory::InterfaceFactoryError::Disabled(_)) => {
                 tracing::debug!("interface {name} is disabled");
             }
-            Err(e) => {
-                if panic_on_interface_error {
-                    return Err(ReticulumError::Interface(format!(
-                        "failed to synthesize interface {name}: {e}"
-                    )));
-                } else {
-                    tracing::warn!("failed to synthesize interface {name}: {e}");
-                }
+            Err(e @ interface_factory::InterfaceFactoryError::UnknownType(_)) => {
+                tracing::error!("failed to synthesize interface {name}: {e}");
             }
+            Err(e) => match failures.as_deref_mut() {
+                Some(failures) => {
+                    tracing::warn!("failed to synthesize interface {name}: {e}");
+                    failures.push((name.to_string(), e.to_string()));
+                }
+                None => {
+                    return Err(ReticulumError::Interface(format!(
+                        "The interface \"{name}\" could not be created: {e}"
+                    )));
+                }
+            },
         }
     }
 
@@ -8790,7 +11035,10 @@ fn clean_cache_dir_at(cache_dir: &Path, ttl: std::time::Duration, now: std::time
     if let Ok(entries) = std::fs::read_dir(cache_dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
-            if file_name.as_encoded_bytes().len() != 32 {
+            // Python matches names of full-hash hex length, (HASHLENGTH//8)*2.
+            // A Resource spool a crash left behind is cleaned the same way.
+            let name = file_name.as_encoded_bytes();
+            if name.len() != 64 && !crate::resource_spool::is_spool_name(name) {
                 continue;
             }
             if let Ok(metadata) = entry.metadata()
@@ -8826,7 +11074,7 @@ pub enum ReticulumError {
     Io(std::io::Error),
     #[error("already initialized")]
     AlreadyInitialized,
-    #[error("no existing shared instance is available")]
+    #[error("No shared instance available, but application that started Reticulum required it")]
     RequiredSharedInstanceUnavailable,
     #[error("transport error: {0}")]
     Transport(String),
@@ -8840,11 +11088,35 @@ mod tests {
     use std::collections::HashSet;
 
     mod autoconnect;
+    mod concurrent_start;
     mod interface_stats;
+    mod manage_interfaces;
     mod tunnels;
 
+    #[test]
+    fn processes_starting_together_end_with_one_transport_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transport_identity");
+        let start = std::sync::Barrier::new(8);
+        let hashes: Vec<_> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        load_or_create_transport_identity(&path).hash
+                    })
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let stored = Identity::from_file(&path).unwrap().hash;
+        assert!(hashes.iter().all(|hash| *hash == stored), "{hashes:?}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     async fn wait_for_registry_len(registry: &InterfaceRegistry, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // An RNode registers only after its 2 s post-open settle.
+        tokio::time::timeout(Duration::from_secs(5), async {
             while registry.len() != expected {
                 tokio::task::yield_now().await;
             }
@@ -8926,7 +11198,9 @@ mod tests {
                 ifac_size: 0,
                 ifac_netname: None,
                 client_target: None,
-                autoconnect_source: None,
+                destination_cost: None,
+                pr_cost: None,
+                spawn: None,
             },
         );
 
@@ -9073,7 +11347,9 @@ mod tests {
                 ifac_size: 0,
                 ifac_netname: None,
                 client_target: None,
-                autoconnect_source: None,
+                destination_cost: None,
+                pr_cost: None,
+                spawn: None,
             },
         );
         drop(registration);
@@ -9102,6 +11378,7 @@ mod tests {
                 receive_path_responses: false,
                 callback_tx,
                 dropped_events: Arc::clone(&dropped_events),
+                paused: Arc::new(AtomicBool::new(false)),
                 result_tx,
             })
             .await
@@ -9111,6 +11388,7 @@ mod tests {
             id: Some(id),
             events,
             dropped_events,
+            paused: Arc::new(AtomicBool::new(false)),
             transport_tx: transport_tx.clone(),
         };
 
@@ -9154,6 +11432,47 @@ mod tests {
         .unwrap();
 
         assert!(post_init.is_none());
+    }
+
+    #[test]
+    fn discovered_ifac_values_drop_blank_and_none() {
+        for (value, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("None"), None),
+            (Some("net"), Some("net")),
+        ] {
+            assert_eq!(
+                discovered_ifac_value(&value.map(str::to_string)).as_deref(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_ifac_post_init_ignores_none_fields() {
+        let post_init = runtime_ifac_post_init(
+            Some(RuntimeInterfaceIfacConfig {
+                network_name: Some("None".to_string()),
+                passphrase: Some("None".to_string()),
+                ifac_size: None,
+            }),
+            16,
+        )
+        .unwrap();
+        assert!(post_init.is_none());
+
+        let post_init = runtime_ifac_post_init(
+            Some(RuntimeInterfaceIfacConfig {
+                network_name: Some("None".to_string()),
+                passphrase: Some("pw".to_string()),
+                ifac_size: None,
+            }),
+            16,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(post_init.ifac_network_name, None);
     }
 
     #[test]
@@ -10186,6 +12505,7 @@ mod tests {
             lt_alock: Some(3.25),
             id_interval: Some(900),
             id_callsign: Some("N0CALL".into()),
+            pair_unbonded: false,
         })
         .expect("valid typed native BLE config");
 
@@ -10862,7 +13182,32 @@ mod tests {
         assert_eq!(rc.control_port, 37429);
         assert!(!rc.enable_transport);
         assert!(rc.use_implicit_proof);
-        assert_eq!(rc.loglevel, 4);
+        assert_eq!(rc.loglevel, 3);
+        assert_eq!(rc.inbound_queue_lengths, InboundQueueLengths::default());
+    }
+
+    #[test]
+    fn test_loglevel_clamps_to_extreme() {
+        for (raw, expected) in [("8", 8), ("9", 8), ("-1", 0), ("7", 7)] {
+            let config = Config::parse(&format!("[logging]\nloglevel = {raw}\n")).unwrap();
+            assert_eq!(
+                ReticulumConfig::from_config(&config).loglevel,
+                expected,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inbound_queue_lengths_apply_only_positive_values() {
+        let config = Config::parse(
+            "[reticulum]\nqlen_in_data = 10\nqlen_in_announce = 0\nqlen_in_pr = -1\nqlen_in_il = 3\n",
+        )
+        .unwrap();
+        let q = ReticulumConfig::from_config(&config).inbound_queue_lengths;
+        assert_eq!((q.data, q.announce, q.pr, q.il), (10, 128, 128, 3));
+        let config = Config::parse("[reticulum]\nqlen_in_il = abc\n").unwrap();
+        assert!(ReticulumConfig::try_from_config(&config).is_err());
     }
 
     #[test]
@@ -10909,12 +13254,40 @@ loglevel = 7
         assert_eq!(rc.shared_instance_type, SharedInstanceType::Tcp);
     }
 
+    /// Python Reticulum.py: Unix sockets serve the shared instance
+    /// only where `platformutils.use_af_unix()` holds, whatever was requested.
+    fn python_unix_request() -> SharedInstanceType {
+        if cfg!(target_os = "linux") || rns_interface::local::is_android() {
+            SharedInstanceType::Unix
+        } else {
+            SharedInstanceType::Tcp
+        }
+    }
+
     #[test]
     fn test_shared_instance_type_explicit_unix() {
         let input = "[reticulum]\nshared_instance_type = Unix\n";
         let config = Config::parse(input).unwrap();
         let rc = ReticulumConfig::from_config(&config);
-        assert_eq!(rc.shared_instance_type, SharedInstanceType::Unix);
+        assert_eq!(rc.shared_instance_type, python_unix_request());
+    }
+
+    #[test]
+    fn test_shared_instance_type_absent_is_the_platform_carrier() {
+        let config = Config::parse("[reticulum]\ninstance_name = other\n").unwrap();
+        let rc = ReticulumConfig::from_config(&config);
+        assert_eq!(rc.shared_instance_type, python_unix_request());
+    }
+
+    #[test]
+    fn test_shared_instance_type_option_follows_the_platform_rule() {
+        let config = Config::parse("[reticulum]\nshared_instance_type = tcp\n").unwrap();
+        let mut rc = ReticulumConfig::from_config(&config);
+        rc.apply_init_options(&InitOptions {
+            shared_instance_type: Some(SharedInstanceType::Unix),
+            ..InitOptions::default()
+        });
+        assert_eq!(rc.shared_instance_type, python_unix_request());
     }
 
     #[test]
@@ -10929,12 +13302,10 @@ loglevel = 7
     }
 
     #[test]
-    fn test_shared_tcp_client_config_has_no_reconnect_cap() {
-        let config = shared_tcp_client_config(12345);
+    fn test_shared_tcp_client_config_uses_local_interface() {
+        let config = shared_tcp_client_config(12345, None);
         assert_eq!(config.name, "SharedInstanceClient");
-        assert_eq!(config.target_host, "127.0.0.1");
-        assert_eq!(config.target_port, 12345);
-        assert_eq!(config.max_reconnect_tries, None);
+        assert_eq!(config.socket_path, "tcp://127.0.0.1:12345");
     }
 
     #[test]
@@ -10963,8 +13334,15 @@ loglevel = 7
             rns_interface::traits::optimise_mtu(1_000_000).unwrap()
         );
 
+        assert_eq!(handle.packet_capacity.max_wire_packet_bytes, handle.mtu);
+
         apply_forced_shared_instance_bitrate(&mut handle, Some(0));
         assert_eq!(handle.bitrate, 1_000_000, "zero is not a usable bitrate");
+
+        apply_forced_shared_instance_bitrate(&mut handle, Some(1_000_000_000));
+        assert_eq!(handle.mtu, 524_288);
+        assert_eq!(handle.packet_capacity.max_clear_packet_bytes, 524_288);
+        assert_eq!(handle.packet_capacity.max_wire_packet_bytes, 524_288);
     }
 
     #[tokio::test]
@@ -11064,17 +13442,52 @@ loglevel = 7
                 TransportQuery::RecallDestination { dest } if dest == destination_hash
             ));
             response_tx
-                .send(TransportQueryResponse::RecalledDestination(Some(
-                    RecalledDestinationRpcEntry {
-                        dest_hash: destination_hash,
-                        public_key,
-                        app_data: Some(b"display name".to_vec()),
-                        ratchet: Some([0xA5; 32]),
-                        hops: 4,
-                        timestamp,
-                    },
-                )))
+                .send(TransportQueryResponse::RecalledDestination(Some({
+                    let mut entry = RecalledDestinationRpcEntry::default();
+                    entry.dest_hash = destination_hash;
+                    entry.public_key = public_key;
+                    entry.app_data = Some(b"display name".to_vec());
+                    entry.ratchet = Some([0xA5; 32]);
+                    entry.hops = 4;
+                    entry.timestamp = timestamp;
+                    entry
+                })))
                 .expect("recall response receiver");
+            for expected in ["stamp value", "link cost"] {
+                let TransportMessage::Rpc { query, response_tx } =
+                    transport_rx.recv().await.expect("stamp query")
+                else {
+                    panic!("expected transport RPC");
+                };
+                let value = match (expected, query) {
+                    ("stamp value", TransportQuery::RecallStampValue { dest })
+                        if dest == destination_hash =>
+                    {
+                        Some(25.5)
+                    }
+                    ("link cost", TransportQuery::RecallLinkCost { dest })
+                        if dest == destination_hash =>
+                    {
+                        Some(12.5)
+                    }
+                    (_, other) => panic!("expected {expected} query, got {other:?}"),
+                };
+                response_tx
+                    .send(TransportQueryResponse::FloatResult(value))
+                    .expect("stamp response receiver");
+            }
+            let TransportMessage::Rpc { query, response_tx } =
+                transport_rx.recv().await.expect("use query")
+            else {
+                panic!("expected transport RPC");
+            };
+            assert!(matches!(
+                query,
+                TransportQuery::UseDestination { dest } if dest == destination_hash
+            ));
+            response_tx
+                .send(TransportQueryResponse::BoolResult(true))
+                .expect("use response receiver");
         });
 
         let mut handle = dummy_handle();
@@ -11091,6 +13504,8 @@ loglevel = 7
             Some(b"display name".as_slice())
         );
         assert_eq!(recalled.ratchet, Some([0xA5; 32]));
+        assert_eq!(recalled.stamp_value, Some(25.5));
+        assert_eq!(recalled.link_cost, Some(12.5));
         assert_eq!(recalled.hops, 4);
         assert_eq!(
             recalled
@@ -11128,16 +13543,16 @@ loglevel = 7
                 TransportQuery::RecallDestination { dest } if dest == destination_hash
             ));
             response_tx
-                .send(TransportQueryResponse::RecalledDestination(Some(
-                    RecalledDestinationRpcEntry {
-                        dest_hash: destination_hash,
-                        public_key,
-                        app_data: None,
-                        ratchet: None,
-                        hops: 1,
-                        timestamp: 1.0,
-                    },
-                )))
+                .send(TransportQueryResponse::RecalledDestination(Some({
+                    let mut entry = RecalledDestinationRpcEntry::default();
+                    entry.dest_hash = destination_hash;
+                    entry.public_key = public_key;
+                    entry.app_data = None;
+                    entry.ratchet = None;
+                    entry.hops = 1;
+                    entry.timestamp = 1.0;
+                    entry
+                })))
                 .unwrap();
 
             let TransportMessage::SendPacket {
@@ -11183,6 +13598,8 @@ loglevel = 7
             result_tx.send(true).unwrap();
             receipt.status_tx.send_replace(ReceiptUpdate::Delivered {
                 rtt: Duration::from_millis(42),
+                proof_hash: None,
+                metrics: Default::default(),
             });
         });
 
@@ -11235,16 +13652,16 @@ loglevel = 7
                     TransportQuery::RecallDestination { dest } if dest == destination_hash
                 ));
                 response_tx
-                    .send(TransportQueryResponse::RecalledDestination(Some(
-                        RecalledDestinationRpcEntry {
-                            dest_hash: destination_hash,
-                            public_key,
-                            app_data: None,
-                            ratchet: None,
-                            hops: 1,
-                            timestamp: 1.0,
-                        },
-                    )))
+                    .send(TransportQueryResponse::RecalledDestination(Some({
+                        let mut entry = RecalledDestinationRpcEntry::default();
+                        entry.dest_hash = destination_hash;
+                        entry.public_key = public_key;
+                        entry.app_data = None;
+                        entry.ratchet = None;
+                        entry.hops = 1;
+                        entry.timestamp = 1.0;
+                        entry
+                    })))
                     .unwrap();
 
                 let TransportMessage::SendPacket {
@@ -11317,16 +13734,16 @@ loglevel = 7
                 panic!("expected recall query");
             };
             response_tx
-                .send(TransportQueryResponse::RecalledDestination(Some(
-                    RecalledDestinationRpcEntry {
-                        dest_hash: destination_hash,
-                        public_key,
-                        app_data: None,
-                        ratchet: None,
-                        hops: 1,
-                        timestamp: 1.0,
-                    },
-                )))
+                .send(TransportQueryResponse::RecalledDestination(Some({
+                    let mut entry = RecalledDestinationRpcEntry::default();
+                    entry.dest_hash = destination_hash;
+                    entry.public_key = public_key;
+                    entry.app_data = None;
+                    entry.ratchet = None;
+                    entry.hops = 1;
+                    entry.timestamp = 1.0;
+                    entry
+                })))
                 .unwrap();
             let TransportMessage::SendPacket { result_tx, .. } =
                 transport_rx.recv().await.expect("packet send")
@@ -11371,17 +13788,30 @@ loglevel = 7
                 TransportQuery::RecallDestination { dest } if dest == destination_hash
             ));
             response_tx
-                .send(TransportQueryResponse::RecalledDestination(Some(
-                    RecalledDestinationRpcEntry {
-                        dest_hash: destination_hash,
-                        public_key: remote_public_key,
-                        app_data: None,
-                        ratchet: None,
-                        hops: 7,
-                        timestamp: 1_700_000_000.0,
-                    },
-                )))
+                .send(TransportQueryResponse::RecalledDestination(Some({
+                    let mut entry = RecalledDestinationRpcEntry::default();
+                    entry.dest_hash = destination_hash;
+                    entry.public_key = remote_public_key;
+                    entry.app_data = None;
+                    entry.ratchet = None;
+                    entry.hops = 7;
+                    entry.timestamp = 1_700_000_000.0;
+                    entry
+                })))
                 .expect("recall response receiver");
+
+            let TransportMessage::Rpc { query, response_tx } =
+                transport_rx.recv().await.expect("hop query")
+            else {
+                panic!("expected transport RPC");
+            };
+            assert!(matches!(
+                query,
+                TransportQuery::HopsTo { dest } if dest == destination_hash
+            ));
+            response_tx
+                .send(TransportQueryResponse::IntResult(3))
+                .expect("hop response");
         });
 
         let mut handle = dummy_handle();
@@ -11392,6 +13822,7 @@ loglevel = 7
             client_label: "example.client".to_string(),
             identify: true,
             track_phy_stats: true,
+            inbound_reassembly_limit: Some(7),
         };
         let config = handle
             .resolve_link_session_config(destination_hash, &options)
@@ -11399,11 +13830,12 @@ loglevel = 7
             .unwrap();
         assert_eq!(config.destination_hash, destination_hash);
         assert_eq!(config.remote_public_key, remote_public_key);
-        assert_eq!(config.hops, 7);
+        assert_eq!(config.hops, 3, "the path's hops, not the announce's");
         assert_eq!(config.establishment_timeout, Duration::ZERO);
         assert_eq!(config.client_label, "example.client");
         assert!(config.track_phy_stats);
         assert!(config.identify);
+        assert_eq!(config.inbound_reassembly_limit, Some(7));
         responder.await.unwrap();
     }
 
@@ -11437,16 +13869,16 @@ loglevel = 7
                 panic!("expected transport RPC");
             };
             response_tx
-                .send(TransportQueryResponse::RecalledDestination(Some(
-                    RecalledDestinationRpcEntry {
-                        dest_hash: destination_hash,
-                        public_key: remote_public_key,
-                        app_data: None,
-                        ratchet: None,
-                        hops: 7,
-                        timestamp: 1_700_000_001.0,
-                    },
-                )))
+                .send(TransportQueryResponse::RecalledDestination(Some({
+                    let mut entry = RecalledDestinationRpcEntry::default();
+                    entry.dest_hash = destination_hash;
+                    entry.public_key = remote_public_key;
+                    entry.app_data = None;
+                    entry.ratchet = None;
+                    entry.hops = 7;
+                    entry.timestamp = 1_700_000_001.0;
+                    entry
+                })))
                 .expect("second recall response");
 
             let TransportMessage::Rpc { query, response_tx } =
@@ -11534,16 +13966,16 @@ loglevel = 7
                 panic!("expected transport RPC");
             };
             response_tx
-                .send(TransportQueryResponse::RecalledDestination(Some(
-                    RecalledDestinationRpcEntry {
-                        dest_hash: destination_hash,
-                        public_key: remote_public_key,
-                        app_data: None,
-                        ratchet: None,
-                        hops: 2,
-                        timestamp: 1_700_000_002.0,
-                    },
-                )))
+                .send(TransportQueryResponse::RecalledDestination(Some({
+                    let mut entry = RecalledDestinationRpcEntry::default();
+                    entry.dest_hash = destination_hash;
+                    entry.public_key = remote_public_key;
+                    entry.app_data = None;
+                    entry.ratchet = None;
+                    entry.hops = 2;
+                    entry.timestamp = 1_700_000_002.0;
+                    entry
+                })))
                 .expect("recall response receiver");
         });
 
@@ -11559,29 +13991,6 @@ loglevel = 7
     }
 
     #[tokio::test]
-    async fn send_to_rejects_oversized_single_payload_before_transport_work() {
-        let destination_identity = Identity::new();
-        let destination = Destination::new(
-            Some(&destination_identity),
-            Direction::Out,
-            DestType::Single,
-            "send.large",
-        )
-        .unwrap();
-        let handle = dummy_handle();
-        let payload = vec![0u8; rns_wire::constants::SINGLE_PACKET_ENCRYPTED_MDU + 1];
-
-        assert!(matches!(
-            handle
-                .send_to(&destination, &payload, SendOptions::default())
-                .await,
-            Err(SendError::PayloadTooLarge { actual, max })
-                if actual == payload.len()
-                    && max == rns_wire::constants::SINGLE_PACKET_ENCRYPTED_MDU
-        ));
-    }
-
-    #[tokio::test]
     async fn typed_path_queries_validate_and_filter_actor_responses() {
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(7);
         let destination_hash = [0x51; 16];
@@ -11594,27 +14003,37 @@ loglevel = 7
                 TransportQueryResponse::FloatResult(Some(1_000.0)),
                 TransportQueryResponse::IntResult(1_024),
                 TransportQueryResponse::PathTable(vec![
-                    rns_transport::messages::PathTableRpcEntry {
-                        hash: [0x61; 16],
-                        timestamp: 1.0,
-                        via: None,
-                        hops: 2,
-                        expires: 2.0,
-                        interface: "short".to_string(),
-                        interface_id: 1,
-                        interface_mode: rns_transport::constants::InterfaceMode::Full,
-                        interface_role: rns_transport::messages::InterfaceRole::Normal,
+                    {
+                        let mut entry = rns_transport::messages::PathTableRpcEntry::default();
+                        entry.hash = [0x61; 16];
+                        entry.timestamp = 1.0;
+                        entry.via = None;
+                        entry.hops = 2;
+                        entry.expires = 2.0;
+                        entry.value = None;
+                        entry.used = 0.0;
+                        entry.lr_cost = None;
+                        entry.interface = "short".to_string();
+                        entry.interface_id = 1;
+                        entry.interface_mode = rns_transport::constants::InterfaceMode::Full;
+                        entry.interface_role = rns_transport::messages::InterfaceRole::Normal;
+                        entry
                     },
-                    rns_transport::messages::PathTableRpcEntry {
-                        hash: [0x62; 16],
-                        timestamp: 1.0,
-                        via: None,
-                        hops: 8,
-                        expires: 2.0,
-                        interface: "long".to_string(),
-                        interface_id: 2,
-                        interface_mode: rns_transport::constants::InterfaceMode::Gateway,
-                        interface_role: rns_transport::messages::InterfaceRole::Normal,
+                    {
+                        let mut entry = rns_transport::messages::PathTableRpcEntry::default();
+                        entry.hash = [0x62; 16];
+                        entry.timestamp = 1.0;
+                        entry.via = None;
+                        entry.hops = 8;
+                        entry.expires = 2.0;
+                        entry.value = None;
+                        entry.used = 0.0;
+                        entry.lr_cost = None;
+                        entry.interface = "long".to_string();
+                        entry.interface_id = 2;
+                        entry.interface_mode = rns_transport::constants::InterfaceMode::Gateway;
+                        entry.interface_role = rns_transport::messages::InterfaceRole::Normal;
+                        entry
                     },
                 ]),
             ] {
@@ -11738,38 +14157,36 @@ loglevel = 7
     #[tokio::test]
     async fn typed_interface_stats_normalize_totals_and_optional_metadata() {
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(1);
-        let first = rns_transport::messages::InterfaceStatRpcEntry {
-            id: 1,
-            name: "one".to_string(),
-            rx_bytes: 10,
-            tx_bytes: 20,
-            rx_rate: 2,
-            tx_rate: 3,
-            online: true,
-            bitrate: 115_200,
-            mtu: 500,
-            mode: "Full".to_string(),
-            role: "normal".to_string(),
-            announce_queue: Some(0),
-            held_announces: 0,
-            incoming_announce_frequency: 0.0,
-            outgoing_announce_frequency: 0.0,
-            incoming_pr_frequency: 0.0,
-            outgoing_pr_frequency: 0.0,
-            burst_active: false,
-            burst_activated: 0.0,
-            pr_burst_active: false,
-            pr_burst_activated: 0.0,
-            clients: None,
-            blocked_ips: None,
-            announce_rate_target: None,
-            announce_rate_grace: None,
-            announce_rate_penalty: None,
-            announce_cap: 0.02,
-            ifac_size: 0,
-            tx_drops: 0,
-            ..Default::default()
-        };
+        let mut first = rns_transport::messages::InterfaceStatRpcEntry::default();
+        first.id = 1;
+        first.name = "one".to_string();
+        first.rx_bytes = 10;
+        first.tx_bytes = 20;
+        first.rx_rate = 2;
+        first.tx_rate = 3;
+        first.online = true;
+        first.bitrate = 115_200;
+        first.mtu = 500;
+        first.mode = "Full".to_string();
+        first.role = "normal".to_string();
+        first.announce_queue = Some(0);
+        first.held_announces = 0;
+        first.incoming_announce_frequency = 0.0;
+        first.outgoing_announce_frequency = 0.0;
+        first.incoming_pr_frequency = 0.0;
+        first.outgoing_pr_frequency = 0.0;
+        first.burst_active = false;
+        first.burst_activated = 0.0;
+        first.pr_burst_active = false;
+        first.pr_burst_activated = 0.0;
+        first.clients = None;
+        first.blocked_ips = None;
+        first.announce_rate_target = None;
+        first.announce_rate_grace = None;
+        first.announce_rate_penalty = None;
+        first.announce_cap = 0.02;
+        first.ifac_size = None;
+        first.tx_drops = 0;
         let mut second = first.clone();
         second.id = 2;
         second.name = "two".to_string();
@@ -11808,6 +14225,43 @@ loglevel = 7
         assert_eq!(stats.probe_responder, None);
         assert_eq!(stats.rss_bytes, None);
         responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipt_timeout_without_transport_answers_uses_upstream_fallbacks() {
+        let handle = dummy_handle();
+        assert_eq!(
+            handle.default_packet_receipt_timeout([0x41; 16]).await,
+            Duration::from_secs_f64(
+                rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT
+                    * (1.0 + f64::from(rns_transport::constants::PATHFINDER_M))
+            )
+        );
+    }
+
+    #[test]
+    fn client_blackhole_forwards_no_reason_for_an_unlabelled_entry() {
+        use rns_transport::blackhole::BlackholeReason;
+        let reason_of = |reason, reason_label: Option<&str>| match transport_query_to_rpc_request(
+            &TransportQuery::BlackholeIdentity {
+                hash: [0x31; 16],
+                ttl: None,
+                reason,
+                reason_label: reason_label.map(str::to_string),
+            },
+        ) {
+            Some(crate::rpc::RpcRequest::BlackholeIdentity { reason, .. }) => reason,
+            other => panic!("unexpected request: {other:?}"),
+        };
+        assert_eq!(reason_of(BlackholeReason::Manual, None), None);
+        assert_eq!(
+            reason_of(BlackholeReason::Manual, Some("spam")).as_deref(),
+            Some("spam")
+        );
+        assert_eq!(
+            reason_of(BlackholeReason::RateLimit, None).as_deref(),
+            Some("rate_limit")
+        );
     }
 
     #[tokio::test]
@@ -11873,49 +14327,49 @@ loglevel = 7
         let interface_name = "authoritative-link".to_string();
         let missing_mtu_interface_name = "python-interface-without-mtu".to_string();
         let ambiguous_interface_name = "duplicate-name".to_string();
-        let master_path = rns_transport::messages::PathTableRpcEntry {
-            hash: destination_hash,
-            timestamp: 1.0,
-            via: Some([0x54; 16]),
-            hops: 6,
-            expires: 2.0,
-            interface: interface_name.clone(),
-            interface_id: 81,
-            interface_mode: rns_transport::constants::InterfaceMode::Full,
-            interface_role: rns_transport::messages::InterfaceRole::Normal,
-        };
-        let master_interface = rns_transport::messages::InterfaceStatRpcEntry {
-            id: 81,
-            name: interface_name.clone(),
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_rate: 0,
-            tx_rate: 0,
-            online: true,
-            bitrate: 128_000,
-            mtu: 1_200,
-            mode: "Full".to_string(),
-            role: "normal".to_string(),
-            announce_queue: Some(0),
-            held_announces: 0,
-            incoming_announce_frequency: 0.0,
-            outgoing_announce_frequency: 0.0,
-            incoming_pr_frequency: 0.0,
-            outgoing_pr_frequency: 0.0,
-            burst_active: false,
-            burst_activated: 0.0,
-            pr_burst_active: false,
-            pr_burst_activated: 0.0,
-            clients: None,
-            blocked_ips: None,
-            announce_rate_target: None,
-            announce_rate_grace: None,
-            announce_rate_penalty: None,
-            announce_cap: 0.02,
-            ifac_size: 0,
-            tx_drops: 0,
-            ..Default::default()
-        };
+        let mut master_path = rns_transport::messages::PathTableRpcEntry::default();
+        master_path.hash = destination_hash;
+        master_path.timestamp = 1.0;
+        master_path.via = Some([0x54; 16]);
+        master_path.hops = 6;
+        master_path.expires = 2.0;
+        master_path.value = None;
+        master_path.used = 0.0;
+        master_path.lr_cost = None;
+        master_path.interface = interface_name.clone();
+        master_path.interface_id = 81;
+        master_path.interface_mode = rns_transport::constants::InterfaceMode::Full;
+        master_path.interface_role = rns_transport::messages::InterfaceRole::Normal;
+        let mut master_interface = rns_transport::messages::InterfaceStatRpcEntry::default();
+        master_interface.id = 81;
+        master_interface.name = interface_name.clone();
+        master_interface.rx_bytes = 0;
+        master_interface.tx_bytes = 0;
+        master_interface.rx_rate = 0;
+        master_interface.tx_rate = 0;
+        master_interface.online = true;
+        master_interface.bitrate = 128_000;
+        master_interface.mtu = 1_200;
+        master_interface.mode = "Full".to_string();
+        master_interface.role = "normal".to_string();
+        master_interface.announce_queue = Some(0);
+        master_interface.held_announces = 0;
+        master_interface.incoming_announce_frequency = 0.0;
+        master_interface.outgoing_announce_frequency = 0.0;
+        master_interface.incoming_pr_frequency = 0.0;
+        master_interface.outgoing_pr_frequency = 0.0;
+        master_interface.burst_active = false;
+        master_interface.burst_activated = 0.0;
+        master_interface.pr_burst_active = false;
+        master_interface.pr_burst_activated = 0.0;
+        master_interface.clients = None;
+        master_interface.blocked_ips = None;
+        master_interface.announce_rate_target = None;
+        master_interface.announce_rate_grace = None;
+        master_interface.announce_rate_penalty = None;
+        master_interface.announce_cap = 0.02;
+        master_interface.ifac_size = None;
+        master_interface.tx_drops = 0;
         let mut missing_mtu_interface = master_interface.clone();
         missing_mtu_interface.id = 82;
         missing_mtu_interface.name = missing_mtu_interface_name.clone();
@@ -11960,6 +14414,9 @@ loglevel = 7
                     }
                     TransportQuery::GetInterfaceStats => {
                         TransportQueryResponse::InterfaceStats(master_interfaces.clone())
+                    }
+                    TransportQuery::GetTrafficTotals => {
+                        TransportQueryResponse::TrafficTotals(Default::default())
                     }
                     other => panic!("unexpected authoritative query: {other:?}"),
                 };
@@ -12030,13 +14487,6 @@ loglevel = 7
         );
         assert_eq!(
             handle
-                .next_hop_hardware_mtu(destination_hash)
-                .await
-                .unwrap(),
-            Some(1_200)
-        );
-        assert_eq!(
-            handle
                 .next_hop_per_bit_latency(destination_hash)
                 .await
                 .unwrap(),
@@ -12051,27 +14501,11 @@ loglevel = 7
         );
         assert_eq!(
             handle
-                .next_hop_hardware_mtu(missing_mtu_destination)
-                .await
-                .unwrap(),
-            None,
-            "Python-compatible stats without MTU must remain unknown"
-        );
-        assert_eq!(
-            handle
                 .next_hop_bitrate(ambiguous_destination)
                 .await
                 .unwrap(),
             None,
             "duplicate interface names must not select an arbitrary bitrate"
-        );
-        assert_eq!(
-            handle
-                .next_hop_hardware_mtu(ambiguous_destination)
-                .await
-                .unwrap(),
-            None,
-            "duplicate interface names must not select an arbitrary MTU"
         );
         assert_eq!(
             handle
@@ -12086,6 +14520,14 @@ loglevel = 7
             0,
             "typed client metrics must ignore divergent local actor state"
         );
+        assert_eq!(
+            handle
+                .next_hop_hardware_mtu(destination_hash)
+                .await
+                .unwrap(),
+            Some(9),
+            "a client's next hop is its own shared-instance interface"
+        );
 
         rpc_shutdown.trigger();
         server.await.unwrap().unwrap();
@@ -12095,21 +14537,36 @@ loglevel = 7
 
     struct StaticStamper;
     impl DiscoveryStamper for StaticStamper {
-        fn generate(&self, _infohash: &[u8; 32], _target_value: u8) -> Option<Vec<u8>> {
+        fn generate(
+            &self,
+            _infohash: &[u8; 32],
+            _target_value: f64,
+            _ctl: &rns_identity::stamps::StampControl,
+        ) -> Option<Vec<u8>> {
             Some(vec![0xAB; 32])
         }
-        fn value(&self, _infohash: &[u8; 32], _stamp: &[u8]) -> u8 {
-            16
+        fn value(&self, _infohash: &[u8; 32], _stamp: &[u8]) -> f64 {
+            16.0
         }
-        fn valid(&self, _infohash: &[u8; 32], _stamp: &[u8], required_value: u8) -> bool {
-            required_value <= 16
+        fn valid(&self, _infohash: &[u8; 32], _stamp: &[u8], required_value: f64) -> bool {
+            required_value <= 16.0
         }
     }
 
     fn discovery_actor() -> (ReticulumHandle, tokio::task::JoinHandle<()>) {
         let mut handle = dummy_handle();
-        let (mut actor, tx) = rns_transport::actor::TransportActor::new();
-        actor.transport_identity_hash = Some(handle.transport_identity.hash);
+        let mut options = rns_transport::actor::TransportActorOptions::default();
+        options.static_transport_identity = true;
+        let (actor, tx) = rns_transport::actor::TransportActor::new_with_options(
+            4096,
+            rns_transport::constants::HASHLIST_MAXSIZE,
+            Default::default(),
+            options,
+        );
+        tx.try_send(TransportMessage::SetTransportIdentity {
+            identity_hash: handle.transport_identity.hash,
+        })
+        .unwrap();
         handle.transport_tx = tx;
         handle.announce_dispatch = actor.announce_dispatch_handle();
         (handle, tokio::spawn(actor.run()))
@@ -12136,9 +14593,18 @@ loglevel = 7
         (tx, rx)
     }
 
+    async fn run_discovery_announcer_with(
+        handle: ReticulumHandle,
+        stamper: Arc<dyn DiscoveryStamper + Send + Sync>,
+        locals: Vec<LocalDiscoveryInterface>,
+    ) {
+        *handle.discovery.local_interfaces.lock().await = locals;
+        run_discovery_announcer(handle, stamper).await;
+    }
+
     fn advertised_service(id: u64, encrypted: bool) -> LocalDiscoveryInterface {
         let mut config = DiscoveryInterfaceConfig::backbone(
-            format!("service-{id}"),
+            Some(format!("service-{id}")),
             "relay.example.org".into(),
             4242,
         );
@@ -12148,7 +14614,20 @@ loglevel = 7
             config,
             online: None,
             reachable_on: None,
+            location_cmd: None,
         }
+    }
+
+    /// The link manager paces its tick on the std clock and spins under a
+    /// paused clock, so the runtime never idles into auto-advance; step it.
+    fn drive_paused_clock() -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async {
+            loop {
+                tokio::time::advance(Duration::from_millis(250)).await;
+                // Lets blocking stamp jobs finish within a step of tokio time.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
     }
 
     fn read_discovery_packet(
@@ -12169,7 +14648,7 @@ loglevel = 7
                 .hash
         );
         let blob = announce.app_data.unwrap();
-        let body = if blob[0] & rns_transport::discovery::FLAG_ENCRYPTED != 0 {
+        let body = if blob[0] & rns_transport::discovery::constants::FLAG_ENCRYPTED != 0 {
             handle
                 .network_identity
                 .as_ref()
@@ -12186,69 +14665,86 @@ loglevel = 7
         info
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn discovery_publisher_registers_selected_signer_and_multiple_services() {
+        let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
+        let mut runs = Vec::new();
         for (mode, network, encrypted) in [
             (InterfaceMode::Full, false, false),
             (InterfaceMode::Gateway, true, false),
             (InterfaceMode::Boundary, true, true),
         ] {
-            let (mut handle, actor) = discovery_actor();
-            if network {
-                handle.network_identity = Some(Arc::new(Identity::new()));
-            }
-            let (_, mut sink) = discovery_egress(&handle, 1, mode, 8).await;
-            let mut radio = advertised_service(43, encrypted);
-            radio.config.interface_type = "RNodeInterface".into();
-            radio.config.reachable_on = None;
-            radio.config.port = None;
-            radio.config.frequency = Some(915_000_000);
-            radio.config.bandwidth = Some(125_000);
-            radio.config.spreading_factor = Some(8);
-            radio.config.coding_rate = Some(5);
-            let publisher = tokio::spawn(run_discovery_announcer(
-                handle.clone(),
-                Arc::new(StaticStamper),
-                vec![advertised_service(42, encrypted), radio],
-            ));
-            let mut names = HashSet::new();
-            for _ in 0..2 {
-                let raw = tokio::time::timeout(Duration::from_secs(3), sink.recv())
+            runs.push(tokio::spawn(async move {
+                let (mut handle, actor) = discovery_actor();
+                if network {
+                    handle.network_identity = Some(Arc::new(Identity::new()));
+                }
+                let (_, mut sink) = discovery_egress(&handle, 1, mode, 8).await;
+                let mut radio = advertised_service(43, encrypted);
+                radio.config.interface_type = "RNodeInterface".into();
+                radio.config.reachable_on = None;
+                radio.config.port = None;
+                radio.config.frequency = Some(915_000_000);
+                radio.config.bandwidth = Some(125_000);
+                radio.config.spreading_factor = Some(8);
+                radio.config.coding_rate = Some(5);
+                let publisher = tokio::spawn(run_discovery_announcer_with(
+                    handle.clone(),
+                    Arc::new(StaticStamper),
+                    vec![advertised_service(42, encrypted), radio],
+                ));
+                // Python waits one job interval, then announces one interface per pass.
+                let started = tokio::time::Instant::now();
+                let mut names = HashSet::new();
+                let mut arrivals = Vec::new();
+                for _ in 0..2 {
+                    let raw = tokio::time::timeout(Duration::from_secs(70), sink.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    arrivals.push(started.elapsed());
+                    names.insert(read_discovery_packet(&raw, &handle).name);
+                }
+                assert!(arrivals[0] >= Duration::from_secs(60), "{arrivals:?}");
+                assert!(
+                    arrivals[1] - arrivals[0] >= Duration::from_secs(60),
+                    "{arrivals:?}"
+                );
+                assert_eq!(
+                    names,
+                    HashSet::from(["service-42".to_string(), "service-43".to_string()])
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(1200), sink.recv())
+                        .await
+                        .is_err(),
+                    "admitted services must not replay"
+                );
+                handle.shutdown.trigger();
+                tokio::time::timeout(Duration::from_secs(2), publisher)
                     .await
                     .unwrap()
                     .unwrap();
-                names.insert(read_discovery_packet(&raw, &handle).name);
-            }
-            assert_eq!(
-                names,
-                HashSet::from(["service-42".to_string(), "service-43".to_string()])
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(1200), sink.recv())
+                handle
+                    .transport_tx
+                    .send(TransportMessage::Shutdown)
                     .await
-                    .is_err(),
-                "admitted services must not replay"
-            );
-            handle.shutdown.trigger();
-            tokio::time::timeout(Duration::from_secs(2), publisher)
-                .await
-                .unwrap()
-                .unwrap();
-            handle
-                .transport_tx
-                .send(TransportMessage::Shutdown)
-                .await
-                .unwrap();
-            actor.await.unwrap();
+                    .unwrap();
+                actor.await.unwrap();
+            }));
+        }
+        for run in runs {
+            run.await.unwrap();
         }
     }
 
     /// An interface announces the address it learns at runtime
-    /// (Discovery.py:215-216); a later change waits for the interval instead
+    /// (Discovery.py); a later change waits for the interval instead
     /// of announcing at once, so a flapping address cannot flood announces.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn discovery_publisher_announces_a_learned_address_on_its_interval() {
+        let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
         let (handle, actor) = discovery_actor();
         let (_, mut sink) = discovery_egress(&handle, 1, InterfaceMode::Full, 8).await;
@@ -12258,12 +14754,12 @@ loglevel = 7
         i2p.config.reachable_on = None;
         i2p.config.port = None;
         i2p.reachable_on = Some(reachable_on);
-        let publisher = tokio::spawn(run_discovery_announcer(
+        let publisher = tokio::spawn(run_discovery_announcer_with(
             handle.clone(),
             Arc::new(StaticStamper),
             vec![i2p],
         ));
-        let raw = tokio::time::timeout(Duration::from_secs(3), sink.recv())
+        let raw = tokio::time::timeout(Duration::from_secs(70), sink.recv())
             .await
             .unwrap()
             .unwrap();
@@ -12291,8 +14787,9 @@ loglevel = 7
         actor.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn discovery_publisher_recovers_eligibility_fifo_and_services_attached_path_requests() {
+        let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
         let (mut handle, actor) = discovery_actor();
         handle.network_identity = Some(Arc::new(Identity::new()));
@@ -12300,7 +14797,7 @@ loglevel = 7
         let online = Arc::new(AtomicBool::new(false));
         let mut local = advertised_service(42, false);
         local.online = Some(online.clone());
-        let publisher = tokio::spawn(run_discovery_announcer(
+        let publisher = tokio::spawn(run_discovery_announcer_with(
             handle.clone(),
             Arc::new(StaticStamper),
             vec![local],
@@ -12319,7 +14816,7 @@ loglevel = 7
         );
         let (full_tx, mut full) = discovery_egress(&handle, 2, InterfaceMode::Full, 1).await;
         full_tx.send(Bytes::from_static(b"busy")).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::sleep(Duration::from_secs(61)).await;
         assert_eq!(full.recv().await.unwrap(), Bytes::from_static(b"busy"));
         let raw = tokio::time::timeout(Duration::from_secs(3), full.recv())
             .await
@@ -12408,18 +14905,24 @@ loglevel = 7
         actor.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn discovery_publisher_recalls_pending_service_when_it_goes_offline() {
+        let _clock = drive_paused_clock();
         struct CountedStamper(AtomicU64);
         impl DiscoveryStamper for CountedStamper {
-            fn generate(&self, hash: &[u8; 32], value: u8) -> Option<Vec<u8>> {
+            fn generate(
+                &self,
+                hash: &[u8; 32],
+                value: f64,
+                ctl: &rns_identity::stamps::StampControl,
+            ) -> Option<Vec<u8>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                StaticStamper.generate(hash, value)
+                StaticStamper.generate(hash, value, ctl)
             }
-            fn value(&self, hash: &[u8; 32], stamp: &[u8]) -> u8 {
+            fn value(&self, hash: &[u8; 32], stamp: &[u8]) -> f64 {
                 StaticStamper.value(hash, stamp)
             }
-            fn valid(&self, hash: &[u8; 32], stamp: &[u8], value: u8) -> bool {
+            fn valid(&self, hash: &[u8; 32], stamp: &[u8], value: f64) -> bool {
                 StaticStamper.valid(hash, stamp, value)
             }
         }
@@ -12431,13 +14934,13 @@ loglevel = 7
         let mut local = advertised_service(42, false);
         local.online = Some(online.clone());
         let stamper = Arc::new(CountedStamper(AtomicU64::new(0)));
-        let publisher = tokio::spawn(run_discovery_announcer(
+        let publisher = tokio::spawn(run_discovery_announcer_with(
             handle.clone(),
             stamper.clone(),
             vec![local],
         ));
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert_eq!(stamper.0.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        real_time_until("the search runs", || stamper.0.load(Ordering::Relaxed) == 1).await;
         online.store(false, Ordering::Release);
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(sink.recv().await.unwrap(), Bytes::from_static(b"busy"));
@@ -12471,8 +14974,172 @@ loglevel = 7
         actor.await.unwrap();
     }
 
-    #[tokio::test]
+    /// Waits in real time on a blocking stamp thread: the driven paused clock
+    /// would lapse a tokio timeout before the thread's next poll.
+    async fn real_time_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Holds every search after the first `free` until released or cancelled.
+    struct GatedStamper {
+        free: u64,
+        calls: AtomicU64,
+        release: AtomicBool,
+        resumed: AtomicBool,
+        cancelled: AtomicBool,
+    }
+
+    impl GatedStamper {
+        fn new(free: u64) -> Arc<Self> {
+            Arc::new(Self {
+                free,
+                calls: AtomicU64::new(0),
+                release: AtomicBool::new(false),
+                resumed: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl DiscoveryStamper for GatedStamper {
+        fn generate(
+            &self,
+            hash: &[u8; 32],
+            value: f64,
+            ctl: &rns_identity::stamps::StampControl,
+        ) -> Option<Vec<u8>> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) >= self.free {
+                while !self.release.load(Ordering::Relaxed) {
+                    if ctl.cancel.load(Ordering::Relaxed) {
+                        self.cancelled.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                self.resumed.store(true, Ordering::Relaxed);
+            }
+            StaticStamper.generate(hash, value, ctl)
+        }
+        fn value(&self, hash: &[u8; 32], stamp: &[u8]) -> f64 {
+            StaticStamper.value(hash, stamp)
+        }
+        fn valid(&self, hash: &[u8; 32], stamp: &[u8], value: f64) -> bool {
+            StaticStamper.valid(hash, stamp, value)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_publisher_sends_once_when_admitted_during_generation() {
+        let _clock = drive_paused_clock();
+        let (handle, actor) = discovery_actor();
+        let (tx, mut sink) =
+            discovery_egress(&handle, 1, rns_interface::traits::InterfaceMode::Full, 1).await;
+        tx.send(Bytes::from_static(b"busy")).await.unwrap();
+        let second_online = Arc::new(AtomicBool::new(false));
+        let mut second = advertised_service(43, false);
+        second.online = Some(second_online.clone());
+        let stamper = GatedStamper::new(1);
+        let publisher = tokio::spawn(run_discovery_announcer_with(
+            handle.clone(),
+            stamper.clone(),
+            vec![advertised_service(42, false), second],
+        ));
+        // The first service is prepared and waits behind the full egress.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        second_online.store(true, Ordering::Release);
+        // The next pass picks the never-announced second service.
+        tokio::time::sleep(Duration::from_secs(65)).await;
+        real_time_until("the second search starts", || {
+            stamper.calls.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        // It is admitted while the second service's stamp is still generating.
+        assert_eq!(sink.recv().await.unwrap(), Bytes::from_static(b"busy"));
+        let raw = tokio::time::timeout(Duration::from_secs(3), sink.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_discovery_packet(&raw, &handle).name, "service-42");
+        // Generation outlasts the job interval; Python sleeps a full interval after it.
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        stamper.release.store(true, Ordering::Relaxed);
+        real_time_until("the held search resumes", || {
+            stamper.resumed.load(Ordering::Relaxed)
+        })
+        .await;
+        let raw = tokio::time::timeout(Duration::from_secs(4), sink.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_discovery_packet(&raw, &handle).name, "service-43");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(55), sink.recv())
+                .await
+                .is_err(),
+            "an admitted service must not be sent again"
+        );
+        handle.shutdown.trigger();
+        tokio::time::timeout(Duration::from_secs(2), publisher)
+            .await
+            .unwrap()
+            .unwrap();
+        handle
+            .transport_tx
+            .send(TransportMessage::Shutdown)
+            .await
+            .unwrap();
+        actor.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_publisher_cancels_generation_when_it_stops() {
+        let _clock = drive_paused_clock();
+        for abort in [false, true] {
+            let (handle, actor) = discovery_actor();
+            let stamper = GatedStamper::new(0);
+            let publisher = tokio::spawn(run_discovery_announcer_with(
+                handle.clone(),
+                stamper.clone(),
+                vec![advertised_service(42, false)],
+            ));
+            tokio::time::sleep(Duration::from_secs(61)).await;
+            real_time_until("the search starts", || {
+                stamper.calls.load(Ordering::Relaxed) == 1
+            })
+            .await;
+            if abort {
+                publisher.abort();
+            } else {
+                handle.shutdown.trigger();
+            }
+            real_time_until("the search is cancelled", || {
+                stamper.cancelled.load(Ordering::Relaxed)
+            })
+            .await;
+            let stopped = tokio::time::timeout(Duration::from_secs(2), publisher)
+                .await
+                .unwrap();
+            if abort {
+                assert!(stopped.unwrap_err().is_cancelled());
+            } else {
+                stopped.unwrap();
+            }
+            handle
+                .transport_tx
+                .send(TransportMessage::Shutdown)
+                .await
+                .unwrap();
+            actor.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn discovery_enable_is_single_owner_and_clients_do_not_publish() {
+        let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
         let (mut handle, actor) = discovery_actor();
         let (_, mut sink) = discovery_egress(&handle, 1, InterfaceMode::Full, 8).await;
@@ -12504,7 +15171,7 @@ loglevel = 7
             .enable_on_network_discovery(Arc::new(StaticStamper))
             .await;
         read_discovery_packet(
-            &tokio::time::timeout(Duration::from_secs(3), sink.recv())
+            &tokio::time::timeout(Duration::from_secs(70), sink.recv())
                 .await
                 .unwrap()
                 .unwrap(),
@@ -12543,17 +15210,25 @@ loglevel = 7
                 "[interfaces]\n[[relay]]\nenabled = yes\ndiscoverable = yes\n{endpoint}"
             ))
             .unwrap();
-            let interfaces = synthesize_interfaces(&config, false).unwrap();
+            let interfaces = synthesize_interfaces(&config, None).unwrap();
             let post_init = get_post_init_for_config(&config, &interfaces[0]).unwrap();
             assert!(
-                discovery_config_for_interface(&config, &interfaces[0], &post_init, true).is_none()
+                discovery_config_for_interface(
+                    &config,
+                    &interfaces[0],
+                    &post_init,
+                    true,
+                    &rns_transport::stamps::StampPolicy::default(),
+                )
+                .unwrap()
+                .is_none()
             );
         }
     }
 
-    /// Python reads only `reachable_on` (Reticulum.py:999), and a Backbone
+    /// Python reads only `reachable_on` (Reticulum.py), and a Backbone
     /// client is a `BackboneClientInterface`, which never supports discovery
-    /// (Reticulum.py:1120-1122, Discovery.py:77-78, BackboneInterface.py:154).
+    /// (Reticulum.py, Discovery.py, BackboneInterface.py).
     #[test]
     fn network_discovery_uses_the_configured_reachable_on() {
         let discovery = |endpoint: &str, key: &str| {
@@ -12561,9 +15236,16 @@ loglevel = 7
                 "[interfaces]\n[[relay]]\nenabled = yes\ndiscoverable = yes\n{endpoint}{key} = published.example.org\n"
             ))
             .unwrap();
-            let interfaces = synthesize_interfaces(&config, false).unwrap();
+            let interfaces = synthesize_interfaces(&config, None).unwrap();
             let post_init = get_post_init_for_config(&config, &interfaces[0]).unwrap();
-            discovery_config_for_interface(&config, &interfaces[0], &post_init, true)
+            discovery_config_for_interface(
+                &config,
+                &interfaces[0],
+                &post_init,
+                true,
+                &rns_transport::stamps::StampPolicy::default(),
+            )
+            .unwrap()
         };
         for server in [
             "type = TCPServerInterface\nlisten_ip = 192.0.2.10\nlisten_port = 4242\n",
@@ -12592,10 +15274,17 @@ loglevel = 7
             ),
         ] {
             let config = Config::parse(&format!("[interfaces]\n[[relay]]\ntype = TCPServerInterface\nenabled = yes\nlisten_ip = 127.0.0.1\nlisten_port = 4242\ndiscoverable = yes\nreachable_on = relay.example.org\n{extra}")).unwrap();
-            let interfaces = synthesize_interfaces(&config, false).unwrap();
+            let interfaces = synthesize_interfaces(&config, None).unwrap();
             let post_init = get_post_init_for_config(&config, &interfaces[0]).unwrap();
-            let discovery =
-                discovery_config_for_interface(&config, &interfaces[0], &post_init, true).unwrap();
+            let discovery = discovery_config_for_interface(
+                &config,
+                &interfaces[0],
+                &post_init,
+                true,
+                &rns_transport::stamps::StampPolicy::default(),
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(
                 [discovery.latitude, discovery.longitude, discovery.height],
                 expected
@@ -12603,19 +15292,118 @@ loglevel = 7
         }
     }
 
+    /// Upstream sends a nil name without `discovery_name`, announces only a
+    /// valid `reachable_on`, and fails startup on a discovery key it cannot
+    /// parse (Reticulum.py, Discovery.py).
+    #[test]
+    fn discovery_keys_parse_like_upstream() {
+        let discovery = |extra: &str| {
+            let config = Config::parse(&format!("[interfaces]\n[[relay]]\ntype = TCPServerInterface\nenabled = yes\nlisten_ip = 127.0.0.1\nlisten_port = 4242\ndiscoverable = yes\n{extra}")).unwrap();
+            let interfaces = synthesize_interfaces(&config, None).unwrap();
+            let post_init = get_post_init_for_config(&config, &interfaces[0]).unwrap();
+            discovery_config_for_interface(
+                &config,
+                &interfaces[0],
+                &post_init,
+                true,
+                &rns_transport::stamps::StampPolicy::default(),
+            )
+        };
+        let unnamed = discovery("reachable_on = relay.example.org\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(unnamed.name, None);
+        assert_eq!(unnamed.announce_interval_secs, 6 * 60 * 60);
+        let named = discovery("reachable_on = relay.example.org.\ndiscovery_name =  Relay \nannounce_interval = 1\ndiscovery_lxmf_address = 000102030405060708090a0b0c0d0e0f\n").unwrap().unwrap();
+        assert_eq!(named.name.as_deref(), Some("Relay"));
+        assert_eq!(named.reachable_on.as_deref(), Some("relay.example.org."));
+        assert_eq!(named.announce_interval_secs, 5 * 60);
+        assert_eq!(
+            named.operator_lxmf_address,
+            Some(std::array::from_fn(|i| i as u8))
+        );
+        for invalid in ["1.2.3.999", "my_host.example.org", "not a host"] {
+            let skipped = discovery(&format!("reachable_on = {invalid}\n")).unwrap();
+            assert!(skipped.is_none(), "{invalid}");
+        }
+        for bad in [
+            "discovery_stamp_value = abc",
+            "discovery_modulation = AFSK",
+            "discovery_frequency = 868e6",
+            "latitude = north",
+            "announce_interval = 1.5",
+            "discovery_encrypt = maybe",
+            "publish_ifac = sometimes",
+        ] {
+            assert!(
+                discovery(&format!("reachable_on = relay.example.org\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     /// Python announces a KISS-framed TCP client as a KISS interface with its
-    /// discovery radio parameters and no address (Discovery.py:182-185, :230-234).
+    /// discovery radio parameters and no address (Discovery.py).
     #[test]
     fn a_kiss_framed_tcp_client_is_discovered_as_a_kiss_interface() {
-        let config = Config::parse("[interfaces]\n[[kiss tnc]]\ntype = TCPClientInterface\nenabled = yes\nkiss_framing = yes\ntarget_host = 10.0.0.2\ntarget_port = 8001\ndiscoverable = yes\ndiscovery_frequency = 433775000\ndiscovery_modulation = AFSK\n").unwrap();
-        let interfaces = synthesize_interfaces(&config, false).unwrap();
+        let config = Config::parse("[interfaces]\n[[kiss tnc]]\ntype = TCPClientInterface\nenabled = yes\nkiss_framing = yes\ntarget_host = 10.0.0.2\ntarget_port = 8001\ndiscoverable = yes\ndiscovery_frequency = 433775000\ndiscovery_modulation = 2\ndiscovery_spreading_factor = 7\ndiscovery_coding_rate = 5\ndiscovery_channel = 3\nreachable_on = 10.0.0.2\n").unwrap();
+        let interfaces = synthesize_interfaces(&config, None).unwrap();
         let post_init = get_post_init_for_config(&config, &interfaces[0]).unwrap();
-        let discovery =
-            discovery_config_for_interface(&config, &interfaces[0], &post_init, true).unwrap();
+        let discovery = discovery_config_for_interface(
+            &config,
+            &interfaces[0],
+            &post_init,
+            true,
+            &rns_transport::stamps::StampPolicy::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(discovery.interface_type, "KISSInterface");
         assert_eq!((discovery.reachable_on, discovery.port), (None, None));
         assert_eq!(discovery.frequency, Some(433_775_000));
-        assert_eq!(discovery.modulation.as_deref(), Some("AFSK"));
+        assert_eq!(
+            discovery.modulation,
+            Some(rns_transport::discovery::app_data::DiscoveryModulation::Int(2))
+        );
+        assert_eq!(
+            (
+                discovery.spreading_factor,
+                discovery.coding_rate,
+                discovery.channel
+            ),
+            (None, None, None)
+        );
+    }
+
+    /// Serial KISS/AX.25 never announce; RNode announces its own radio, no address (Interface.py).
+    #[cfg(feature = "serial")]
+    #[test]
+    fn only_upstream_discoverable_radio_types_announce() {
+        let discovery = |iface: &str| {
+            let config = Config::parse(&format!("[interfaces]\n[[radio]]\nenabled = yes\ndiscoverable = yes\nreachable_on = 10.0.0.2\ndiscovery_frequency = 1\ndiscovery_spreading_factor = 12\ndiscovery_modulation = 2\n{iface}")).unwrap();
+            let interfaces = synthesize_interfaces(&config, None).unwrap();
+            let post_init = get_post_init_for_config(&config, &interfaces[0]).unwrap();
+            discovery_config_for_interface(
+                &config,
+                &interfaces[0],
+                &post_init,
+                true,
+                &rns_transport::stamps::StampPolicy::default(),
+            )
+            .unwrap()
+        };
+        for kiss in [
+            "type = KISSInterface\nport = /dev/null\n",
+            "type = AX25KISSInterface\nport = /dev/null\ncallsign = NOCALL\nssid = 0\n",
+        ] {
+            assert!(discovery(kiss).is_none(), "{kiss}");
+        }
+        let rnode = discovery("type = RNodeInterface\nport = /dev/null\nfrequency = 868000000\nbandwidth = 125000\nspreadingfactor = 8\ncodingrate = 5\ntxpower = 7\n").unwrap();
+        assert_eq!(rnode.reachable_on, None);
+        assert_eq!(
+            (rnode.frequency, rnode.spreading_factor, rnode.modulation),
+            (Some(868_000_000), Some(8), None)
+        );
     }
 
     #[tokio::test]
@@ -12668,7 +15456,7 @@ loglevel = 7
         assert_eq!(h.blackhole_sources()[0], [0xAA; 16]);
     }
 
-    /// Python's `autoconnect_unverified_implementations` (Reticulum.py:632-634).
+    /// Python's `autoconnect_unverified_implementations` (Reticulum.py).
     #[test]
     fn autoconnect_unverified_implementations_is_parsed_and_off_by_default() {
         assert!(!ReticulumConfig::default().autoconnect_unverified_implementations);
@@ -12678,43 +15466,51 @@ loglevel = 7
         assert!(rc.autoconnect_unverified_implementations);
     }
 
-    /// Only Backbone interfaces from Python 1.5.2 or later, unless unverified
-    /// stacks are allowed (Discovery.py:782-798).
+    /// Only Backbone interfaces from RNS 1.5.7 or rsRNS 1.5.0 or later, unless
+    /// unverified stacks are allowed (Discovery.py; rsRNS is ours).
     #[test]
-    fn discovered_interfaces_auto_connect_like_python() {
+    fn discovered_interfaces_auto_connect_by_stack_and_release() {
         let record = |interface_type: &str, impl_name: Option<&str>, version: Option<&str>| {
             DiscoveredInterface {
                 info: rns_transport::discovery::app_data::DiscoveryInfo {
                     interface_type: interface_type.into(),
                     impl_name: impl_name.map(str::to_string),
                     impl_version: version.map(str::to_string),
+                    transport_enabled: true,
                     reachable_on: Some("192.0.2.10".into()),
                     port: Some(4242),
                     ..Default::default()
                 },
                 network_id: [0x51; 16],
                 hops: 1,
-                stamp_value: 16,
+                stamp_value: 16.0,
                 stamp: vec![0; 32],
-                discovered: 0,
-                last_heard: 0,
+                discovered: 0.0,
+                last_heard: 0.0,
                 heard_count: 1,
                 status: None,
             }
         };
         let mut config = ReticulumConfig::default();
-        assert!(autoconnect_admits(
-            &record("BackboneInterface", Some("RNS"), Some("1.5.2")),
-            &config
-        ));
-        for rejected in [
-            record("TCPServerInterface", Some("RNS"), Some("1.5.5")),
-            record("BackboneInterface", Some("RNS"), Some("1.5.1")),
+        for admitted in [
+            record("BackboneInterface", Some("RNS"), Some("1.6.0")),
             record(
                 "BackboneInterface",
                 Some("rsRNS"),
-                Some(env!("CARGO_PKG_VERSION")),
+                Some(rns_transport::discovery::constants::IMPLEMENTATION_VERSION),
             ),
+        ] {
+            assert!(
+                autoconnect_admits(&admitted, &config),
+                "{:?}",
+                admitted.info
+            );
+        }
+        for rejected in [
+            record("TCPServerInterface", Some("RNS"), Some("1.5.5")),
+            record("BackboneInterface", Some("RNS"), Some("1.5.6")),
+            record("BackboneInterface", Some("rsRNS"), Some("1.4.0")),
+            record("BackboneInterface", Some("MeshChatX"), Some("9.9.9")),
             record("BackboneInterface", None, None),
         ] {
             assert!(
@@ -12724,10 +15520,18 @@ loglevel = 7
             );
         }
         config.autoconnect_unverified_implementations = true;
-        assert!(autoconnect_admits(
-            &record("BackboneInterface", Some("rsRNS"), Some("1.4.0")),
-            &config
-        ));
+        for admitted in [
+            record("BackboneInterface", Some("RNS"), Some("1.5.6")),
+            record("BackboneInterface", Some("rsRNS"), Some("1.4.0")),
+            record("BackboneInterface", Some("MeshChatX"), Some("9.9.9")),
+            record("BackboneInterface", None, None),
+        ] {
+            assert!(
+                autoconnect_admits(&admitted, &config),
+                "{:?}",
+                admitted.info
+            );
+        }
         assert!(!autoconnect_admits(
             &record("TCPServerInterface", None, None),
             &config
@@ -12741,7 +15545,7 @@ loglevel = 7
         assert_eq!(rc.autoconnect_discovered_interfaces, 0);
         assert_eq!(
             rc.discover_interfaces_required_value,
-            rns_transport::discovery::DEFAULT_STAMP_VALUE
+            rns_transport::discovery::constants::DEFAULT_STAMP_VALUE
         );
         assert_eq!(rc.network_identity_path, None);
         assert!(rc.interface_discovery_sources.is_empty());
@@ -12760,17 +15564,19 @@ loglevel = 7
                      default_ar_target = 7200\n\
                      default_ar_penalty = 30\n\
                      default_ar_grace = 9\n\
+                     autoconnect_announces_to_internal = Yes\n\
                      publish_blackhole = Yes\n\
                      network_identity = /opt/rnsd/network.identity\n";
         let config = Config::parse(input).unwrap();
         let rc = ReticulumConfig::from_config(&config);
         assert!(rc.discover_interfaces);
         assert_eq!(rc.autoconnect_discovered_interfaces, 2);
-        assert_eq!(rc.discover_interfaces_required_value, 16);
+        assert_eq!(rc.discover_interfaces_required_value, 16.0);
         assert_eq!(rc.interface_discovery_sources.len(), 1);
         assert_eq!(rc.default_ar_target, Some(7200));
         assert_eq!(rc.default_ar_penalty, Some(30));
         assert_eq!(rc.default_ar_grace, Some(9));
+        assert_eq!(rc.autoconnect_announces_to_internal, Some(true));
         assert!(rc.publish_blackhole);
         assert_eq!(
             rc.network_identity_path,
@@ -12808,7 +15614,7 @@ loglevel = 7
         assert_eq!(rc.ingress_overrides.held_release_interval, Some(3.5));
     }
 
-    /// Python Reticulum.py:841-848 parity: discoverable interfaces are
+    /// Python Reticulum.py parity: discoverable interfaces are
     /// auto-corrected to Gateway/AP mode unless already Internal or
     /// `ignore_config_warnings` is enabled.
     #[test]
@@ -12823,7 +15629,7 @@ loglevel = 7
                      listen_port = 4242\n\
                      discoverable = yes\n";
         let config = Config::parse(input).unwrap();
-        let mut interfaces = synthesize_interfaces(&config, false).unwrap();
+        let mut interfaces = synthesize_interfaces(&config, None).unwrap();
         apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
         match &interfaces[0] {
             interface_factory::InterfaceConfig::TcpServer(c) => {
@@ -12841,7 +15647,7 @@ loglevel = 7
                          discoverable = yes\n\
                          ignore_config_warnings = yes\n";
         let config = Config::parse(opted_out).unwrap();
-        let mut interfaces = synthesize_interfaces(&config, false).unwrap();
+        let mut interfaces = synthesize_interfaces(&config, None).unwrap();
         apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
         match &interfaces[0] {
             interface_factory::InterfaceConfig::TcpServer(c) => {
@@ -12872,7 +15678,7 @@ egress_control = Yes
 "#;
         let config = Config::parse(input).unwrap();
         let rc = ReticulumConfig::from_config(&config);
-        let interfaces = synthesize_interfaces(&config, false).unwrap();
+        let interfaces = synthesize_interfaces(&config, None).unwrap();
         let mut post_init = get_post_init_for_config(&config, &interfaces[0]).unwrap();
 
         finalize_post_init(&mut post_init, &rc);
@@ -12915,7 +15721,7 @@ egress_control = Yes
         assert!(rc.static_transport_identity);
         assert!(!uses_ephemeral_transport_identity(&rc));
 
-        // Python Transport.py:234-238: transport nodes never rotate.
+        // Python Transport.py: transport nodes never rotate.
         let rc = ReticulumConfig::from_config(
             &Config::parse("[reticulum]\nenable_transport = yes\n").unwrap(),
         );
@@ -12943,7 +15749,7 @@ egress_control = Yes
 
     #[test]
     fn local_hops_delta_value_stays_in_python_range() {
-        // Python Transport.py:240: (rand_byte % 6) + 2 = 2..=7.
+        // Python Transport.py: (rand_byte % 6) + 2 = 2..=7.
         for _ in 0..256 {
             let delta = generate_local_hops_delta();
             assert!((2..=7).contains(&delta), "delta {delta} out of range");
@@ -12955,7 +15761,7 @@ egress_control = Yes
         let rc = ReticulumConfig::from_config(&Config::parse("[reticulum]\n").unwrap());
         assert_eq!(rc.blackhole_update_interval, 3600.0);
 
-        // Reticulum.py:593-596: minutes ×60 into seconds.
+        // Reticulum.py: minutes ×60 into seconds.
         let rc = ReticulumConfig::from_config(
             &Config::parse("[reticulum]\nblackhole_update_interval = 30\n").unwrap(),
         );
@@ -12996,31 +15802,34 @@ egress_control = Yes
                 .expect("empty interface defaults are valid");
         assert!(!post_init.recursive_prs);
         assert!(post_init.announces_from_internal);
+        assert_eq!(post_init.announces_to_internal, None);
 
         let mut section = ConfigSection::new();
         section.set("recursive_prs", "yes");
         section.set("announces_from_internal", "no");
+        section.set("announces_to_internal", "yes");
         let post_init = interface_factory::InterfacePostInit::try_from_section(&section).unwrap();
         assert!(post_init.recursive_prs);
         assert!(!post_init.announces_from_internal);
+        assert_eq!(post_init.announces_to_internal, Some(true));
     }
 
     #[test]
     fn internal_interface_mode_parses_and_discovery_autocorrects() {
-        // Python 1.3.8 Reticulum.py:721,737-738: mode = internal → MODE_INTERNAL.
+        // Python 1.3.8 Reticulum.py: mode = internal → MODE_INTERNAL.
         let base = "[interfaces]\n\n[[Test TCP]]\ntype = TCPClientInterface\nenabled = yes\n\
                     target_host = 127.0.0.1\ntarget_port = 4242\nmode = internal\n";
         let config = Config::parse(base).unwrap();
-        let mut interfaces = synthesize_interfaces(&config, false).unwrap();
+        let mut interfaces = synthesize_interfaces(&config, None).unwrap();
         assert_eq!(
             *interface_config_mode_mut(&mut interfaces[0]),
             rns_interface::traits::InterfaceMode::Internal
         );
 
-        // Reticulum.py:856-863 in RNS 1.4.0: Internal is a supported
+        // Reticulum.py in RNS 1.4.0: Internal is a supported
         // discovery mode and must not be auto-corrected.
         let config = Config::parse(&format!("{base}discoverable = yes\n")).unwrap();
-        let mut interfaces = synthesize_interfaces(&config, false).unwrap();
+        let mut interfaces = synthesize_interfaces(&config, None).unwrap();
         apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
         assert_eq!(
             *interface_config_mode_mut(&mut interfaces[0]),
@@ -13031,7 +15840,7 @@ egress_control = Yes
             "{base}discoverable = yes\nignore_config_warnings = yes\n"
         ))
         .unwrap();
-        let mut interfaces = synthesize_interfaces(&config, false).unwrap();
+        let mut interfaces = synthesize_interfaces(&config, None).unwrap();
         apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
         assert_eq!(
             *interface_config_mode_mut(&mut interfaces[0]),
@@ -14392,7 +17201,9 @@ egress_control = Yes
                     ifac_size: 0,
                     ifac_netname: None,
                     client_target: None,
-                    autoconnect_source: None,
+                    destination_cost: None,
+                    pr_cost: None,
+                    spawn: None,
                 },
             );
 
@@ -14475,16 +17286,143 @@ egress_control = Yes
         assert_eq!(entry.ifac_size, 16);
 
         // Stats report Python's IFAC fields for the listener and its child.
-        let stats = InterfaceIfacStats(interface_controls.clone());
-        let expected = InterfaceIfac {
-            signature: rns_identity::ifac::ifac_signature(&ifac_key.unwrap()),
-            size: Some(16),
-            netname: Some("testnet".to_string()),
+        let signature = rns_identity::ifac::ifac_signature(&ifac_key.unwrap());
+        assert!(signature.is_some());
+        let stats = transport_stats(vec![(parent_id, parent_entry), (child_id, entry)]).await;
+        assert_eq!(stats.len(), 2);
+        for stat in stats {
+            assert_eq!(
+                stat.ifac_signature,
+                signature.map(Vec::from),
+                "{}",
+                stat.name
+            );
+            assert_eq!(stat.ifac_size, Some(16), "{}", stat.name);
+            assert_eq!(
+                stat.ifac_netname.as_deref(),
+                Some("testnet"),
+                "{}",
+                stat.name
+            );
+        }
+    }
+
+    /// What a transport reports for interfaces registered as `entries`.
+    async fn transport_stats(
+        entries: Vec<(u64, rns_transport::messages::InterfaceEntry)>,
+    ) -> Vec<rns_transport::messages::InterfaceStatRpcEntry> {
+        let (actor, tx) = rns_transport::actor::TransportActor::new();
+        for (id, entry) in entries {
+            tx.send(TransportMessage::RegisterInterface { id, entry })
+                .await
+                .unwrap();
+        }
+        let running = tokio::spawn(actor.run());
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        tx.send(TransportMessage::Rpc {
+            query: TransportQuery::GetInterfaceStats,
+            response_tx,
+        })
+        .await
+        .unwrap();
+        let TransportQueryResponse::InterfaceStats(stats) = response_rx.await.unwrap() else {
+            panic!("unexpected interface stats response");
         };
-        assert!(expected.signature.is_some());
-        assert_eq!(stats.lookup(parent_id), expected);
-        assert_eq!(stats.lookup(child_id), expected);
-        assert_eq!(stats.lookup(930_003), InterfaceIfac::default());
+        tx.send(TransportMessage::Shutdown).await.unwrap();
+        running.await.unwrap();
+        stats
+    }
+
+    #[tokio::test]
+    async fn server_children_inherit_parent_stamp_costs_unresolved() {
+        let parent_id = 930_011;
+        let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(8);
+        let interface_controls: InterfaceControlMap =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let interface_registry = InterfaceRegistry::default();
+
+        let mut section = ConfigSection::new();
+        section.set("destination_cost", "150");
+        let post_init = interface_factory::InterfacePostInit::try_from_section(&section).unwrap();
+        assert_eq!(post_init.destination_cost, Some(100.0));
+        assert_eq!(post_init.pr_cost, None);
+        register_interface_with_post_init(
+            &transport_tx,
+            test_interface_handle(parent_id, None, "cost-parent"),
+            &post_init,
+            None,
+            &interface_controls,
+            &interface_registry,
+            InterfaceKind::Standard,
+        )
+        .await
+        .unwrap();
+        let Some(TransportMessage::RegisterInterface { entry, .. }) =
+            transport_rx.recv().await.map(unwrap_owned_event)
+        else {
+            panic!("expected parent RegisterInterface");
+        };
+        assert_eq!((entry.destination_cost, entry.pr_cost), (Some(100.0), None));
+
+        let (role, inherited, key, size) =
+            child_registration_from_parent(&interface_controls, Some(parent_id));
+        register_interface_handle_with_role_and_overrides(
+            &transport_tx,
+            test_interface_handle(930_012, Some(parent_id), "cost-child"),
+            role,
+            inherited,
+            key,
+            size,
+            &interface_controls,
+            &interface_registry,
+            InterfaceKind::Standard,
+            false,
+        )
+        .await
+        .unwrap();
+        let Some(TransportMessage::RegisterInterface { entry, .. }) =
+            transport_rx.recv().await.map(unwrap_owned_event)
+        else {
+            panic!("expected child RegisterInterface");
+        };
+        // None stays None so the child keeps following the global pr_cost.
+        assert_eq!((entry.destination_cost, entry.pr_cost), (Some(100.0), None));
+    }
+
+    #[test]
+    fn stamps_section_booleans_only_switch_on() {
+        let config = Config::parse("[stamps]\nstamp_prs = no\nenforce_stamps = no\n").unwrap();
+        let mut policy = rns_transport::stamps::StampPolicy {
+            stamp_prs: true,
+            stamps_enforced: true,
+            ..Default::default()
+        };
+        apply_stamps_section(&mut policy, config.section("stamps").unwrap()).unwrap();
+        assert!(policy.stamp_prs);
+        assert!(policy.stamps_enforced);
+        assert!(!policy.lr_stamps_enforced);
+    }
+
+    #[test]
+    fn stamps_section_bad_values_fail_config() {
+        for body in ["stamp_prs = maybe", "pr_cost = abc", "lr_stamp_timeout = "] {
+            let config = Config::parse(&format!("[stamps]\n{body}\n")).unwrap();
+            assert!(
+                matches!(
+                    ReticulumConfig::try_from_config(&config),
+                    Err(ConfigError::InvalidValue { ref section, .. }) if section == "stamps"
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_config_parses_to_default_stamp_policy() {
+        let config = Config::parse(Config::default_config()).unwrap();
+        assert!(config.section("stamps").is_some());
+        let rc = ReticulumConfig::try_from_config(&config).unwrap();
+        assert_eq!(rc.stamps, rns_transport::stamps::StampPolicy::default());
     }
 
     #[tokio::test]
@@ -14508,10 +17446,16 @@ egress_control = Yes
         )
         .await
         .unwrap();
-        let _ = transport_rx.recv().await.map(unwrap_owned_event);
+        let Some(TransportMessage::RegisterInterface { entry, .. }) =
+            transport_rx.recv().await.map(unwrap_owned_event)
+        else {
+            panic!("expected RegisterInterface");
+        };
+        assert_eq!(entry.ifac_size, 8, "the size is configured all the same");
+        let stat = transport_stats(vec![(id, entry)]).await.remove(0);
         assert_eq!(
-            InterfaceIfacStats(interface_controls).lookup(id),
-            InterfaceIfac::default()
+            (stat.ifac_signature, stat.ifac_size, stat.ifac_netname),
+            (None, None, None)
         );
     }
 
@@ -14570,7 +17514,7 @@ egress_control = Yes
         let config = Config::parse(input).unwrap();
         let rc = ReticulumConfig::from_config(&config);
         assert_eq!(rc.autoconnect_discovered_interfaces, 1);
-        assert_eq!(rc.discover_interfaces_required_value, 16);
+        assert_eq!(rc.discover_interfaces_required_value, 16.0);
     }
 
     #[test]
@@ -14626,11 +17570,36 @@ egress_control = Yes
     }
 
     #[test]
-    fn test_discover_required_value_clamped_to_u8() {
-        let input = "[reticulum]\ndiscover_interfaces_required_value = 999\n";
-        let config = Config::parse(input).unwrap();
-        let rc = ReticulumConfig::from_config(&config);
-        assert_eq!(rc.discover_interfaces_required_value, 255);
+    fn required_discovery_value_is_fractional_and_not_positive_means_default() {
+        for (raw, expected) in [("14.5", 14.5), ("999", 999.0), ("0", 16.0), ("-1", 16.0)] {
+            let config =
+                Config::parse(&format!("[reticulum]\nrequired_discovery_value = {raw}\n")).unwrap();
+            let rc = ReticulumConfig::try_from_config(&config).unwrap();
+            assert_eq!(rc.discover_interfaces_required_value, expected, "{raw}");
+        }
+        let config = Config::parse("[reticulum]\nrequired_discovery_value = abc\n").unwrap();
+        assert!(ReticulumConfig::try_from_config(&config).is_err());
+    }
+
+    #[test]
+    fn discovery_stamp_value_is_fractional_and_zero_generates_at_default() {
+        for (line, expected) in [
+            ("discovery_stamp_value = 17.5", 17.5),
+            ("discovery_stamp_value = 0", 16.0),
+            ("", 16.0),
+            ("stamp_value = 18.25", 18.25),
+            ("discovery_stamp_value = 150", 150.0),
+        ] {
+            let mut section = ConfigSection::new();
+            if let Some((k, v)) = line.split_once(" = ") {
+                section.set(k, v);
+            }
+            let cfg = DiscoveryInterfaceConfig {
+                stamp_value: discovery_stamp_value(&|k| config_float("i", &section, k)).unwrap(),
+                ..DiscoveryInterfaceConfig::backbone(None, "127.0.0.1".into(), 1)
+            };
+            assert_eq!(cfg.effective_stamp_value(), expected, "{line}");
+        }
     }
 
     #[test]
@@ -14672,7 +17641,7 @@ type = UDPInterface
 listen_port = 5556
 "#;
         let config = Config::parse(input).unwrap();
-        let interfaces = synthesize_interfaces(&config, false).unwrap();
+        let interfaces = synthesize_interfaces(&config, None).unwrap();
         // Upstream skips a section with neither `enabled` nor `interface_enabled`.
         assert_eq!(interfaces.len(), 2);
     }
@@ -14696,6 +17665,7 @@ listen_port = 5556
                     lt_alock: Some(3.25),
                     id_interval: Some(900),
                     id_callsign: Some("N0CALL".into()),
+                    pair_unbonded: false,
                 },
             )
         };
@@ -14761,7 +17731,7 @@ codingrate = 6
 txpower = 17
 "#;
         let config = Config::parse(input).unwrap();
-        let interfaces = synthesize_interfaces(&config, true).unwrap();
+        let interfaces = synthesize_interfaces(&config, None).unwrap();
         let deferred = collect_deferred_android_ble_rnodes(&interfaces, true);
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].name, "Enabled BLE");
@@ -14769,19 +17739,27 @@ txpower = 17
     }
 
     #[test]
-    fn test_panic_on_interface_error_fails_bad_config() {
-        let input = r#"
-[interfaces]
-
-[[Broken Interface]]
-enabled = yes
-"#;
-        let config = Config::parse(input).unwrap();
-        let err = synthesize_interfaces(&config, true).unwrap_err();
+    fn interface_build_error_fails_synthesis_without_panic_on_interface_error() {
+        let broken = Config::parse(
+            "[reticulum]\npanic_on_interface_error = no\n\n[interfaces]\n\n[[Broken Interface]]\nenabled = yes\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            synthesize_interfaces(&broken, None),
+            Err(ReticulumError::Interface(_))
+        ));
+        let mut failures = Vec::new();
         assert!(
-            matches!(err, ReticulumError::Interface(_)),
-            "panic_on_interface_error should fail interface synthesis"
+            synthesize_interfaces(&broken, Some(&mut failures))
+                .unwrap()
+                .is_empty()
         );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, "Broken Interface");
+        let unknown =
+            Config::parse("[interfaces]\n\n[[External]]\ntype = FooInterface\nenabled = yes\n")
+                .unwrap();
+        assert!(synthesize_interfaces(&unknown, None).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -15046,6 +18024,170 @@ enabled = yes
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Start a runtime on one RNode that reports a radio fault once it is up.
+    #[cfg(feature = "rnode-tcp")]
+    async fn init_with_faulting_rnode(
+        panic_on_interface_error: &str,
+    ) -> (ReticulumHandle, ShutdownSignal, PathBuf) {
+        use rns_interface::{kiss, rnode};
+
+        let template = rnode::RNodeConfig::new("Faulting RNode", "tcp://127.0.0.1:1");
+        let settings = rnode::RNodeRadioSettings::from(&template);
+        let mut responses = test_ready_rnode_tcp_responses(settings);
+        kiss::frame_with_command_into(rnode::CMD_ERROR, &[rnode::ERROR_INITRADIO], &mut responses);
+        let (port, _closed_rx, _peer) = test_rnode_tcp_peer_with_responses(responses);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("reticulum_rs_faulting_rnode_{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config"),
+            format!(
+                "[reticulum]\nshare_instance = No\nenable_transport = No\npanic_on_interface_error = {panic_on_interface_error}\n\n[interfaces]\n\n[[Faulting RNode]]\ntype = RNodeInterface\nenabled = Yes\nport = {port}\nfrequency = {}\nbandwidth = {}\nspreadingfactor = {}\ncodingrate = {}\ntxpower = {}\n",
+                template.frequency,
+                template.bandwidth,
+                template.spreading_factor,
+                template.coding_rate,
+                template.tx_power,
+            ),
+        )
+        .unwrap();
+
+        let shutdown = ShutdownSignal::new();
+        let handle = init(
+            Some(dir.to_str().unwrap()),
+            None,
+            shutdown.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .expect("faulting RNode init");
+        (handle, shutdown, dir)
+    }
+
+    #[cfg(feature = "rnode-tcp")]
+    #[tokio::test]
+    async fn rnode_hardware_failure_stops_the_runtime_when_panic_on_interface_error_is_set() {
+        let (handle, shutdown, dir) = init_with_faulting_rnode("Yes").await;
+
+        tokio::time::timeout(Duration::from_secs(5), shutdown.wait())
+            .await
+            .expect("an RNode hardware failure must take the runtime down");
+        handle.shutdown_and_wait().await;
+        assert_eq!(handle.interface_panic(), Some("Faulting RNode"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "rnode-tcp")]
+    #[tokio::test]
+    async fn rnode_hardware_failure_only_reconnects_without_panic_on_interface_error() {
+        use rns_interface::rnode::RNodeRuntimePhase;
+
+        let (handle, shutdown, dir) = init_with_faulting_rnode("No").await;
+        let mut observer = handle.startup_rnode_runtimes().remove(0).observer;
+
+        let failed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = observer.snapshot();
+                if snapshot.hardware_failure_total == 1 {
+                    return snapshot;
+                }
+                observer.changed().await.expect("RNode driver ended");
+            }
+        })
+        .await
+        .expect("the RNode hardware failure was not observed");
+        assert_eq!(failed.phase, RNodeRuntimePhase::ReconnectBackoff);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!shutdown.is_triggered());
+        assert_eq!(handle.interface_panic(), None);
+
+        handle.shutdown_and_wait().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TCPInterface.py: a client that spends its retry budget panics
+    /// the instance when `panic_on_interface_error` is set.
+    #[tokio::test]
+    async fn tcp_client_teardown_stops_the_runtime_when_panic_on_interface_error_is_set() {
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refused.local_addr().unwrap().port();
+        drop(refused);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config"),
+            format!(
+                "[reticulum]\nshare_instance = No\nenable_transport = No\npanic_on_interface_error = Yes\n\n[interfaces]\n\n[[Unreachable]]\ntype = TCPClientInterface\nenabled = Yes\ntarget_host = 127.0.0.1\ntarget_port = {port}\nmax_reconnect_tries = 0\n"
+            ),
+        )
+        .unwrap();
+        let shutdown = ShutdownSignal::new();
+        let handle = init(
+            Some(dir.path().to_str().unwrap()),
+            None,
+            shutdown.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .expect("TCP client init");
+
+        tokio::time::timeout(
+            Duration::from_secs(rns_interface::tcp::RECONNECT_WAIT + 5),
+            shutdown.wait(),
+        )
+        .await
+        .expect("a torn-down TCP client must take the runtime down");
+        handle.shutdown_and_wait().await;
+        assert_eq!(handle.interface_panic(), Some("Unreachable"));
+    }
+
+    /// TCPInterface.py / BackboneInterface.py: a client
+    /// added at runtime that gives up also panics the instance.
+    #[tokio::test]
+    async fn runtime_backbone_client_teardown_stops_the_runtime_when_panic_on_interface_error_is_set()
+     {
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refused.local_addr().unwrap().port();
+        drop(refused);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config"),
+            "[reticulum]\nshare_instance = No\nenable_transport = No\npanic_on_interface_error = Yes\n\n[interfaces]\n",
+        )
+        .unwrap();
+        let shutdown = ShutdownSignal::new();
+        let handle = init(
+            Some(dir.path().to_str().unwrap()),
+            None,
+            shutdown.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .expect("init");
+        spawn_backbone_client_runtime(
+            &handle,
+            "Runtime Unreachable",
+            "127.0.0.1",
+            port,
+            false,
+            Some(1),
+            Some(0),
+        )
+        .await
+        .expect("runtime backbone client");
+
+        tokio::time::timeout(
+            Duration::from_secs(rns_interface::tcp::RECONNECT_WAIT + 10),
+            shutdown.wait(),
+        )
+        .await
+        .expect("a torn-down runtime client must take the runtime down");
+        handle.shutdown_and_wait().await;
+        assert_eq!(handle.interface_panic(), Some("Runtime Unreachable"));
+    }
+
     #[tokio::test]
     async fn configured_rnode_results_exclude_non_rnode() {
         let handle = dummy_handle();
@@ -15082,6 +18224,7 @@ enabled = yes
             InitOptions {
                 require_shared_instance: true,
                 shared_instance_type: Some(SharedInstanceType::Tcp),
+                ..InitOptions::default()
             },
         )
         .await;
@@ -15101,6 +18244,7 @@ enabled = yes
             InitOptions {
                 require_shared_instance: false,
                 shared_instance_type: Some(SharedInstanceType::Tcp),
+                ..InitOptions::default()
             },
         )
         .await
@@ -15109,6 +18253,191 @@ enabled = yes
         handle.shutdown_and_wait().await;
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn init_requiring_shared_instance(
+        label: &str,
+        config: String,
+    ) -> (Result<ReticulumHandle, ReticulumError>, PathBuf) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("reticulum_rs_require_{label}_{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config"), config).unwrap();
+        let result = init_with_options(
+            Some(dir.to_str().unwrap()),
+            None,
+            ShutdownSignal::new(),
+            Arc::new(AtomicBool::new(true)),
+            InitOptions {
+                require_shared_instance: true,
+                ..InitOptions::default()
+            },
+        )
+        .await;
+        (result, dir)
+    }
+
+    // Reticulum.py: neither bindable nor connectable means standalone, required or not.
+    #[tokio::test]
+    async fn required_shared_instance_falls_back_to_standalone_when_unreachable() {
+        let holder = tokio::net::TcpSocket::new_v4().unwrap();
+        holder.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (control_port, _) = free_tcp_port_pair().await;
+
+        let (result, dir) = init_requiring_shared_instance(
+            "unreachable",
+            format!(
+                "[reticulum]\nshare_instance = Yes\nshared_instance_type = tcp\nshared_instance_port = {port}\ninstance_control_port = {control_port}\nenable_transport = No\n\n[interfaces]\n"
+            ),
+        )
+        .await;
+
+        let handle = result.expect("an unreachable shared instance is not a startup failure");
+        assert_eq!(handle.instance_mode, InstanceMode::Standalone);
+        handle.shutdown_and_wait().await;
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Reticulum.py: without sharing there is no shared instance to require.
+    #[tokio::test]
+    async fn required_shared_instance_is_not_enforced_without_sharing() {
+        let (result, dir) = init_requiring_shared_instance(
+            "unshared",
+            "[reticulum]\nshare_instance = No\nenable_transport = No\n\n[interfaces]\n".to_string(),
+        )
+        .await;
+
+        let handle = result.expect("a non-sharing instance starts standalone");
+        assert_eq!(handle.instance_mode, InstanceMode::Standalone);
+        handle.shutdown_and_wait().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn required_shared_instance_attaches_to_a_running_one() {
+        let (port, control_port) = free_tcp_port_pair().await;
+        let config = format!(
+            "[reticulum]\nshare_instance = Yes\nshared_instance_type = tcp\nshared_instance_port = {port}\ninstance_control_port = {control_port}\nrpc_key = 4242424242424242424242424242424242424242424242424242424242424242\nenable_transport = No\n\n[interfaces]\n"
+        );
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let owner_dir = std::env::temp_dir().join(format!("reticulum_rs_require_owner_{nonce}"));
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::write(owner_dir.join("config"), &config).unwrap();
+        let owner = init(
+            Some(owner_dir.to_str().unwrap()),
+            None,
+            ShutdownSignal::new(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner.instance_mode, InstanceMode::Shared);
+
+        let (result, client_dir) = init_requiring_shared_instance("client", config).await;
+        let client = result.expect("a running shared instance satisfies the requirement");
+        assert_eq!(client.instance_mode, InstanceMode::Client);
+        let Some(TransportQueryResponse::InterfaceStats(stats)) = client
+            .query_transport(TransportQuery::GetInterfaceStats)
+            .await
+        else {
+            panic!("client interface stats");
+        };
+        let peer = stats
+            .iter()
+            .find(|entry| entry.role == "shared_instance_peer")
+            .expect("shared-instance peer interface");
+        assert_eq!(
+            client.interface_controls.lock().unwrap()[&peer.id].ifac_size,
+            16,
+            "the local interface admits HW_MTU plus the default IFAC size"
+        );
+        assert_eq!(peer.ifac_size, None, "it has no IFAC to report");
+
+        client.shutdown_and_wait().await;
+        owner.shutdown_and_wait().await;
+        let _ = std::fs::remove_dir_all(&owner_dir);
+        let _ = std::fs::remove_dir_all(&client_dir);
+    }
+
+    #[tokio::test]
+    async fn unix_shared_instance_request_uses_the_platform_carrier() {
+        use crate::rpc::{RpcRequest, RpcResponse};
+
+        let (port, control_port) = free_tcp_port_pair().await;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_a = std::env::temp_dir().join(format!("reticulum_rs_unix_request_a_{nonce}"));
+        let dir_b = std::env::temp_dir().join(format!("reticulum_rs_unix_request_b_{nonce}"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let rpc_key = [0x42u8; 32];
+        let cfg = format!(
+            "[reticulum]\nshare_instance = Yes\ninstance_name = unixreq{nonce}\nshared_instance_type = unix\nshared_instance_port = {port}\ninstance_control_port = {control_port}\nrpc_key = {}\nenable_transport = No\n\n[interfaces]\n",
+            hex::encode(rpc_key)
+        );
+        std::fs::write(dir_a.join("config"), &cfg).unwrap();
+        std::fs::write(dir_b.join("config"), &cfg).unwrap();
+
+        let owner = init(
+            Some(dir_a.to_str().unwrap()),
+            None,
+            ShutdownSignal::new(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner.instance_mode, InstanceMode::Shared);
+        assert_eq!(owner.config.shared_instance_type, python_unix_request());
+
+        let client = init(
+            Some(dir_b.to_str().unwrap()),
+            None,
+            ShutdownSignal::new(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.instance_mode, InstanceMode::Client);
+
+        // A tool reading the same file must reach the owner's control socket.
+        let tool = ReticulumConfig::from_config(&Config::parse(&cfg).unwrap());
+        let request = RpcRequest::GetInterfaceStats;
+        let timeout = Duration::from_secs(3);
+        let on_tcp = python_unix_request() == SharedInstanceType::Tcp;
+        let response = match tool.shared_rpc_endpoint(&std::env::temp_dir()) {
+            SharedInstanceRpcEndpoint::Tcp(tool_port) => {
+                assert!(on_tcp);
+                assert_eq!(tool_port, control_port);
+                crate::rpc::connect_and_request(tool_port, &rpc_key, &request, timeout).await
+            }
+            SharedInstanceRpcEndpoint::Unix(path) => {
+                assert!(!on_tcp);
+                crate::rpc::connect_unix_and_request(&path, &rpc_key, &request, timeout).await
+            }
+        };
+        assert!(matches!(response, Ok(RpcResponse::InterfaceStats(_))));
+        assert_eq!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok(),
+            on_tcp,
+            "the packet socket is TCP exactly where Python's is"
+        );
+
+        client.shutdown_and_wait().await;
+        owner.shutdown_and_wait().await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[tokio::test]
@@ -15245,13 +18574,13 @@ enabled = yes
         assert!(
             shared_control_roles
                 .iter()
-                .any(|role| role == "shared_server"),
+                .any(|role| role == "LocalServerInterface"),
             "client control queries must proxy to the authoritative shared instance"
         );
         assert!(
             shared_control_roles
                 .iter()
-                .filter(|role| *role == "local_client")
+                .filter(|role| *role == "LocalClientInterface")
                 .count()
                 >= 2,
             "proxied shared control stats must include accepted local clients"
@@ -15328,7 +18657,7 @@ enabled = yes
         };
         let post_forward_local_clients: Vec<_> = post_forward_entries
             .iter()
-            .filter(|entry| entry.role == "local_client")
+            .filter(|entry| entry.role == "LocalClientInterface")
             .collect();
         assert_eq!(
             post_forward_local_clients.len(),
@@ -15408,7 +18737,9 @@ enabled = yes
             panic!("unexpected interface stats response: {response:?}");
         };
         assert!(
-            stats.iter().any(|entry| entry.role == "shared_server"),
+            stats
+                .iter()
+                .any(|entry| entry.role == "LocalServerInterface"),
             "rnstatus-style local RPC should see the shared server interface"
         );
 
@@ -15544,7 +18875,7 @@ enabled = yes
 port = 37428
 "#;
         let config = Config::parse(input).unwrap();
-        let interfaces = synthesize_interfaces(&config, false).unwrap();
+        let interfaces = synthesize_interfaces(&config, None).unwrap();
         assert_eq!(interfaces.len(), 6);
         let rnode_multi = interfaces.iter().find_map(|iface| match iface {
             interface_factory::InterfaceConfig::RNodeMulti(c) => Some(c),
@@ -15579,10 +18910,15 @@ port = 37428
         fs::create_dir_all(&cache_dir).unwrap();
         fs::create_dir_all(&resource_dir).unwrap();
 
-        let hash_name = "0123456789abcdef0123456789abcdef";
+        let hash_name = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let short_name = "0123456789abcdef0123456789abcdef";
+        let short_path = resource_dir.join(short_name);
+        fs::write(&short_path, b"keep").unwrap();
         let packet_path = cache_dir.join(hash_name);
         let resource_path = resource_dir.join(hash_name);
         let unrelated_path = resource_dir.join("unrelated");
+        let spool_path = resource_dir.join(format!("{hash_name}-0123456789abcdef"));
+        fs::write(&spool_path, b"spool").unwrap();
         fs::write(&packet_path, b"packet").unwrap();
         fs::write(&resource_path, b"resource").unwrap();
         fs::write(&unrelated_path, b"keep").unwrap();
@@ -15601,12 +18937,20 @@ port = 37428
         );
         assert!(!resource_path.exists(), "Resources expire after one day");
         assert!(
+            !spool_path.exists(),
+            "an abandoned Resource spool expires after one day"
+        );
+        assert!(
             packet_path.exists(),
             "packet cache entries live for seven days"
         );
         assert!(
             unrelated_path.exists(),
             "non-hash files are not cache entries"
+        );
+        assert!(
+            short_path.exists(),
+            "names shorter than a full hash are not cache entries"
         );
 
         let packet_modified = fs::metadata(&packet_path).unwrap().modified().unwrap();

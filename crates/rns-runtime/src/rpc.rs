@@ -6,6 +6,8 @@
 //! Authentication proves possession of the shared RPC key. It does not encrypt
 //! request/response frames or authenticate the separate packet-IPC socket.
 
+use rns_transport::inbound_queues::InboundQueueSnapshot;
+use rns_transport::messages::{InterfaceIdentity, InterfaceStatRpcEntry};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MP_CHALLENGE: &[u8] = b"#CHALLENGE#";
@@ -112,18 +114,75 @@ pub enum RpcRequest {
     UnretainDestination {
         destination_hash: Vec<u8>,
     },
+    /// Reply: the slowest online interface bitrate, or nil before one exists.
+    GetLowestInterfaceBitrate,
+    /// Reply: seconds as a float, or integer 0 without a known bitrate.
+    GetMediumPathTimeout,
+    GetActiveLinkCount,
+    /// Reply: a dictionary; upstream's implementation is a stub answering `{}`.
+    GetLinkDistribution,
+    /// Reply: profiler results, or nil when no profiler ran.
+    GetProfilingResults,
+    /// Reply: true, false, or nil when the interface does not exist.
+    ManageInterface {
+        operation: ManageOperation,
+        name: String,
+    },
+    WantsDestinationType {
+        full_name: String,
+        requester: Vec<u8>,
+        signature: Option<Vec<u8>>,
+    },
+    UnwantsDestinationType {
+        full_name: String,
+        requester: Vec<u8>,
+        signature: Option<Vec<u8>>,
+    },
+    UnwantsAllDestinationTypes {
+        requester: Vec<u8>,
+        signature: Option<Vec<u8>>,
+    },
+}
+
+/// Interface management operations of the `manage` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ManageOperation {
+    Attach,
+    Detach,
+    Reload,
+}
+
+impl ManageOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Attach => "attach_interface",
+            Self::Detach => "detach_interface",
+            Self::Reload => "reload_interface",
+        }
+    }
+
+    fn parse(operation: &str) -> Option<Self> {
+        match operation {
+            "attach_interface" => Some(Self::Attach),
+            "detach_interface" => Some(Self::Detach),
+            "reload_interface" => Some(Self::Reload),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RpcResponse {
     PathTable(Vec<PathTableEntry>),
-    InterfaceStats(Vec<InterfaceStatEntry>),
+    InterfaceStats(#[serde(with = "interface_stats_serde")] Vec<InterfaceStatRpcEntry>),
     RateTable(Vec<RateTableEntry>),
     StringResult(Option<String>),
     HashResult(Option<Vec<u8>>),
     FloatResult(Option<f64>),
     IntResult(i64),
     BoolResult(bool),
+    /// True, False or None, as upstream's blackhole mutations answer.
+    OptBoolResult(Option<bool>),
     BlackholeList(Vec<BlackholeEntry>),
     Ok,
     Error(String),
@@ -136,85 +195,346 @@ pub struct PathTableEntry {
     pub via: Option<Vec<u8>>,
     pub hops: u8,
     pub expires: f64,
+    /// Destination stamp value: `None` when the destination is unknown, 0 when
+    /// known but unstamped (Reticulum.py).
+    #[serde(default)]
+    pub value: Option<f64>,
+    /// Last use in Unix seconds; 0 when never used.
+    #[serde(default)]
+    pub used: f64,
+    #[serde(default)]
+    pub lr_cost: Option<f64>,
     pub interface: String,
 }
 
+/// One interface of Python's `get_interface_stats()` (Reticulum.py), field for
+/// key. [`InterfaceStatRpcEntry`] is the public form; the two `From` impls
+/// below are the only conversion.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct InterfaceStatEntry {
-    pub id: u64,
-    pub name: String,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub rx_rate: u64,
-    pub tx_rate: u64,
-    pub online: bool,
-    pub bitrate: u64,
-    pub mtu: u32,
-    pub mode: String,
-    pub role: String,
-    pub announce_queue: Option<u64>,
-    pub held_announces: u64,
-    pub incoming_announce_frequency: f64,
-    pub outgoing_announce_frequency: f64,
+struct InterfaceStatWire {
+    id: u64,
+    name: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    rx_rate: u64,
+    tx_rate: u64,
+    online: bool,
+    bitrate: u64,
+    mtu: u32,
+    mode: String,
+    role: String,
+    announce_queue: Option<u64>,
+    held_announces: u64,
+    incoming_announce_frequency: f64,
+    outgoing_announce_frequency: f64,
     #[serde(default)]
-    pub incoming_pr_frequency: f64,
+    incoming_pr_frequency: f64,
     #[serde(default)]
-    pub outgoing_pr_frequency: f64,
+    outgoing_pr_frequency: f64,
     #[serde(default)]
-    pub burst_active: bool,
+    burst_active: bool,
     #[serde(default)]
-    pub burst_activated: f64,
+    burst_activated: f64,
     #[serde(default)]
-    pub pr_burst_active: bool,
+    pr_burst_active: bool,
     #[serde(default)]
-    pub pr_burst_activated: f64,
-    pub clients: Option<u64>,
+    pr_burst_activated: f64,
+    clients: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_ips: Option<u64>,
-    pub announce_rate_target: Option<f64>,
-    pub announce_rate_grace: Option<u32>,
-    pub announce_rate_penalty: Option<f64>,
-    pub announce_cap: f64,
+    blocked_ips: Option<u64>,
+    announce_rate_target: Option<f64>,
+    announce_rate_grace: Option<u32>,
+    announce_rate_penalty: Option<f64>,
+    announce_cap: f64,
     /// IFAC signature supplied by runtime records. IFAC fields can also be
     /// `None` when the stats provider has no IFAC records; absence is not proof
     /// that the interface has no IFAC protection.
     #[serde(default)]
-    pub ifac_signature: Option<Vec<u8>>,
+    ifac_signature: Option<Vec<u8>>,
     #[serde(default)]
-    pub ifac_size: Option<usize>,
+    ifac_size: Option<usize>,
     #[serde(default)]
-    pub ifac_netname: Option<String>,
-    pub tx_drops: u64,
+    ifac_netname: Option<String>,
+    tx_drops: u64,
     #[serde(default)]
-    pub tx_dropped_bytes: u64,
+    tx_dropped_bytes: u64,
     /// Count of received announces, encoded as Python-compatible `arxc`.
     /// The following sent-announce and received/sent-path-request counters map
     /// to `atxc`, `prxc` and `ptxc` respectively.
     #[serde(default)]
-    pub announces_received: u64,
+    announces_received: u64,
     #[serde(default)]
-    pub announces_sent: u64,
+    announces_sent: u64,
     #[serde(default)]
-    pub path_requests_received: u64,
+    path_requests_received: u64,
     #[serde(default)]
-    pub path_requests_sent: u64,
+    path_requests_sent: u64,
     #[serde(default)]
-    pub protocol_violations: u64,
+    protocol_violations: u64,
     #[serde(default)]
-    pub ifac_violations: u64,
+    ifac_violations: u64,
     #[serde(default)]
-    pub packet_filter_hits: u64,
+    packet_filter_hits: u64,
+    #[serde(default)]
+    gravity: i64,
+    #[serde(default)]
+    announces_to_internal: Option<bool>,
     /// Name of the listener that accepted this interface.
     #[serde(default)]
-    pub parent_interface_name: Option<String>,
+    parent_interface_name: Option<String>,
     /// The network identity, in hex, that announced an auto-connected
     /// interface (Python `autoconnect_source`).
     #[serde(default)]
-    pub autoconnect_source: Option<String>,
+    autoconnect_source: Option<String>,
+    /// Python `interface.name` and `type(interface).__name__`, when known.
+    #[serde(default)]
+    short_name: Option<String>,
+    #[serde(default)]
+    class_name: Option<String>,
+    /// Python `rxs`, `txs`, `arxs`, `atxs`, `prxs` and `ptxs` in bits per
+    /// second; `None` before the interface's first traffic count.
+    #[serde(default)]
+    speeds: Option<[f64; 6]>,
+    #[serde(default)]
+    announce_rx_bytes: u64,
+    #[serde(default)]
+    announce_tx_bytes: u64,
+    #[serde(default)]
+    path_request_rx_bytes: u64,
+    #[serde(default)]
+    path_request_tx_bytes: u64,
+    #[serde(default)]
+    burst_count: Option<u64>,
+    #[serde(default)]
+    pr_burst_count: Option<u64>,
+    #[serde(default)]
+    rssi: Option<f64>,
+    #[serde(default)]
+    snr: Option<f64>,
+    #[serde(default)]
+    signal_quality: Option<f64>,
+    #[serde(default)]
+    peers: Option<u64>,
+    #[serde(default)]
+    i2p_connectable: Option<bool>,
+    /// Python `i2p_b32` with its `.b32.i2p` suffix.
+    #[serde(default)]
+    i2p_b32: Option<String>,
+    /// Python `tunnelstate`.
+    #[serde(default)]
+    tunnel_state: Option<String>,
+    #[serde(default)]
+    tx_stalled: bool,
+    #[serde(default)]
+    tx_buffered: u64,
+}
+
+impl From<&InterfaceStatRpcEntry> for InterfaceStatWire {
+    fn from(e: &InterfaceStatRpcEntry) -> Self {
+        let (name, short_name, class_name) = match &e.identity {
+            Some(identity) => (
+                identity.name.clone(),
+                Some(identity.short_name.clone()),
+                Some(identity.class_name.clone()),
+            ),
+            None => (e.name.clone(), None, None),
+        };
+        Self {
+            id: e.id,
+            name,
+            rx_bytes: e.rx_bytes,
+            tx_bytes: e.tx_bytes,
+            rx_rate: e.rx_rate,
+            tx_rate: e.tx_rate,
+            online: e.online,
+            bitrate: e.bitrate,
+            mtu: e.mtu,
+            mode: e.mode.clone(),
+            role: e.role.clone(),
+            announce_queue: e.announce_queue,
+            held_announces: e.held_announces,
+            incoming_announce_frequency: e.incoming_announce_frequency,
+            outgoing_announce_frequency: e.outgoing_announce_frequency,
+            incoming_pr_frequency: e.incoming_pr_frequency,
+            outgoing_pr_frequency: e.outgoing_pr_frequency,
+            burst_active: e.burst_active,
+            burst_activated: e.burst_activated,
+            pr_burst_active: e.pr_burst_active,
+            pr_burst_activated: e.pr_burst_activated,
+            clients: e.clients,
+            blocked_ips: e.blocked_ips,
+            announce_rate_target: e.announce_rate_target,
+            announce_rate_grace: e.announce_rate_grace,
+            announce_rate_penalty: e.announce_rate_penalty,
+            announce_cap: e.announce_cap,
+            ifac_signature: e.ifac_signature.clone(),
+            ifac_size: e.ifac_size,
+            ifac_netname: e.ifac_netname.clone(),
+            tx_drops: e.tx_drops,
+            tx_dropped_bytes: e.tx_dropped_bytes,
+            announces_received: e.announces_received,
+            announces_sent: e.announces_sent,
+            path_requests_received: e.path_requests_received,
+            path_requests_sent: e.path_requests_sent,
+            protocol_violations: e.protocol_violations,
+            ifac_violations: e.ifac_violations,
+            packet_filter_hits: e.packet_filter_hits,
+            gravity: e.gravity,
+            announces_to_internal: e.announces_to_internal,
+            parent_interface_name: e.parent_interface_name.clone(),
+            autoconnect_source: e.autoconnect_source.clone(),
+            short_name,
+            class_name,
+            speeds: e.speeds,
+            announce_rx_bytes: e.announce_rx_bytes,
+            announce_tx_bytes: e.announce_tx_bytes,
+            path_request_rx_bytes: e.path_request_rx_bytes,
+            path_request_tx_bytes: e.path_request_tx_bytes,
+            burst_count: e.burst_count,
+            pr_burst_count: e.pr_burst_count,
+            rssi: e.rssi,
+            snr: e.snr,
+            signal_quality: e.signal_quality,
+            peers: e.peers,
+            i2p_connectable: e.i2p_connectable,
+            i2p_b32: e
+                .i2p_b32
+                .as_ref()
+                .map(|b32| format!("{b32}{I2P_B32_SUFFIX}")),
+            tunnel_state: e
+                .i2p_tunnel_state
+                .map(|state| i2p_tunnel_state_text(state).to_string()),
+            tx_stalled: e.tx_stalled,
+            tx_buffered: e.tx_buffered,
+        }
+    }
+}
+
+impl From<InterfaceStatWire> for InterfaceStatRpcEntry {
+    fn from(w: InterfaceStatWire) -> Self {
+        let mut e = InterfaceStatRpcEntry::default();
+        // Python always sends its class name; with it the three names are known.
+        e.identity = w.class_name.map(|class_name| {
+            InterfaceIdentity::new(
+                w.name.clone(),
+                w.short_name.unwrap_or_else(|| w.name.clone()),
+                class_name,
+            )
+        });
+        e.id = w.id;
+        e.name = w.name;
+        e.rx_bytes = w.rx_bytes;
+        e.tx_bytes = w.tx_bytes;
+        e.rx_rate = w.rx_rate;
+        e.tx_rate = w.tx_rate;
+        e.online = w.online;
+        e.bitrate = w.bitrate;
+        e.mtu = w.mtu;
+        e.mode = w.mode;
+        e.role = w.role;
+        e.announce_queue = w.announce_queue;
+        e.held_announces = w.held_announces;
+        e.incoming_announce_frequency = w.incoming_announce_frequency;
+        e.outgoing_announce_frequency = w.outgoing_announce_frequency;
+        e.incoming_pr_frequency = w.incoming_pr_frequency;
+        e.outgoing_pr_frequency = w.outgoing_pr_frequency;
+        e.burst_active = w.burst_active;
+        e.burst_activated = w.burst_activated;
+        e.pr_burst_active = w.pr_burst_active;
+        e.pr_burst_activated = w.pr_burst_activated;
+        e.clients = w.clients;
+        e.blocked_ips = w.blocked_ips;
+        e.announce_rate_target = w.announce_rate_target;
+        e.announce_rate_grace = w.announce_rate_grace;
+        e.announce_rate_penalty = w.announce_rate_penalty;
+        e.announce_cap = w.announce_cap;
+        e.ifac_signature = w.ifac_signature;
+        e.ifac_size = w.ifac_size;
+        e.ifac_netname = w.ifac_netname;
+        e.tx_drops = w.tx_drops;
+        e.tx_dropped_bytes = w.tx_dropped_bytes;
+        e.announces_received = w.announces_received;
+        e.announces_sent = w.announces_sent;
+        e.path_requests_received = w.path_requests_received;
+        e.path_requests_sent = w.path_requests_sent;
+        e.protocol_violations = w.protocol_violations;
+        e.ifac_violations = w.ifac_violations;
+        e.packet_filter_hits = w.packet_filter_hits;
+        e.gravity = w.gravity;
+        e.announces_to_internal = w.announces_to_internal;
+        e.parent_interface_name = w.parent_interface_name;
+        e.autoconnect_source = w.autoconnect_source;
+        e.speeds = w.speeds;
+        e.announce_rx_bytes = w.announce_rx_bytes;
+        e.announce_tx_bytes = w.announce_tx_bytes;
+        e.path_request_rx_bytes = w.path_request_rx_bytes;
+        e.path_request_tx_bytes = w.path_request_tx_bytes;
+        e.burst_count = w.burst_count;
+        e.pr_burst_count = w.pr_burst_count;
+        e.rssi = w.rssi;
+        e.snr = w.snr;
+        e.signal_quality = w.signal_quality;
+        e.peers = w.peers;
+        e.i2p_connectable = w.i2p_connectable;
+        e.i2p_b32 = w.i2p_b32.map(|b32| match b32.strip_suffix(I2P_B32_SUFFIX) {
+            Some(bare) => bare.to_string(),
+            None => b32,
+        });
+        e.i2p_tunnel_state = w.tunnel_state.as_deref().map(i2p_tunnel_state_code);
+        e.tx_stalled = w.tx_stalled;
+        e.tx_buffered = w.tx_buffered;
+        e
+    }
+}
+
+const I2P_B32_SUFFIX: &str = ".b32.i2p";
+
+/// Python's text for `I2PInterfacePeer.TUNNEL_STATE_*` (Reticulum.py).
+fn i2p_tunnel_state_text(state: u8) -> &'static str {
+    match state {
+        0x01 => "Tunnel Active",
+        0x00 => "Creating Tunnel",
+        0x02 => "Tunnel Unresponsive",
+        _ => "Unknown State",
+    }
+}
+
+/// The inverse; other text keeps a code that reads back as unknown.
+fn i2p_tunnel_state_code(text: &str) -> u8 {
+    match text {
+        "Tunnel Active" => 0x01,
+        "Creating Tunnel" => 0x00,
+        "Tunnel Unresponsive" => 0x02,
+        _ => 0xFF,
+    }
+}
+
+fn wire_entries(entries: &[InterfaceStatRpcEntry]) -> Vec<InterfaceStatWire> {
+    entries.iter().map(InterfaceStatWire::from).collect()
+}
+
+/// `RpcResponse::InterfaceStats` keeps the serde form of the wire entries.
+mod interface_stats_serde {
+    use super::{InterfaceStatRpcEntry, InterfaceStatWire, wire_entries};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        entries: &[InterfaceStatRpcEntry],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        wire_entries(entries).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<InterfaceStatRpcEntry>, D::Error> {
+        let entries = Vec::<InterfaceStatWire>::deserialize(deserializer)?;
+        Ok(entries.into_iter().map(Into::into).collect())
+    }
 }
 
 /// What a transport instance adds to its interface stats
-/// (Reticulum.py:1700-1705).
+/// (Reticulum.py).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TransportStats {
     pub(crate) transport_id: [u8; 16],
@@ -222,6 +542,10 @@ pub(crate) struct TransportStats {
     pub(crate) uptime: f64,
     pub(crate) probe_responder: Option<[u8; 16]>,
 }
+
+/// Python's top-level traffic, packet, link and path counters
+/// (Reticulum.py).
+pub(crate) type TrafficTotals = rns_transport::messages::TrafficTotalsRpcEntry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateTableEntry {
@@ -417,7 +741,49 @@ fn request_to_py_value(req: &RpcRequest) -> PyValue {
             ("destination_data", PyValue::String("unretain".to_string())),
             ("destination_hash", PyValue::Bytes(destination_hash.clone())),
         ]),
+        RpcRequest::GetLowestInterfaceBitrate => py_get("lowest_interface_bitrate"),
+        RpcRequest::GetMediumPathTimeout => py_get("medium_path_timeout"),
+        RpcRequest::GetActiveLinkCount => py_get("active_link_count"),
+        RpcRequest::GetLinkDistribution => py_get("link_distribution"),
+        RpcRequest::GetProfilingResults => py_get("profiling_results"),
+        RpcRequest::ManageInterface { operation, name } => py_dict(vec![
+            ("manage", PyValue::String(operation.as_str().to_string())),
+            ("name", PyValue::String(name.clone())),
+        ]),
+        RpcRequest::WantsDestinationType {
+            full_name,
+            requester,
+            signature,
+        } => py_dict(vec![
+            ("wants_destination_type", PyValue::String(full_name.clone())),
+            ("requester", PyValue::Bytes(requester.clone())),
+            ("signature", optional_bytes_value(signature)),
+        ]),
+        RpcRequest::UnwantsDestinationType {
+            full_name,
+            requester,
+            signature,
+        } => py_dict(vec![
+            (
+                "unwants_destination_type",
+                PyValue::String(full_name.clone()),
+            ),
+            ("requester", PyValue::Bytes(requester.clone())),
+            ("signature", optional_bytes_value(signature)),
+        ]),
+        RpcRequest::UnwantsAllDestinationTypes {
+            requester,
+            signature,
+        } => py_dict(vec![
+            ("unwants_all_destination_types", PyValue::Bool(true)),
+            ("requester", PyValue::Bytes(requester.clone())),
+            ("signature", optional_bytes_value(signature)),
+        ]),
     }
+}
+
+fn optional_bytes_value(value: &Option<Vec<u8>>) -> PyValue {
+    value.clone().map(PyValue::Bytes).unwrap_or(PyValue::None)
 }
 
 fn py_get(path: &str) -> PyValue {
@@ -465,10 +831,25 @@ fn py_value_to_request(value: &PyValue) -> Result<RpcRequest, RpcError> {
             "is_blackholed" => Ok(RpcRequest::IsBlackholed {
                 identity_hash: dict_bytes(entries, "identity_hash")?,
             }),
+            "lowest_interface_bitrate" => Ok(RpcRequest::GetLowestInterfaceBitrate),
+            "medium_path_timeout" => Ok(RpcRequest::GetMediumPathTimeout),
+            "active_link_count" => Ok(RpcRequest::GetActiveLinkCount),
+            "link_distribution" => Ok(RpcRequest::GetLinkDistribution),
+            "profiling_results" => Ok(RpcRequest::GetProfilingResults),
             other => Err(RpcError::Deserialize(format!(
                 "unknown Python RPC get path: {other}"
             ))),
         };
+    }
+
+    if let Some(PyValue::String(operation)) = dict_get(entries, "manage") {
+        let operation = ManageOperation::parse(operation).ok_or_else(|| {
+            RpcError::Deserialize(format!("unknown Python RPC manage operation: {operation}"))
+        })?;
+        let name = dict_get(entries, "name")
+            .and_then(py_string)
+            .ok_or_else(|| RpcError::Deserialize("manage request has no name".to_string()))?;
+        return Ok(RpcRequest::ManageInterface { operation, name });
     }
 
     if let Some(PyValue::String(path)) = dict_get(entries, "drop") {
@@ -514,6 +895,29 @@ fn py_value_to_request(value: &PyValue) -> Result<RpcRequest, RpcError> {
         });
     }
 
+    if let Some(full_name) = dict_get(entries, "wants_destination_type") {
+        return Ok(RpcRequest::WantsDestinationType {
+            full_name: destination_type_name(full_name)?,
+            requester: dict_requester(entries)?,
+            signature: dict_signature(entries)?,
+        });
+    }
+
+    if let Some(full_name) = dict_get(entries, "unwants_destination_type") {
+        return Ok(RpcRequest::UnwantsDestinationType {
+            full_name: destination_type_name(full_name)?,
+            requester: dict_requester(entries)?,
+            signature: dict_signature(entries)?,
+        });
+    }
+
+    if dict_get(entries, "unwants_all_destination_types").is_some() {
+        return Ok(RpcRequest::UnwantsAllDestinationTypes {
+            requester: dict_requester(entries)?,
+            signature: dict_signature(entries)?,
+        });
+    }
+
     if let Some(PyValue::String(operation)) = dict_get(entries, "destination_data") {
         let destination_hash = dict_bytes(entries, "destination_hash")?;
         return match operation.as_str() {
@@ -541,6 +945,64 @@ fn py_value_to_request(value: &PyValue) -> Result<RpcRequest, RpcError> {
     ))
 }
 
+fn destination_type_name(value: &PyValue) -> Result<String, RpcError> {
+    py_string(value)
+        .ok_or_else(|| RpcError::Deserialize("destination type name is not a string".to_string()))
+}
+
+/// Python requires the `requester` key and keys requirements by it as sent;
+/// a nil requester is kept as an empty one.
+fn dict_requester(entries: &[(PyDictKey, PyValue)]) -> Result<Vec<u8>, RpcError> {
+    match dict_get(entries, "requester") {
+        Some(PyValue::Bytes(requester)) => Ok(requester.clone()),
+        Some(PyValue::None) => Ok(Vec::new()),
+        _ => Err(RpcError::Deserialize(
+            "destination type request has no requester".to_string(),
+        )),
+    }
+}
+
+/// Python requires the `signature` key but never validates its value, so a
+/// value other than bytes is kept as `None`.
+fn dict_signature(entries: &[(PyDictKey, PyValue)]) -> Result<Option<Vec<u8>>, RpcError> {
+    match dict_get(entries, "signature") {
+        Some(PyValue::Bytes(signature)) => Ok(Some(signature.clone())),
+        Some(_) => Ok(None),
+        None => Err(RpcError::Deserialize(
+            "destination type request has no signature".to_string(),
+        )),
+    }
+}
+
+/// Python `None`, as `profiling_results` answers when no profiler ran.
+pub(crate) fn encode_none() -> Result<Vec<u8>, RpcError> {
+    encode_umsgpack(&PyValue::None)
+}
+
+/// An integer or `None`, as `lowest_interface_bitrate` answers.
+pub(crate) fn encode_optional_int(value: Option<u64>) -> Result<Vec<u8>, RpcError> {
+    encode_umsgpack(
+        &value
+            .map(|v| PyValue::Int(i128::from(v)))
+            .unwrap_or(PyValue::None),
+    )
+}
+
+/// `True`, `False` or `None`, as the `manage` request answers.
+pub(crate) fn encode_optional_bool(value: Option<bool>) -> Result<Vec<u8>, RpcError> {
+    encode_umsgpack(&value.map(PyValue::Bool).unwrap_or(PyValue::None))
+}
+
+/// A float, or integer 0 when the timeout is unknown (Transport.py).
+pub(crate) fn encode_medium_path_timeout(seconds: Option<f64>) -> Result<Vec<u8>, RpcError> {
+    encode_umsgpack(&seconds.map(PyValue::Float).unwrap_or(PyValue::Int(0)))
+}
+
+/// An empty dictionary, as upstream's stub `link_distribution` answers.
+pub(crate) fn encode_empty_dict() -> Result<Vec<u8>, RpcError> {
+    encode_umsgpack(&PyValue::Dict(Vec::new()))
+}
+
 fn response_to_py_value(resp: &RpcResponse) -> PyValue {
     match resp {
         RpcResponse::PathTable(entries) => PyValue::List(
@@ -556,12 +1018,20 @@ fn response_to_py_value(resp: &RpcResponse) -> PyValue {
                         ),
                         ("hops", PyValue::Int(i128::from(e.hops))),
                         ("expires", PyValue::Float(e.expires)),
+                        ("value", e.value.map(py_number).unwrap_or(PyValue::None)),
+                        ("used", py_number(e.used)),
+                        (
+                            "lr_cost",
+                            e.lr_cost.map(PyValue::Float).unwrap_or(PyValue::None),
+                        ),
                         ("interface", PyValue::String(e.interface.clone())),
                     ])
                 })
                 .collect(),
         ),
-        RpcResponse::InterfaceStats(entries) => interface_stats_value(entries, None),
+        RpcResponse::InterfaceStats(entries) => {
+            interface_stats_value(&wire_entries(entries), None, None, None)
+        }
         RpcResponse::RateTable(entries) => PyValue::List(
             entries
                 .iter()
@@ -590,6 +1060,7 @@ fn response_to_py_value(resp: &RpcResponse) -> PyValue {
         RpcResponse::FloatResult(v) => v.map(PyValue::Float).unwrap_or(PyValue::None),
         RpcResponse::IntResult(v) => PyValue::Int(i128::from(*v)),
         RpcResponse::BoolResult(v) => PyValue::Bool(*v),
+        RpcResponse::OptBoolResult(v) => v.map(PyValue::Bool).unwrap_or(PyValue::None),
         RpcResponse::BlackholeList(entries) => PyValue::Dict(
             entries
                 .iter()
@@ -626,21 +1097,35 @@ fn response_to_py_value(resp: &RpcResponse) -> PyValue {
 }
 
 pub(crate) fn encode_interface_stats(
-    entries: &[InterfaceStatEntry],
+    entries: &[InterfaceStatRpcEntry],
     transport: Option<&TransportStats>,
+    traffic: Option<&TrafficTotals>,
+    queues: Option<&InboundQueueSnapshot>,
 ) -> Result<Vec<u8>, RpcError> {
-    encode_umsgpack(&interface_stats_value(entries, transport))
+    encode_umsgpack(&interface_stats_value(
+        &wire_entries(entries),
+        transport,
+        traffic,
+        queues,
+    ))
 }
 
 /// Remote management's `/status` answer: `[stats]`, then the link count and
-/// nil profiling results when asked for, in that order (Transport.py:3325-3337).
+/// nil profiling results when asked for, in that order (Transport.py).
 pub(crate) fn encode_remote_status(
-    entries: &[InterfaceStatEntry],
+    entries: &[InterfaceStatRpcEntry],
     transport: Option<&TransportStats>,
+    traffic: Option<&TrafficTotals>,
+    queues: Option<&InboundQueueSnapshot>,
     link_count: Option<u64>,
     profiling: bool,
 ) -> Result<Vec<u8>, RpcError> {
-    let mut response = vec![interface_stats_value(entries, transport)];
+    let mut response = vec![interface_stats_value(
+        &wire_entries(entries),
+        transport,
+        traffic,
+        queues,
+    )];
     if let Some(link_count) = link_count {
         response.push(PyValue::Int(i128::from(link_count)));
     }
@@ -650,61 +1135,135 @@ pub(crate) fn encode_remote_status(
     encode_umsgpack(&PyValue::List(response))
 }
 
-/// Python 1.5.5 `Reticulum.get_interface_stats()` (Reticulum.py:1494-1716)
-/// for the control port and remote management alike. Rust keeps no inbound
-/// queues, packet rates, announce or path request byte counters, transmit
-/// buffer or gravity, so those keys carry Python's idle values.
-fn interface_stats_value(
-    entries: &[InterfaceStatEntry],
-    transport: Option<&TransportStats>,
-) -> PyValue {
-    let sum = |select: fn(&InterfaceStatEntry) -> u64| {
-        entries.iter().map(select).fold(0u64, u64::saturating_add)
+/// The inbound queue keys of `get_interface_stats()` (Reticulum.py).
+fn queue_stats(q: &InboundQueueSnapshot) -> Vec<(&'static str, PyValue)> {
+    let int = |n: u64| PyValue::Int(i128::from(n));
+    let height = |n: usize| int(n as u64);
+    // Python divides only a nonzero height, so an idle queue reports int 0.
+    let pressure = |height: usize, length: usize| {
+        if height == 0 || length == 0 {
+            PyValue::Int(0)
+        } else {
+            PyValue::Float(height as f64 / length as f64)
+        }
     };
-    let mut stats = vec![
-        (
-            "interfaces",
-            PyValue::List(entries.iter().map(interface_stat_value).collect()),
-        ),
-        ("rxb", PyValue::Int(i128::from(sum(|e| e.rx_bytes)))),
-        ("txb", PyValue::Int(i128::from(sum(|e| e.tx_bytes)))),
-        ("rxs", PyValue::Int(i128::from(sum(|e| e.rx_rate)))),
-        ("txs", PyValue::Int(i128::from(sum(|e| e.tx_rate)))),
-    ];
-    for key in [
-        "arxb",
-        "atxb",
-        "arxs",
-        "atxs",
-        "arxf",
-        "atxf",
-        "prxb",
-        "ptxb",
-        "prxs",
-        "ptxs",
-        "prxf",
-        "ptxf",
-        "rxpps",
-        "txpps",
-        "rxqt",
-        "rxqd",
-        "rxqa",
-        "rxqp",
-        "rxqil",
-        "rxqtd",
-        "rxqdd",
-        "rxqad",
-        "rxqpd",
-        "rxqild",
-        "tqpressure",
-        "dqpressure",
-        "aqpressure",
-        "pqpressure",
-        "ilqpressure",
-    ] {
-        stats.push((key, PyValue::Int(0)));
+    let total = q.heights.iter().sum::<usize>();
+    let total_length = q.lengths.iter().fold(0usize, |a, n| a.saturating_add(*n));
+    let dropped = q.dropped.iter().fold(0u64, |a, n| a.saturating_add(*n));
+    vec![
+        ("rxqt", height(total)),
+        ("rxqd", height(q.heights[0])),
+        ("rxqa", height(q.heights[1])),
+        ("rxqp", height(q.heights[2])),
+        ("rxqil", height(q.heights[3])),
+        ("rxqtd", int(dropped)),
+        ("rxqdd", int(q.dropped[0])),
+        ("rxqad", int(q.dropped[1])),
+        ("rxqpd", int(q.dropped[2])),
+        ("rxqild", int(q.dropped[3])),
+        ("tqpressure", pressure(total, total_length)),
+        ("dqpressure", pressure(q.heights[0], q.lengths[0])),
+        ("aqpressure", pressure(q.heights[1], q.lengths[1])),
+        ("pqpressure", pressure(q.heights[2], q.lengths[2])),
+        ("ilqpressure", pressure(q.heights[3], q.lengths[3])),
+    ]
+}
+
+/// `Reticulum.get_interface_stats()` (Reticulum.py) for the
+/// control port and remote management alike.
+fn interface_stats_value(
+    entries: &[InterfaceStatWire],
+    transport: Option<&TransportStats>,
+    traffic: Option<&TrafficTotals>,
+    queues: Option<&InboundQueueSnapshot>,
+) -> PyValue {
+    let mut stats = vec![(
+        "interfaces",
+        PyValue::List(entries.iter().map(interface_stat_value).collect()),
+    )];
+    match traffic {
+        Some(t) => {
+            let int = |value: u64| PyValue::Int(i128::from(value));
+            // Python's speeds become floats once an interface is measured, and
+            // its frequency sums once a frequency is (Transport.py).
+            let speed = |value: f64| {
+                if t.measured {
+                    PyValue::Float(value)
+                } else {
+                    PyValue::Int(0)
+                }
+            };
+            let frequency = |value: f64| {
+                if value != 0.0 {
+                    PyValue::Float(value)
+                } else {
+                    PyValue::Int(0)
+                }
+            };
+            stats.extend([
+                ("rxb", int(t.rxb)),
+                ("txb", int(t.txb)),
+                ("rxs", speed(t.rxs)),
+                ("txs", speed(t.txs)),
+                ("arxb", int(t.arxb)),
+                ("atxb", int(t.atxb)),
+                ("arxs", speed(t.arxs)),
+                ("atxs", speed(t.atxs)),
+                ("arxf", frequency(t.arxf)),
+                ("atxf", frequency(t.atxf)),
+                ("prxb", int(t.prxb)),
+                ("ptxb", int(t.ptxb)),
+                ("prxs", speed(t.prxs)),
+                ("ptxs", speed(t.ptxs)),
+                ("prxf", frequency(t.prxf)),
+                ("ptxf", frequency(t.ptxf)),
+                ("rxpps", int(t.rxpps)),
+                ("txpps", int(t.txpps)),
+                ("rxpkts", int(t.rx_packets)),
+                ("txpkts", int(t.tx_packets)),
+                ("arxpkts", int(t.announce_rx_packets)),
+                ("atxpkts", int(t.announce_tx_packets)),
+                ("prxpkts", int(t.pr_rx_packets)),
+                ("ptxpkts", int(t.pr_tx_packets)),
+            ]);
+        }
+        None => {
+            let sum = |select: fn(&InterfaceStatWire) -> u64| {
+                entries.iter().map(select).fold(0u64, u64::saturating_add)
+            };
+            stats.extend([
+                ("rxb", PyValue::Int(i128::from(sum(|e| e.rx_bytes)))),
+                ("txb", PyValue::Int(i128::from(sum(|e| e.tx_bytes)))),
+                ("rxs", PyValue::Int(i128::from(sum(|e| e.rx_rate)))),
+                ("txs", PyValue::Int(i128::from(sum(|e| e.tx_rate)))),
+            ]);
+            for key in [
+                "arxb", "atxb", "arxs", "atxs", "arxf", "atxf", "prxb", "ptxb", "prxs", "ptxs",
+                "prxf", "ptxf", "rxpps", "txpps", "rxpkts", "txpkts", "arxpkts", "atxpkts",
+                "prxpkts", "ptxpkts",
+            ] {
+                stats.push((key, PyValue::Int(0)));
+            }
+        }
     }
+    stats.extend(queue_stats(&queues.copied().unwrap_or_default()));
     stats.push(("txq", PyValue::None));
+    let t = traffic.copied().unwrap_or_default();
+    let int = |value: u64| PyValue::Int(i128::from(value));
+    stats.extend([
+        ("tlinks", int(t.link_count)),
+        ("alinks", int(t.active_link_count)),
+        (
+            "plinks",
+            int(t.link_count.saturating_sub(t.active_link_count)),
+        ),
+        ("tpcount", int(t.path_count)),
+        ("unupcount", int(t.unused_path_count)),
+        (
+            "actpcount",
+            int(t.path_count.saturating_sub(t.unused_path_count)),
+        ),
+    ]);
     if let Some(transport) = transport {
         let hash = |hash: Option<[u8; 16]>| {
             hash.map(|hash| PyValue::Bytes(hash.to_vec()))
@@ -722,30 +1281,48 @@ fn interface_stats_value(
     py_dict(stats)
 }
 
-fn interface_stat_value(e: &InterfaceStatEntry) -> PyValue {
+fn interface_stat_value(e: &InterfaceStatWire) -> PyValue {
     let int = |value: u64| PyValue::Int(i128::from(value));
     let optional = |value: Option<PyValue>| value.unwrap_or(PyValue::None);
+    // Python's `current_*_speed` are unset (reported as 0) until the first
+    // traffic count, and floats after it (Reticulum.py).
+    let speed = |index: usize, fallback: u64| match e.speeds {
+        Some(speeds) => PyValue::Float(speeds[index]),
+        None => int(fallback),
+    };
     let mut fields = vec![
         ("id", int(e.id)),
         ("name", PyValue::String(e.name.clone())),
-        ("short_name", PyValue::String(e.name.clone())),
+        (
+            "short_name",
+            PyValue::String(e.short_name.clone().unwrap_or_else(|| e.name.clone())),
+        ),
         (
             "hash",
             PyValue::Bytes(rns_crypto::sha::sha256(e.name.as_bytes()).to_vec()),
         ),
-        ("type", PyValue::String(e.role.clone())),
+        (
+            "type",
+            PyValue::String(e.class_name.clone().unwrap_or_else(|| e.role.clone())),
+        ),
         ("rxb", int(e.rx_bytes)),
         ("txb", int(e.tx_bytes)),
-        ("rxs", int(e.rx_rate)),
-        ("txs", int(e.tx_rate)),
-        ("arxb", int(0)),
-        ("atxb", int(0)),
-        ("arxs", int(0)),
-        ("atxs", int(0)),
-        ("prxb", int(0)),
-        ("ptxb", int(0)),
-        ("prxs", int(0)),
-        ("ptxs", int(0)),
+        ("rxs", speed(0, e.rx_rate)),
+        ("txs", speed(1, e.tx_rate)),
+        ("arxb", int(e.announce_rx_bytes)),
+        ("atxb", int(e.announce_tx_bytes)),
+        ("arxs", speed(2, 0)),
+        ("atxs", speed(3, 0)),
+        ("prxb", int(e.path_request_rx_bytes)),
+        ("ptxb", int(e.path_request_tx_bytes)),
+        ("prxs", speed(4, 0)),
+        ("ptxs", speed(5, 0)),
+        ("rssi", optional(e.rssi.map(PyValue::Float))),
+        ("snr", optional(e.snr.map(PyValue::Float))),
+        (
+            "signal_quality",
+            optional(e.signal_quality.map(PyValue::Float)),
+        ),
         ("arxc", int(e.announces_received)),
         ("atxc", int(e.announces_sent)),
         ("prxc", int(e.path_requests_received)),
@@ -805,18 +1382,21 @@ fn interface_stat_value(e: &InterfaceStatEntry) -> PyValue {
         ),
         ("burst_active", PyValue::Bool(e.burst_active)),
         ("burst_activated", PyValue::Float(e.burst_activated)),
-        ("burst_count", PyValue::None),
+        ("burst_count", optional(e.burst_count.map(int))),
         ("pr_burst_active", PyValue::Bool(e.pr_burst_active)),
         ("pr_burst_activated", PyValue::Float(e.pr_burst_activated)),
-        ("pr_burst_count", PyValue::None),
+        ("pr_burst_count", optional(e.pr_burst_count.map(int))),
         ("clients", optional(e.clients.map(int))),
         ("txdrp", int(e.tx_drops)),
         ("txdrb", int(e.tx_dropped_bytes)),
-        ("txstalled", PyValue::Bool(false)),
-        ("txbuffered", int(0)),
+        ("txstalled", PyValue::Bool(e.tx_stalled)),
+        ("txbuffered", int(e.tx_buffered)),
         ("tx_drops", int(e.tx_drops)),
-        ("gravity", int(0)),
-        ("announces_to_internal", PyValue::None),
+        ("gravity", PyValue::Int(i128::from(e.gravity))),
+        (
+            "announces_to_internal",
+            optional(e.announces_to_internal.map(PyValue::Bool)),
+        ),
         ("protocol_violations", int(e.protocol_violations)),
         ("ifac_violations", int(e.ifac_violations)),
         ("packet_filter_hits", int(e.packet_filter_hits)),
@@ -830,6 +1410,16 @@ fn interface_stat_value(e: &InterfaceStatEntry) -> PyValue {
     }
     if let Some(blocked_ips) = e.blocked_ips {
         fields.push(("blocked_ips", int(blocked_ips)));
+    }
+    if let Some(peers) = e.peers {
+        fields.push(("peers", int(peers)));
+    }
+    if let Some(connectable) = e.i2p_connectable {
+        fields.push(("i2p_connectable", PyValue::Bool(connectable)));
+        fields.push(("i2p_b32", optional(e.i2p_b32.clone().map(PyValue::String))));
+    }
+    if let Some(state) = &e.tunnel_state {
+        fields.push(("tunnelstate", PyValue::String(state.clone())));
     }
     py_dict(fields)
 }
@@ -891,19 +1481,61 @@ fn py_value_to_response_for_request(
         RpcRequest::GetBlackholedIdentities => {
             Ok(RpcResponse::BlackholeList(parse_blackhole_list(value)?))
         }
-        RpcRequest::DropPath { .. }
-        | RpcRequest::DropAnnounceQueues
-        | RpcRequest::BlackholeIdentity { .. }
-        | RpcRequest::UnblackholeIdentity { .. } => Ok(RpcResponse::Ok),
-        RpcRequest::IsBlackholed { .. }
-        | RpcRequest::UseDestination { .. }
-        | RpcRequest::RetainDestination { .. }
-        | RpcRequest::RetainIdentity { .. }
-        | RpcRequest::UnretainDestination { .. } => Ok(RpcResponse::BoolResult(match value {
+        RpcRequest::DropPath { .. } => Ok(RpcResponse::BoolResult(match value {
             PyValue::Bool(v) => *v,
             PyValue::None => false,
             _ => py_required_int(value)? != 0,
         })),
+        RpcRequest::BlackholeIdentity { .. } | RpcRequest::UnblackholeIdentity { .. } => {
+            Ok(RpcResponse::OptBoolResult(match value {
+                PyValue::Bool(v) => Some(*v),
+                PyValue::None => None,
+                _ => Some(py_required_int(value)? != 0),
+            }))
+        }
+        RpcRequest::DropAnnounceQueues => Ok(RpcResponse::Ok),
+        RpcRequest::GetLowestInterfaceBitrate => match value {
+            PyValue::None => Ok(RpcResponse::StringResult(None)),
+            _ => Ok(RpcResponse::IntResult(py_required_int(value)?)),
+        },
+        RpcRequest::GetMediumPathTimeout => Ok(RpcResponse::FloatResult(Some(
+            py_optional_float(value)?.unwrap_or(0.0),
+        ))),
+        RpcRequest::GetActiveLinkCount => Ok(RpcResponse::IntResult(py_required_int(value)?)),
+        // Upstream's link distribution is a stub that answers `{}`.
+        RpcRequest::GetLinkDistribution => match value {
+            PyValue::Dict(_) => Ok(RpcResponse::Ok),
+            _ => Err(RpcError::Deserialize(
+                "expected link distribution dictionary".to_string(),
+            )),
+        },
+        // `None` means no profiler ran; results themselves are not decoded.
+        RpcRequest::GetProfilingResults => Ok(match value {
+            PyValue::None => RpcResponse::StringResult(None),
+            _ => RpcResponse::Ok,
+        }),
+        // `None` (no such interface) decodes as `StringResult(None)`.
+        RpcRequest::ManageInterface { .. } => match value {
+            PyValue::Bool(v) => Ok(RpcResponse::BoolResult(*v)),
+            PyValue::None => Ok(RpcResponse::StringResult(None)),
+            _ => Err(RpcError::Deserialize(
+                "expected True, False or None".to_string(),
+            )),
+        },
+        RpcRequest::IsBlackholed { .. }
+        | RpcRequest::UseDestination { .. }
+        | RpcRequest::RetainDestination { .. }
+        | RpcRequest::RetainIdentity { .. }
+        | RpcRequest::UnretainDestination { .. }
+        | RpcRequest::WantsDestinationType { .. }
+        | RpcRequest::UnwantsDestinationType { .. }
+        | RpcRequest::UnwantsAllDestinationTypes { .. } => {
+            Ok(RpcResponse::BoolResult(match value {
+                PyValue::Bool(v) => *v,
+                PyValue::None => false,
+                _ => py_required_int(value)? != 0,
+            }))
+        }
     }
 }
 
@@ -945,6 +1577,9 @@ fn parse_path_table(value: &PyValue) -> Result<Vec<PathTableEntry>, RpcError> {
                 },
                 hops: dict_get(m, "hops").and_then(py_u8).unwrap_or(0),
                 expires: dict_get(m, "expires").and_then(py_f64).unwrap_or(0.0),
+                value: dict_get(m, "value").and_then(py_f64),
+                used: dict_get(m, "used").and_then(py_f64).unwrap_or(0.0),
+                lr_cost: dict_get(m, "lr_cost").and_then(py_f64),
                 interface: dict_get(m, "interface")
                     .and_then(py_string)
                     .unwrap_or_default(),
@@ -953,7 +1588,7 @@ fn parse_path_table(value: &PyValue) -> Result<Vec<PathTableEntry>, RpcError> {
         .collect()
 }
 
-fn parse_interface_stats(value: &PyValue) -> Result<Vec<InterfaceStatEntry>, RpcError> {
+fn parse_interface_stats(value: &PyValue) -> Result<Vec<InterfaceStatRpcEntry>, RpcError> {
     let list = match value {
         PyValue::Dict(entries) => match dict_get(entries, "interfaces") {
             Some(PyValue::List(v)) => v,
@@ -970,7 +1605,7 @@ fn parse_interface_stats(value: &PyValue) -> Result<Vec<InterfaceStatEntry>, Rpc
         .enumerate()
         .map(|(idx, entry)| {
             let m = as_dict(entry)?;
-            Ok(InterfaceStatEntry {
+            Ok(InterfaceStatRpcEntry::from(InterfaceStatWire {
                 id: dict_get(m, "id")
                     .and_then(py_u64)
                     .unwrap_or((idx as u64) + 1),
@@ -1063,9 +1698,45 @@ fn parse_interface_stats(value: &PyValue) -> Result<Vec<InterfaceStatEntry>, Rpc
                 packet_filter_hits: dict_get(m, "packet_filter_hits")
                     .and_then(py_u64)
                     .unwrap_or(0),
+                gravity: match dict_get(m, "gravity") {
+                    Some(PyValue::Int(v)) => i64::try_from(*v).unwrap_or(0),
+                    _ => 0,
+                },
+                announces_to_internal: match dict_get(m, "announces_to_internal") {
+                    Some(PyValue::Bool(v)) => Some(*v),
+                    _ => None,
+                },
                 parent_interface_name: dict_get(m, "parent_interface_name").and_then(py_string),
                 autoconnect_source: dict_get(m, "autoconnect_source").and_then(py_string),
-            })
+                short_name: dict_get(m, "short_name").and_then(py_string),
+                class_name: dict_get(m, "type").and_then(py_string),
+                speeds: {
+                    let speeds: Vec<f64> = ["rxs", "txs", "arxs", "atxs", "prxs", "ptxs"]
+                        .iter()
+                        .map(|key| dict_get(m, key).and_then(py_f64).unwrap_or(0.0))
+                        .collect();
+                    matches!(dict_get(m, "rxs"), Some(PyValue::Float(_))).then(|| {
+                        [
+                            speeds[0], speeds[1], speeds[2], speeds[3], speeds[4], speeds[5],
+                        ]
+                    })
+                },
+                announce_rx_bytes: dict_get(m, "arxb").and_then(py_u64).unwrap_or(0),
+                announce_tx_bytes: dict_get(m, "atxb").and_then(py_u64).unwrap_or(0),
+                path_request_rx_bytes: dict_get(m, "prxb").and_then(py_u64).unwrap_or(0),
+                path_request_tx_bytes: dict_get(m, "ptxb").and_then(py_u64).unwrap_or(0),
+                burst_count: dict_get(m, "burst_count").and_then(py_u64),
+                pr_burst_count: dict_get(m, "pr_burst_count").and_then(py_u64),
+                rssi: dict_get(m, "rssi").and_then(py_f64),
+                snr: dict_get(m, "snr").and_then(py_f64),
+                signal_quality: dict_get(m, "signal_quality").and_then(py_f64),
+                peers: dict_get(m, "peers").and_then(py_u64),
+                i2p_connectable: dict_get(m, "i2p_connectable").and_then(py_bool),
+                i2p_b32: dict_get(m, "i2p_b32").and_then(py_string),
+                tunnel_state: dict_get(m, "tunnelstate").and_then(py_string),
+                tx_stalled: dict_get(m, "txstalled").and_then(py_bool).unwrap_or(false),
+                tx_buffered: dict_get(m, "txbuffered").and_then(py_u64).unwrap_or(0),
+            }))
         })
         .collect()
 }
@@ -1176,6 +1847,15 @@ fn py_bool(value: &PyValue) -> Option<bool> {
     }
 }
 
+/// Upstream stores the never-used marker and an unstamped value as the int 0.
+fn py_number(value: f64) -> PyValue {
+    if value == 0.0 {
+        PyValue::Int(0)
+    } else {
+        PyValue::Float(value)
+    }
+}
+
 fn py_f64(value: &PyValue) -> Option<f64> {
     match value {
         PyValue::Float(v) => Some(*v),
@@ -1238,7 +1918,7 @@ fn i64_from_i128(v: i128) -> Result<i64, RpcError> {
     i64::try_from(v).map_err(|_| RpcError::Deserialize(format!("integer out of range: {v}")))
 }
 
-/// Python `Interface.MODE_*` (Interface.py:45-51) for a Debug-formatted mode.
+/// Python `Interface.MODE_*` (Interface.py) for a Debug-formatted mode.
 fn python_interface_mode(mode: &str) -> u8 {
     match mode {
         "Full" => 0x01,
@@ -1792,11 +2472,105 @@ pub async fn connect_unix_and_request(
 }
 
 async fn request_over_stream<S>(
-    mut stream: &mut S,
+    stream: &mut S,
     rpc_key: &[u8],
     request: &RpcRequest,
     timeout: std::time::Duration,
 ) -> Result<RpcResponse, RpcError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let resp_buf = request_bytes_over_stream(stream, rpc_key, request, timeout).await?;
+    decode_response_for_request(&resp_buf, request)
+}
+
+/// Like [`connect_and_request`], returning the undecoded response.
+pub async fn connect_and_request_bytes(
+    port: u16,
+    rpc_key: &[u8],
+    request: &RpcRequest,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, RpcError> {
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr))
+        .await
+        .map_err(|_| {
+            RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timeout",
+            ))
+        })?
+        .map_err(RpcError::Io)?;
+    request_bytes_over_stream(&mut stream, rpc_key, request, timeout).await
+}
+
+/// Like [`connect_unix_and_request`], returning the undecoded response.
+#[cfg(unix)]
+pub async fn connect_unix_and_request_bytes(
+    socket_path: &str,
+    rpc_key: &[u8],
+    request: &RpcRequest,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, RpcError> {
+    let mut stream = tokio::time::timeout(timeout, connect_unix_stream(socket_path))
+        .await
+        .map_err(|_| {
+            RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timeout",
+            ))
+        })?
+        .map_err(RpcError::Io)?;
+    request_bytes_over_stream(&mut stream, rpc_key, request, timeout).await
+}
+
+#[cfg(not(unix))]
+pub async fn connect_unix_and_request_bytes(
+    _socket_path: &str,
+    _rpc_key: &[u8],
+    _request: &RpcRequest,
+    _timeout: std::time::Duration,
+) -> Result<Vec<u8>, RpcError> {
+    Err(RpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix shared-instance RPC is not supported on this platform",
+    )))
+}
+
+/// Python's top-level byte totals and packet rates in an `interface_stats`
+/// answer (Reticulum.py).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InterfaceStatsTotals {
+    pub rxb: u64,
+    pub txb: u64,
+    pub rxpps: u64,
+    pub txpps: u64,
+}
+
+/// Read [`InterfaceStatsTotals`] from an `interface_stats` answer; keys a peer
+/// leaves out read as zero.
+pub fn decode_interface_stats_totals(data: &[u8]) -> Result<InterfaceStatsTotals, RpcError> {
+    let value = decode_umsgpack(data)?;
+    let PyValue::Dict(entries) = &value else {
+        return Err(RpcError::Deserialize(
+            "expected interface stats dictionary".to_string(),
+        ));
+    };
+    let get = |key: &str| dict_get(entries, key).and_then(py_u64).unwrap_or(0);
+    Ok(InterfaceStatsTotals {
+        rxb: get("rxb"),
+        txb: get("txb"),
+        rxpps: get("rxpps"),
+        txpps: get("txpps"),
+    })
+}
+
+async fn request_bytes_over_stream<S>(
+    mut stream: &mut S,
+    rpc_key: &[u8],
+    request: &RpcRequest,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, RpcError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1894,7 +2668,7 @@ where
             ))
         })??;
 
-    decode_response_for_request(&resp_buf, request)
+    Ok(resp_buf)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1912,7 +2686,7 @@ pub enum RpcError {
 }
 
 /// Keys Python 1.5.5 `get_interface_stats()` gives every interface
-/// (Reticulum.py:1501-1663); `rnstatus` indexes most of them unguarded.
+/// (Reticulum.py); `rnstatus` indexes most of them unguarded.
 #[cfg(test)]
 pub(crate) const PYTHON_INTERFACE_KEYS: &[&str] = &[
     "clients",
@@ -1969,7 +2743,7 @@ pub(crate) const PYTHON_INTERFACE_KEYS: &[&str] = &[
     "packet_filter_hits",
 ];
 
-/// Totals in every Python 1.5.5 stats dict (Reticulum.py:1673-1714).
+/// Totals in every Python 1.5.5 stats dict (Reticulum.py).
 #[cfg(test)]
 pub(crate) const PYTHON_TOTAL_KEYS: &[&str] = &[
     "interfaces",
@@ -2010,7 +2784,7 @@ pub(crate) const PYTHON_TOTAL_KEYS: &[&str] = &[
     "rss",
 ];
 
-/// Added only by a transport instance (Reticulum.py:1700-1705).
+/// Added only by a transport instance (Reticulum.py).
 #[cfg(test)]
 pub(crate) const PYTHON_TRANSPORT_KEYS: &[&str] = &[
     "transport_id",
@@ -2066,6 +2840,9 @@ mod tests {
             via: Some(vec![0xBB; 16]),
             hops: 3,
             expires: 1234567890.0 + 604800.0,
+            value: None,
+            used: 0.0,
+            lr_cost: None,
             interface: "TCPInterface[test]".to_string(),
         };
         let resp = RpcResponse::PathTable(vec![entry]);
@@ -2080,41 +2857,37 @@ mod tests {
         }
     }
 
-    fn interface_stat_entry() -> InterfaceStatEntry {
-        InterfaceStatEntry {
-            id: 7,
-            name: "TestIf".to_string(),
-            rx_bytes: 100,
-            tx_bytes: 200,
-            rx_rate: 10,
-            tx_rate: 20,
-            online: true,
-            bitrate: 115_200,
-            mtu: 500,
-            mode: "Gateway".to_string(),
-            role: "normal".to_string(),
-            announce_queue: Some(2),
-            held_announces: 3,
-            incoming_announce_frequency: 4.0,
-            outgoing_announce_frequency: 5.0,
-            incoming_pr_frequency: 6.0,
-            outgoing_pr_frequency: 7.0,
-            burst_active: true,
-            burst_activated: 1_700_000_001.0,
-            pr_burst_active: true,
-            pr_burst_activated: 1_700_000_002.0,
-            clients: Some(4),
-            blocked_ips: Some(2),
-            announce_rate_target: Some(3600.0),
-            announce_rate_grace: Some(5),
-            announce_rate_penalty: Some(30.0),
-            announce_cap: 0.02,
-            ifac_signature: None,
-            ifac_size: None,
-            ifac_netname: None,
-            tx_drops: 1,
-            ..Default::default()
-        }
+    fn interface_stat_entry() -> InterfaceStatRpcEntry {
+        let mut entry = InterfaceStatRpcEntry::default();
+        entry.id = 7;
+        entry.name = "TestIf".to_string();
+        entry.rx_bytes = 100;
+        entry.tx_bytes = 200;
+        entry.rx_rate = 10;
+        entry.tx_rate = 20;
+        entry.online = true;
+        entry.bitrate = 115_200;
+        entry.mtu = 500;
+        entry.mode = "Gateway".to_string();
+        entry.role = "normal".to_string();
+        entry.announce_queue = Some(2);
+        entry.held_announces = 3;
+        entry.incoming_announce_frequency = 4.0;
+        entry.outgoing_announce_frequency = 5.0;
+        entry.incoming_pr_frequency = 6.0;
+        entry.outgoing_pr_frequency = 7.0;
+        entry.burst_active = true;
+        entry.burst_activated = 1_700_000_001.0;
+        entry.pr_burst_active = true;
+        entry.pr_burst_activated = 1_700_000_002.0;
+        entry.clients = Some(4);
+        entry.blocked_ips = Some(2);
+        entry.announce_rate_target = Some(3600.0);
+        entry.announce_rate_grace = Some(5);
+        entry.announce_rate_penalty = Some(30.0);
+        entry.announce_cap = 0.02;
+        entry.tx_drops = 1;
+        entry
     }
 
     fn stats_dict(encoded: &[u8]) -> Vec<(PyDictKey, PyValue)> {
@@ -2185,9 +2958,11 @@ mod tests {
         entry.ifac_violations = 16;
         entry.packet_filter_hits = 17;
         entry.tx_dropped_bytes = 18;
+        entry.gravity = -3;
         let encoded = encode_response(&RpcResponse::InterfaceStats(vec![entry])).unwrap();
         let interface = &interface_dicts(&stats_dict(&encoded))[0];
         for (key, value) in [
+            ("gravity", -3),
             ("arxc", 11),
             ("atxc", 12),
             ("prxc", 13),
@@ -2220,8 +2995,9 @@ mod tests {
                 decoded[0].packet_filter_hits,
                 decoded[0].tx_drops,
                 decoded[0].tx_dropped_bytes,
+                decoded[0].gravity,
             ),
-            (11, 12, 13, 14, 15, 16, 17, 1, 18)
+            (11, 12, 13, 14, 15, 16, 17, 1, 18, -3)
         );
     }
 
@@ -2303,6 +3079,25 @@ mod tests {
     }
 
     #[test]
+    fn inbound_queue_stats_follow_python_heights_drops_and_pressures() {
+        let queues = InboundQueueSnapshot {
+            heights: [256, 0, 32, 2],
+            dropped: [0, 7, 1, 3],
+            lengths: [1024, 128, 128, 8],
+        };
+        let stats = stats_dict(&encode_interface_stats(&[], None, None, Some(&queues)).unwrap());
+        let get = |k| dict_get(&stats, k).cloned().unwrap();
+        assert_eq!(get("rxqt"), PyValue::Int(290));
+        assert_eq!(get("rxqil"), PyValue::Int(2));
+        assert_eq!(get("rxqtd"), PyValue::Int(11));
+        assert_eq!(get("rxqad"), PyValue::Int(7));
+        assert_eq!(get("tqpressure"), PyValue::Float(290.0 / 1288.0));
+        assert_eq!(get("dqpressure"), PyValue::Float(0.25));
+        assert_eq!(get("aqpressure"), PyValue::Int(0));
+        assert_eq!(get("ilqpressure"), PyValue::Float(0.25));
+    }
+
+    #[test]
     fn transport_instance_stats_carry_python_transport_fields() {
         let transport = TransportStats {
             transport_id: [0x11; 16],
@@ -2310,7 +3105,9 @@ mod tests {
             uptime: 12.5,
             probe_responder: Some([0x33; 16]),
         };
-        let encoded = encode_interface_stats(&[interface_stat_entry()], Some(&transport)).unwrap();
+        let encoded =
+            encode_interface_stats(&[interface_stat_entry()], Some(&transport), None, None)
+                .unwrap();
         let stats = stats_dict(&encoded);
         assert_eq!(
             dict_get(&stats, "transport_id"),
@@ -2334,7 +3131,7 @@ mod tests {
             probe_responder: None,
             ..transport
         };
-        let stats = stats_dict(&encode_interface_stats(&[], Some(&bare)).unwrap());
+        let stats = stats_dict(&encode_interface_stats(&[], Some(&bare), None, None).unwrap());
         assert_eq!(dict_get(&stats, "network_id"), Some(&PyValue::None));
         assert_eq!(dict_get(&stats, "probe_responder"), Some(&PyValue::None));
     }
@@ -2381,6 +3178,88 @@ mod tests {
         assert_eq!(entries[1].ifac_signature, None);
         assert_eq!(entries[1].ifac_size, None);
         assert_eq!(entries[1].ifac_netname, None);
+    }
+
+    /// A decoded reply keeps how the owner names an interface and its I2P
+    /// state, and encodes to the same keys again.
+    #[test]
+    fn a_decoded_reply_reencodes_its_names_and_i2p_state_unchanged() {
+        let sent = vec![
+            (
+                "name",
+                PyValue::String("I2PInterfacePeer[Connected peer to abc]".to_string()),
+            ),
+            (
+                "short_name",
+                PyValue::String("Connected peer to abc".to_string()),
+            ),
+            ("type", PyValue::String("I2PInterfacePeer".to_string())),
+            ("status", PyValue::Bool(true)),
+            (
+                "parent_interface_name",
+                PyValue::String("I2PInterface[Hub]".to_string()),
+            ),
+            ("autoconnect_source", PyValue::String("5a".repeat(16))),
+            ("i2p_connectable", PyValue::Bool(true)),
+            ("i2p_b32", PyValue::String("abc.b32.i2p".to_string())),
+            (
+                "tunnelstate",
+                PyValue::String("Tunnel Unresponsive".to_string()),
+            ),
+        ];
+        let upstream = py_dict(vec![(
+            "interfaces",
+            PyValue::List(vec![py_dict(sent.clone())]),
+        )]);
+        let decoded = decode_response_for_request(
+            &encode_umsgpack(&upstream).unwrap(),
+            &RpcRequest::GetInterfaceStats,
+        )
+        .unwrap();
+        let RpcResponse::InterfaceStats(entries) = &decoded else {
+            panic!("wrong variant");
+        };
+        assert_eq!(
+            entries[0].identity,
+            Some(InterfaceIdentity::new(
+                "I2PInterfacePeer[Connected peer to abc]",
+                "Connected peer to abc",
+                "I2PInterfacePeer",
+            ))
+        );
+        assert_eq!(entries[0].i2p_b32.as_deref(), Some("abc"));
+        assert_eq!(entries[0].i2p_tunnel_state, Some(0x02));
+
+        let reencoded = encode_response(&decoded).unwrap();
+        let interface = &interface_dicts(&stats_dict(&reencoded))[0];
+        for (key, value) in &sent {
+            assert_eq!(dict_get(interface, key), Some(value), "{key}");
+        }
+    }
+
+    /// Serde sees the wire entry, not the transport type.
+    #[test]
+    fn interface_stats_serialize_as_the_wire_entry() {
+        let mut entry = interface_stat_entry();
+        entry.identity = Some(InterfaceIdentity::new(
+            "Tcp[TestIf]",
+            "TestIf",
+            "TCPInterface",
+        ));
+        entry.i2p_tunnel_state = Some(0x01);
+        let json = serde_json::to_value(RpcResponse::InterfaceStats(vec![entry])).unwrap();
+        let wire = &json["InterfaceStats"][0];
+        assert_eq!(wire["name"], "Tcp[TestIf]");
+        assert_eq!(wire["short_name"], "TestIf");
+        assert_eq!(wire["class_name"], "TCPInterface");
+        assert_eq!(wire["tunnel_state"], "Tunnel Active");
+        assert!(wire.get("identity").is_none() && wire.get("parent_id").is_none());
+
+        let RpcResponse::InterfaceStats(back) = serde_json::from_value(json).unwrap() else {
+            panic!("wrong variant");
+        };
+        assert_eq!(back[0].name, "Tcp[TestIf]");
+        assert_eq!(back[0].i2p_tunnel_state, Some(0x01));
     }
 
     #[test]
@@ -2636,7 +3515,10 @@ mod tests {
     const FX_REQ_BLACKHOLE_IDENTITY_NONE: &str = "83b2626c61636b686f6c655f6964656e74697479c41042424242424242424242424242424242a5756e74696cc0a6726561736f6ec0";
     const FX_REQ_DESTINATION_DATA_USED: &str = "82b064657374696e6174696f6e5f64617461a475736564b064657374696e6174696f6e5f68617368c410cccccccccccccccccccccccccccccccc";
     const FX_REQ_IDENTITY_DATA_RETAIN: &str = "82ad6964656e746974795f64617461a672657461696ead6964656e746974795f68617368c410dddddddddddddddddddddddddddddddd";
-    const FX_RESP_PATH_TABLE: &str = "9186a468617368c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa974696d657374616d70cb41d26580b4800000a3766961c410bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba4686f707303a765787069726573cb41d267cf54800000a9696e74657266616365b2544350496e746572666163655b746573745d";
+    // Path-table replies: RNS 1.6.0 umsgpack over the dict get_path_table builds
+    // (Reticulum.py), unknown and stamped destinations.
+    const FX_RESP_PATH_TABLE: &str = "9189a468617368c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa974696d657374616d70cb41d26580b4800000a3766961c410bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba4686f707303a765787069726573cb41d267cf54800000a576616c7565c0a47573656400a76c725f636f7374c0a9696e74657266616365b2544350496e746572666163655b746573745d";
+    const FX_RESP_PATH_TABLE_STAMPED: &str = "9189a468617368c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa974696d657374616d70cb41d26580b4800000a3766961c410bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba4686f707303a765787069726573cb41d267cf54800000a576616c7565cb4018500000000000a475736564cb41d26580cfe00000a76c725f636f7374cb400a000000000000a9696e74657266616365b2544350496e746572666163655b746573745d";
     const FX_RESP_BLACKHOLE_DICT: &str = "81c4104242424242424242424242424242424283a6736f75726365c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5756e74696ccb4093480000000000a6726561736f6ea6706172697479";
     const FX_INT_EDGES: &str = "dc0014007fcc80ccffcd0100cdffffce00010000ceffffffffcf0000000100000000cfffffffffffffffffffe0d0dfd080d1ff7fd18000d2ffff7fffd280000000d3ffffffff7fffffffd38000000000000000";
     const FX_STR_EDGES: &str = "93a0bf61616161616161616161616161616161616161616161616161616161616161d9206161616161616161616161616161616161616161616161616161616161616161";
@@ -2724,13 +3606,16 @@ mod tests {
     }
 
     #[test]
-    fn path_table_response_is_byte_exact_with_python_138_umsgpack() {
+    fn path_table_response_is_byte_exact_with_python_umsgpack() {
         let resp = RpcResponse::PathTable(vec![PathTableEntry {
             hash: vec![0xAA; 16],
             timestamp: 1234567890.0,
             via: Some(vec![0xBB; 16]),
             hops: 3,
             expires: 1235172690.0,
+            value: None,
+            used: 0.0,
+            lr_cost: None,
             interface: "TCPInterface[test]".to_string(),
         }]);
         assert_eq!(
@@ -2747,9 +3632,90 @@ mod tests {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].hops, 3);
                 assert_eq!(entries[0].interface, "TCPInterface[test]");
+                assert_eq!(entries[0].value, None);
+                assert_eq!(entries[0].lr_cost, None);
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn stamped_path_table_response_carries_value_used_and_lr_cost() {
+        let entry = PathTableEntry {
+            hash: vec![0xAA; 16],
+            timestamp: 1234567890.0,
+            via: Some(vec![0xBB; 16]),
+            hops: 3,
+            expires: 1235172690.0,
+            value: Some(6.078125),
+            used: 1234567999.5,
+            lr_cost: Some(3.25),
+            interface: "TCPInterface[test]".to_string(),
+        };
+        let resp = RpcResponse::PathTable(vec![entry]);
+        assert_eq!(
+            hex::encode(encode_response(&resp).unwrap()),
+            FX_RESP_PATH_TABLE_STAMPED
+        );
+        match decode_response_for_request(
+            &hex::decode(FX_RESP_PATH_TABLE_STAMPED).unwrap(),
+            &RpcRequest::GetPathTable { max_hops: None },
+        )
+        .unwrap()
+        {
+            RpcResponse::PathTable(entries) => {
+                assert_eq!(entries[0].value, Some(6.078125));
+                assert_eq!(entries[0].used, 1234567999.5);
+                assert_eq!(entries[0].lr_cost, Some(3.25));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mutation_replies_keep_upstream_true_false_none() {
+        let decode = |hex_reply: &str, request: RpcRequest| {
+            decode_response_for_request(&hex::decode(hex_reply).unwrap(), &request).unwrap()
+        };
+        let drop = || RpcRequest::DropPath {
+            destination_hash: vec![0; 16],
+        };
+        let blackhole = || RpcRequest::BlackholeIdentity {
+            identity_hash: vec![0; 16],
+            until: None,
+            reason: None,
+        };
+        let unblackhole = || RpcRequest::UnblackholeIdentity {
+            identity_hash: vec![0; 16],
+        };
+        assert!(matches!(
+            decode("c3", drop()),
+            RpcResponse::BoolResult(true)
+        ));
+        assert!(matches!(
+            decode("c2", drop()),
+            RpcResponse::BoolResult(false)
+        ));
+        assert!(matches!(
+            decode("c3", blackhole()),
+            RpcResponse::OptBoolResult(Some(true))
+        ));
+        assert!(matches!(
+            decode("c0", blackhole()),
+            RpcResponse::OptBoolResult(None)
+        ));
+        assert!(matches!(
+            decode("c0", unblackhole()),
+            RpcResponse::OptBoolResult(None)
+        ));
+        assert_eq!(
+            hex::encode(encode_response(&RpcResponse::OptBoolResult(None)).unwrap()),
+            "c0"
+        );
+        assert_eq!(
+            hex::encode(encode_response(&RpcResponse::BoolResult(false)).unwrap()),
+            "c2"
+        );
     }
 
     #[test]
@@ -2858,5 +3824,241 @@ mod tests {
         let mut data = vec![0x91u8; 200];
         data.push(0xc0);
         assert!(decode_umsgpack(&data).is_err());
+    }
+
+    /// Requests upstream RNS 1.6.0 clients send.
+    const UPSTREAM_1_6_REQUESTS: &[(&str, &str)] = &[
+        (
+            "lowest_interface_bitrate",
+            "81a3676574b86c6f776573745f696e746572666163655f62697472617465",
+        ),
+        (
+            "medium_path_timeout",
+            "81a3676574b36d656469756d5f706174685f74696d656f7574",
+        ),
+        (
+            "active_link_count",
+            "81a3676574b16163746976655f6c696e6b5f636f756e74",
+        ),
+        (
+            "link_distribution",
+            "81a3676574b16c696e6b5f646973747269627574696f6e",
+        ),
+        (
+            "profiling_results",
+            "81a3676574b170726f66696c696e675f726573756c7473",
+        ),
+        (
+            "attach_interface",
+            "82a66d616e616765b06174746163685f696e74657266616365a46e616d65ac44697361626c656420544350",
+        ),
+        (
+            "detach_interface",
+            "82a66d616e616765b06465746163685f696e74657266616365a46e616d65ac44697361626c656420544350",
+        ),
+        (
+            "reload_interface",
+            "82a66d616e616765b072656c6f61645f696e74657266616365a46e616d65ac44697361626c656420544350",
+        ),
+        (
+            "wants_destination_type",
+            "83b677616e74735f64657374696e6174696f6e5f74797065ad6c786d662e64656c6976657279a9726571756573746572c41000112233445566778899aabbccddeeffa97369676e6174757265c0",
+        ),
+        (
+            "unwants_destination_type",
+            "83b8756e77616e74735f64657374696e6174696f6e5f74797065ad6c786d662e64656c6976657279a9726571756573746572c41000112233445566778899aabbccddeeffa97369676e6174757265c0",
+        ),
+        (
+            "unwants_all_destination_types",
+            "83bd756e77616e74735f616c6c5f64657374696e6174696f6e5f7479706573c3a9726571756573746572c41000112233445566778899aabbccddeeffa97369676e6174757265c0",
+        ),
+    ];
+
+    fn upstream_request(name: &str) -> Vec<u8> {
+        let (_, hex) = UPSTREAM_1_6_REQUESTS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        hex::decode(hex).unwrap()
+    }
+
+    #[test]
+    fn upstream_1_6_requests_decode_and_reencode_byte_identically() {
+        for (name, hex) in UPSTREAM_1_6_REQUESTS {
+            let bytes = hex::decode(hex).unwrap();
+            let request =
+                decode_request(&bytes).unwrap_or_else(|e| panic!("{name}: decode failed: {e:?}"));
+            assert_eq!(
+                hex::encode(encode_request(&request).unwrap()),
+                *hex,
+                "{name}: re-encoded bytes differ from upstream"
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_1_6_requests_decode_to_their_operations() {
+        assert!(matches!(
+            decode_request(&upstream_request("lowest_interface_bitrate")).unwrap(),
+            RpcRequest::GetLowestInterfaceBitrate
+        ));
+        assert!(matches!(
+            decode_request(&upstream_request("medium_path_timeout")).unwrap(),
+            RpcRequest::GetMediumPathTimeout
+        ));
+        assert!(matches!(
+            decode_request(&upstream_request("active_link_count")).unwrap(),
+            RpcRequest::GetActiveLinkCount
+        ));
+        assert!(matches!(
+            decode_request(&upstream_request("link_distribution")).unwrap(),
+            RpcRequest::GetLinkDistribution
+        ));
+        assert!(matches!(
+            decode_request(&upstream_request("profiling_results")).unwrap(),
+            RpcRequest::GetProfilingResults
+        ));
+        for (name, op) in [
+            ("attach_interface", ManageOperation::Attach),
+            ("detach_interface", ManageOperation::Detach),
+            ("reload_interface", ManageOperation::Reload),
+        ] {
+            match decode_request(&upstream_request(name)).unwrap() {
+                RpcRequest::ManageInterface { operation, name } => {
+                    assert_eq!(operation, op);
+                    assert_eq!(name, "Disabled TCP");
+                }
+                other => panic!("{name}: decoded as {other:?}"),
+            }
+        }
+        let requester = hex::decode("00112233445566778899aabbccddeeff").unwrap();
+        match decode_request(&upstream_request("wants_destination_type")).unwrap() {
+            RpcRequest::WantsDestinationType {
+                full_name,
+                requester: r,
+                signature,
+            } => {
+                assert_eq!(full_name, "lxmf.delivery");
+                assert_eq!(r, requester);
+                assert_eq!(signature, None);
+            }
+            other => panic!("decoded as {other:?}"),
+        }
+        assert!(matches!(
+            decode_request(&upstream_request("unwants_destination_type")).unwrap(),
+            RpcRequest::UnwantsDestinationType { full_name, .. } if full_name == "lxmf.delivery"
+        ));
+        assert!(matches!(
+            decode_request(&upstream_request("unwants_all_destination_types")).unwrap(),
+            RpcRequest::UnwantsAllDestinationTypes { requester: r, .. } if r == requester
+        ));
+    }
+
+    #[test]
+    fn destination_type_request_without_requester_or_signature_is_rejected() {
+        // Python's rpc_loop indexes both keys and drops the call without them.
+        let no_signature = py_dict(vec![
+            ("wants_destination_type", PyValue::String("a.b".to_string())),
+            ("requester", PyValue::Bytes(vec![1; 16])),
+        ]);
+        assert!(decode_request(&encode_umsgpack(&no_signature).unwrap()).is_err());
+        let no_requester = py_dict(vec![
+            ("unwants_all_destination_types", PyValue::Bool(true)),
+            ("signature", PyValue::None),
+        ]);
+        assert!(decode_request(&encode_umsgpack(&no_requester).unwrap()).is_err());
+    }
+
+    #[test]
+    fn unknown_manage_operation_is_rejected() {
+        let request = py_dict(vec![
+            ("manage", PyValue::String("restart_interface".to_string())),
+            ("name", PyValue::String("x".to_string())),
+        ]);
+        assert!(decode_request(&encode_umsgpack(&request).unwrap()).is_err());
+    }
+
+    /// Replies upstream 1.6.0 packs, from the same generator.
+    #[test]
+    fn new_replies_encode_as_upstream_packs_them() {
+        assert_eq!(hex::encode(encode_optional_int(None).unwrap()), "c0");
+        assert_eq!(
+            hex::encode(encode_optional_int(Some(500)).unwrap()),
+            "cd01f4"
+        );
+        assert_eq!(
+            hex::encode(encode_optional_int(Some(1200)).unwrap()),
+            "cd04b0"
+        );
+        assert_eq!(hex::encode(encode_optional_int(Some(3)).unwrap()), "03");
+        assert_eq!(hex::encode(encode_medium_path_timeout(None).unwrap()), "00");
+        assert_eq!(
+            hex::encode(encode_medium_path_timeout(Some(22.0)).unwrap()),
+            "cb4036000000000000"
+        );
+        assert_eq!(hex::encode(encode_empty_dict().unwrap()), "80");
+        assert_eq!(hex::encode(encode_none().unwrap()), "c0");
+        assert_eq!(hex::encode(encode_optional_bool(Some(true)).unwrap()), "c3");
+        assert_eq!(
+            hex::encode(encode_optional_bool(Some(false)).unwrap()),
+            "c2"
+        );
+        assert_eq!(hex::encode(encode_optional_bool(None).unwrap()), "c0");
+    }
+
+    #[test]
+    fn new_replies_decode_for_their_requests() {
+        let decode = |hex: &str, request: RpcRequest| {
+            decode_response_for_request(&hex::decode(hex).unwrap(), &request).unwrap()
+        };
+        assert!(matches!(
+            decode("cd01f4", RpcRequest::GetLowestInterfaceBitrate),
+            RpcResponse::IntResult(500)
+        ));
+        assert!(matches!(
+            decode("c0", RpcRequest::GetLowestInterfaceBitrate),
+            RpcResponse::StringResult(None)
+        ));
+        assert!(matches!(
+            decode("cb4036000000000000", RpcRequest::GetMediumPathTimeout),
+            RpcResponse::FloatResult(Some(v)) if v == 22.0
+        ));
+        assert!(matches!(
+            decode("00", RpcRequest::GetMediumPathTimeout),
+            RpcResponse::FloatResult(Some(v)) if v == 0.0
+        ));
+        assert!(matches!(
+            decode("01", RpcRequest::GetActiveLinkCount),
+            RpcResponse::IntResult(1)
+        ));
+        assert!(matches!(
+            decode("80", RpcRequest::GetLinkDistribution),
+            RpcResponse::Ok
+        ));
+        assert!(matches!(
+            decode("c0", RpcRequest::GetProfilingResults),
+            RpcResponse::StringResult(None)
+        ));
+        let manage = || RpcRequest::ManageInterface {
+            operation: ManageOperation::Attach,
+            name: "x".to_string(),
+        };
+        assert!(matches!(
+            decode("c3", manage()),
+            RpcResponse::BoolResult(true)
+        ));
+        assert!(matches!(
+            decode("c2", manage()),
+            RpcResponse::BoolResult(false)
+        ));
+        assert!(matches!(
+            decode("c0", manage()),
+            RpcResponse::StringResult(None)
+        ));
+        let wants = RpcRequest::UnwantsAllDestinationTypes {
+            requester: vec![0; 16],
+            signature: None,
+        };
+        assert!(matches!(decode("c3", wants), RpcResponse::BoolResult(true)));
     }
 }

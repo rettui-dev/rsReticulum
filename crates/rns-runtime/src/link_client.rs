@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use rns_crypto::ed25519::Ed25519PublicKey;
 use rns_identity::destination::Destination;
 use rns_identity::identity::Identity;
-use rns_link::link::{CloseReason, Link};
+use rns_link::link::{CloseReason, Link, LinkState};
 use rns_protocol::resource::{InboundTransfer, TransferAction};
 use rns_protocol::resource_adv::ResourceAdvertisement;
 use rns_transport::link_messages::DestinationEvent;
@@ -34,6 +34,8 @@ pub enum LinkClientError {
     TransportUnavailable,
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
+    #[error("request sent but failed: {0}")]
+    RequestFailed(RequestFailure),
     #[error("could not discover remote identity public key for destination")]
     PubkeyNotDiscovered,
     #[error("link proof validation failed: {0}")]
@@ -46,6 +48,19 @@ pub enum LinkClientError {
     LinkCrypto(String),
     #[error("unexpected response from remote: {0}")]
     UnexpectedResponse(String),
+    #[error("link request stamp failed: {0}")]
+    StampFailure(#[from] rns_link::stamp::LinkStampError),
+}
+
+/// Why a sent request ended without a response (`RequestReceipt.FAILED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RequestFailure {
+    #[error("no response within the request timeout")]
+    TimedOut,
+    /// The link's `teardown_reason`; `None` when the local attachment ended
+    /// without a teardown, such as a lost interface.
+    #[error("link closed while the request was pending ({0:?})")]
+    LinkClosed(Option<CloseReason>),
 }
 
 /// Successful Link request response.
@@ -81,15 +96,34 @@ impl LinkClient {
     }
 
     /// Open a Link to `app_name` on the supplied identity hash, identify the local
-    /// identity, send one request and return its response (and, for a file
-    /// response Resource, its metadata). For the current
+    /// identity, send one request and return its response bytes. For the current
     /// remote-management service, this is the remote transport identity hash.
+    /// `payload` is one encoded MessagePack value, or empty to send nil.
     ///
     /// `overall_timeout` supplies remaining budgets for discovery, Link proof and
-    /// response waits. Registration, endpoint binding, sends and teardown can
+    /// response waits. The response wait is also bounded by the request timeout
+    /// `Link.request` derives from the measured RTT; when that expires, or the
+    /// link closes with the request pending, the result is
+    /// [`LinkClientError::RequestFailed`]. Registration, endpoint binding, sends and teardown can
     /// await transport admission/replies outside that budget. Wrap the call in
     /// an outer timeout when the entire operation needs a deadline.
     pub async fn query(
+        &self,
+        remote_transport_hash: [u8; 16],
+        app_name: &str,
+        path: &str,
+        payload: Vec<u8>,
+        hops: u8,
+        overall_timeout: Duration,
+    ) -> Result<Vec<u8>, LinkClientError> {
+        self.query_response(remote_transport_hash, app_name, path, payload, hops, overall_timeout)
+            .await
+            .map(|response| response.data)
+    }
+
+    /// Like [`Self::query`], and also returns the Resource metadata of a file
+    /// response (NomadNet `/file/...`).
+    pub async fn query_response(
         &self,
         remote_transport_hash: [u8; 16],
         app_name: &str,
@@ -115,7 +149,8 @@ impl LinkClient {
         .map_err(map_destination_resolve_error)?
         .public_key;
 
-        let (mut link, request_data) = Link::new_initiator(dest_hash, hops);
+        let (mut link, request_data) =
+            crate::link_stamp::new_initiator(&self.transport_tx, dest_hash, hops).await?;
         let link_id = link.link_id;
 
         // Register link_id as a destination so inbound LRPROOF / Response
@@ -211,9 +246,11 @@ impl LinkClient {
         );
         self.send_link_packet(link_id, identify_pkt).await?;
 
-        let req_timeout = Duration::from_secs(5);
+        let req_timeout = link.default_request_timeout();
+        // An empty payload sends nil, as Link.request(path) does.
+        let packed_data = (!payload.is_empty()).then_some(payload.as_slice());
         let (encrypted_req, request_id) = link
-            .request(path, Some(&payload), req_timeout)
+            .request(path, packed_data, req_timeout)
             .map_err(|e| LinkClientError::LinkCrypto(format!("request: {e:?}")))?;
         let request_pkt = build_data_packet(
             link_id,
@@ -234,6 +271,7 @@ impl LinkClient {
             link_id,
             packet_request_id,
             time_remaining(deadline)?,
+            req_timeout,
         )
         .await;
 
@@ -314,24 +352,64 @@ async fn wait_for_response(
     link_id: [u8; 16],
     request_id: [u8; 16],
     deadline: Duration,
+    req_timeout: Duration,
 ) -> Result<LinkQueryResponse, LinkClientError> {
-    let fut = async {
-        let mut inbound_resources: HashMap<[u8; 32], InboundTransfer> = HashMap::new();
-
+    // The request timeout, capped by the overall deadline, applies until a
+    // response Resource is accepted;
+    // after that the Resource watchdog ends a stalled transfer (Link.py).
+    // Between segments no watchdog runs, so the request timeout bounds each gap.
+    let request_bound = deadline >= req_timeout;
+    let deadline_at = Instant::now() + deadline.min(req_timeout);
+    let mut segment_gap_since: Option<Instant> = None;
+    let mut inbound_resources: HashMap<[u8; 32], InboundTransfer> = HashMap::new();
+    // Split response: segment payloads in order, file metadata flag of segment 1.
+    let mut split_response: Vec<u8> = Vec::new();
+    let mut segments: HashMap<[u8; 32], (usize, usize, bool)> = HashMap::new();
+    let mut file_metadata: Option<Vec<u8>> = None;
+    let mut completed_segments = 0usize;
+    let mut receiving = false;
+    {
         loop {
+            let wait = if !receiving {
+                let remaining = deadline_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(if request_bound {
+                        LinkClientError::RequestFailed(RequestFailure::TimedOut)
+                    } else {
+                        LinkClientError::Timeout("response")
+                    });
+                }
+                remaining.min(WATCHDOG_TICK)
+            } else if let Some(since) = segment_gap_since {
+                let remaining = req_timeout.saturating_sub(since.elapsed());
+                if remaining.is_zero() {
+                    return Err(LinkClientError::Timeout("next response segment"));
+                }
+                remaining.min(WATCHDOG_TICK)
+            } else {
+                WATCHDOG_TICK
+            };
             let ev = tokio::select! {
                 event = endpoint.delivery_rx.recv() => event.ok_or_else(|| LinkClientError::HandshakeFailed(
                     "destination channel closed".into(),
                 ))?,
                 terminal = endpoint.lifecycle_rx.recv() => {
-                    return Err(LinkClientError::HandshakeFailed(format!(
-                        "link endpoint terminated: {terminal:?}"
+                    tracing::debug!("link endpoint terminated: {terminal:?}");
+                    return Err(LinkClientError::RequestFailed(RequestFailure::LinkClosed(
+                        link.teardown_reason,
                     )));
+                }
+                _ = tokio::time::sleep(wait) => {
+                    poll_response_resources(transport_tx, link, link_id, &mut inbound_resources)
+                        .await?;
+                    continue;
                 }
             };
             match ev {
                 DestinationEvent::LinkClosed { link_id: closed_id } if closed_id == link_id => {
-                    return Err(LinkClientError::HandshakeFailed("link closed".into()));
+                    return Err(LinkClientError::RequestFailed(RequestFailure::LinkClosed(
+                        link.teardown_reason,
+                    )));
                 }
                 DestinationEvent::InboundPacket {
                     raw,
@@ -387,19 +465,38 @@ async fn wait_for_response(
                             {
                                 continue;
                             }
+                            // Segments are appended as they complete, so only the next one fits.
+                            if adv.segment_index != completed_segments + 1
+                                || adv.segment_index > adv.total_segments
+                            {
+                                continue;
+                            }
+                            if adv.data_size
+                                > rns_protocol::resource::DEFAULT_INBOUND_REASSEMBLY_LIMIT
+                            {
+                                return Err(LinkClientError::UnexpectedResponse(format!(
+                                    "response of {} bytes exceeds the in-memory limit",
+                                    adv.data_size
+                                )));
+                            }
 
                             let mut random_hash = [0u8; rns_protocol::resource::RANDOM_HASH_SIZE];
                             let copy_len = adv.random_hash.len().min(random_hash.len());
                             random_hash[..copy_len].copy_from_slice(&adv.random_hash[..copy_len]);
 
                             let rtt = link.rtt.unwrap_or(Duration::from_millis(500));
+                            let mut flags = adv.flags;
+                            // Only segment 1 carries metadata bytes (Resource.py).
+                            if adv.segment_index > 1 {
+                                flags.has_metadata = false;
+                            }
                             let mut transfer = InboundTransfer::from_advertisement(
                                 adv.num_parts,
                                 adv.transfer_size,
                                 adv.data_size,
                                 random_hash,
                                 adv.resource_hash,
-                                adv.flags,
+                                flags,
                                 adv.get_map_hashes(),
                                 rtt,
                             )
@@ -408,6 +505,7 @@ async fn wait_for_response(
                                     "resource transfer: {e:?}"
                                 ))
                             })?;
+                            transfer.resource.sdu = link.resource_sdu();
 
                             if let TransferAction::SendRequest(req) = transfer.request_next() {
                                 send_link_data(
@@ -421,6 +519,16 @@ async fn wait_for_response(
                                 .await?;
                             }
 
+                            receiving = true;
+                            segment_gap_since = None;
+                            segments.insert(
+                                adv.resource_hash,
+                                (
+                                    adv.segment_index,
+                                    adv.total_segments,
+                                    adv.flags.has_metadata,
+                                ),
+                            );
                             inbound_resources.insert(adv.resource_hash, transfer);
                         }
                         rns_wire::context::PacketContext::Resource => {
@@ -499,17 +607,37 @@ async fn wait_for_response(
                                                 "resource assemble: {e:?}"
                                             ))
                                         })?;
-                                    let metadata = transfer.resource.metadata.clone();
-                                    (assembled, proof, metadata)
+                                    (assembled, proof, transfer.resource.metadata.clone())
                                 };
 
                                 send_link_proof(transport_tx, link_id, &proof).await?;
                                 inbound_resources.remove(&rh);
+                                let (segment_index, total_segments, file_response) =
+                                    segments.remove(&rh).unwrap_or((1, 1, false));
+                                if split_response.len() + assembled.len()
+                                    > rns_protocol::resource::DEFAULT_INBOUND_REASSEMBLY_LIMIT
+                                {
+                                    return Err(LinkClientError::UnexpectedResponse(
+                                        "response exceeds the in-memory limit".into(),
+                                    ));
+                                }
+                                // Only segment 1 carries the metadata.
                                 if metadata.is_some() {
-                                    // NomadNet file response: raw payload + Resource metadata.
+                                    file_metadata = metadata;
+                                }
+                                split_response.extend_from_slice(&assembled);
+                                completed_segments = segment_index;
+                                if segment_index < total_segments {
+                                    segment_gap_since = Some(Instant::now());
+                                    continue;
+                                }
+                                let assembled = std::mem::take(&mut split_response);
+                                // Link.response_resource_concluded: metadata marks a file response.
+                                if file_response {
+                                    link.deliver_response_data(&request_id, Vec::new());
                                     return Ok(LinkQueryResponse {
                                         data: assembled,
-                                        metadata,
+                                        metadata: file_metadata,
                                     });
                                 }
                                 match link.handle_response_plaintext(&assembled) {
@@ -584,8 +712,8 @@ async fn wait_for_response(
                         rns_wire::context::PacketContext::LinkClose
                             if link.receive_teardown(body) =>
                         {
-                            return Err(LinkClientError::HandshakeFailed(
-                                "link closed by remote".into(),
+                            return Err(LinkClientError::RequestFailed(
+                                RequestFailure::LinkClosed(link.teardown_reason),
                             ));
                         }
                         _ => {}
@@ -594,10 +722,66 @@ async fn wait_for_response(
                 _ => {}
             }
         }
-    };
-    timeout(deadline, fut)
-        .await
-        .map_err(|_| LinkClientError::Timeout("response"))?
+    }
+}
+
+const WATCHDOG_TICK: Duration = Duration::from_secs(1);
+
+async fn poll_response_resources(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    link: &mut Link,
+    link_id: [u8; 16],
+    inbound_resources: &mut HashMap<[u8; 32], InboundTransfer>,
+) -> Result<(), LinkClientError> {
+    let actions: Vec<TransferAction> = inbound_resources
+        .values_mut()
+        .map(InboundTransfer::check_timeout)
+        .collect();
+    for action in actions {
+        match action {
+            TransferAction::Failed(reason) => {
+                return Err(LinkClientError::UnexpectedResponse(format!(
+                    "resource transfer failed: {reason}"
+                )));
+            }
+            TransferAction::SendRequest(req) => {
+                send_link_data(
+                    transport_tx,
+                    link,
+                    link_id,
+                    rns_wire::context::PacketContext::ResourceReq,
+                    &req,
+                    true,
+                )
+                .await?;
+            }
+            TransferAction::SendHmu(hmu) => {
+                send_link_data(
+                    transport_tx,
+                    link,
+                    link_id,
+                    rns_wire::context::PacketContext::ResourceHmu,
+                    &hmu,
+                    true,
+                )
+                .await?;
+            }
+            // Out of retries: Resource.cancel() sends RCL (Resource.py).
+            TransferAction::SendCancel(_, resource_hash) if link.state == LinkState::Active => {
+                send_link_data(
+                    transport_tx,
+                    link,
+                    link_id,
+                    rns_wire::context::PacketContext::ResourceRcl,
+                    &resource_hash,
+                    true,
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 async fn send_link_data(

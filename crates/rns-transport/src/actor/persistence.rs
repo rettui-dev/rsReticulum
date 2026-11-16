@@ -12,6 +12,7 @@ fn recent_announce_from_cached_packet(
     hops: u8,
     timestamp: f64,
     raw_packet: Vec<u8>,
+    destination_cost: f64,
 ) -> RecentAnnounce {
     let mut recent = RecentAnnounce {
         dest_hash,
@@ -20,11 +21,16 @@ fn recent_announce_from_cached_packet(
         timestamp,
         public_key: None,
         ratchet: None,
+        ratchet_received: None,
         packet_hash: None,
         is_path_response: false,
         retained: false,
         last_used: None,
         name_hash: [0u8; 10],
+        stamp: None,
+        stamp_value: 0.0,
+        lr_cost: None,
+        facts_known: false,
     };
 
     if let Ok((header, offset)) = rns_wire::header::PacketHeader::unpack(&raw_packet)
@@ -41,53 +47,20 @@ fn recent_announce_from_cached_packet(
             &raw_packet[offset..],
             header.flags.context_flag,
         ) {
-            recent.app_data = announce.app_data;
+            // Python validates without a receiving interface against the global cost.
+            let stamp = announce.check_stamp(&dest_hash, destination_cost);
+            recent.app_data = super::inbound::remembered_app_data(&announce, &stamp);
+            recent.stamp = stamp.stamp;
+            recent.stamp_value = stamp.value.unwrap_or(0.0);
+            recent.lr_cost = stamp.lr_cost;
             recent.public_key = Some(announce.public_key);
-            recent.ratchet = announce.ratchet;
+            // The packet may predate a stored rotation; the store answers the ratchet.
             recent.name_hash = announce.name_hash;
+            recent.facts_known = true;
         }
     }
 
     recent
-}
-
-fn python_announce_cache_index(
-    announce_cache_dir: &std::path::Path,
-) -> Option<std::collections::HashSet<String>> {
-    match std::fs::read_dir(announce_cache_dir) {
-        Ok(entries) => {
-            let mut names = std::collections::HashSet::new();
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str()
-                    && name.len() == 64
-                    && name.as_bytes().iter().all(u8::is_ascii_hexdigit)
-                {
-                    names.insert(name.to_ascii_lowercase());
-                }
-            }
-            Some(names)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Some(std::collections::HashSet::new())
-        }
-        Err(_) => None,
-    }
-}
-
-fn load_indexed_python_cached_announce(
-    announce_cache_dir: &std::path::Path,
-    cache_index: Option<&std::collections::HashSet<String>>,
-    packet_hash: &[u8; 32],
-) -> Result<Option<crate::persistence::PythonCachedAnnounce>, crate::persistence::PersistenceError>
-{
-    if let Some(index) = cache_index {
-        let name = hex::encode(packet_hash);
-        if !index.contains(&name) {
-            return Ok(None);
-        }
-    }
-
-    crate::persistence::load_python_cached_announce(announce_cache_dir, packet_hash)
 }
 
 /// Owned copy of everything `write_routing_snapshot` persists, so the disk
@@ -97,7 +70,6 @@ pub(super) struct RoutingSnapshot {
     pub path_table: crate::path_table::PathTable,
     pub tunnel_table: crate::tunnel::TunnelTable,
     pub blackhole_table: crate::blackhole::BlackholeTable,
-    pub recent_announces: Vec<RecentAnnounce>,
     pub interface_names: std::collections::HashMap<u64, String>,
     pub transport_identity_hash: Option<[u8; 16]>,
 }
@@ -137,27 +109,16 @@ pub(super) fn write_routing_snapshot(dir: &std::path::Path, snapshot: &RoutingSn
         );
     }
 
+    // Publisher files are written only when fetched (Discovery.py).
     if let Some(local_identity_hash) = snapshot.transport_identity_hash {
         let blackhole_dir = dir.join("blackhole");
-        if let Err(e) = crate::persistence::save_python_blackhole_files(
+        if let Err(e) = crate::persistence::save_local_blackhole_file(
             &snapshot.blackhole_table,
             local_identity_hash,
             &blackhole_dir,
         ) {
             trace!("failed to save Python blackhole files: {}", e);
         }
-    }
-
-    let announce_path = dir.join("announce_cache.msgpack");
-    if let Err(e) =
-        crate::persistence::save_announce_cache(snapshot.recent_announces.iter(), &announce_path)
-    {
-        trace!("failed to save announce cache: {}", e);
-    } else {
-        debug!(
-            "saved announce cache ({} entries)",
-            snapshot.recent_announces.len()
-        );
     }
 
     // Per-announce Python cache files are written event-driven at receive
@@ -186,7 +147,6 @@ pub(super) fn write_routing_snapshot(dir: &std::path::Path, snapshot: &RoutingSn
 
     debug!(
         paths = snapshot.path_table.len(),
-        announces = snapshot.recent_announces.len(),
         tunnels = snapshot.tunnel_table.len(),
         blackhole = snapshot.blackhole_table.len(),
         "flushed routing state"
@@ -194,61 +154,45 @@ pub(super) fn write_routing_snapshot(dir: &std::path::Path, snapshot: &RoutingSn
 }
 
 impl TransportActor {
-    /// Fetch raw announce bytes from the disk announce cache
-    /// (`cache/announces/<packet_hash>`). Misses are normal: legacy entries,
-    /// cleaned cache files, or shared-instance client mode.
-    pub(super) fn cached_announce_raw(&self, packet_hash: &[u8; 32]) -> Option<Vec<u8>> {
+    /// Raw bytes of a cached announce (Python `Transport.get_cached_packet`).
+    /// Misses are normal: a cleaned announce, or shared-instance client mode.
+    pub(super) fn cached_announce_raw(&mut self, packet_hash: &[u8; 32]) -> Option<Vec<u8>> {
         self.cached_announce(packet_hash)
             .map(|cached| cached.raw_packet)
     }
 
     /// The cached announce with the interface it was received on.
     pub(super) fn cached_announce(
-        &self,
+        &mut self,
         packet_hash: &[u8; 32],
     ) -> Option<crate::persistence::PythonCachedAnnounce> {
-        let dir = self.storage_dir.as_ref()?;
-        let announce_cache_dir = dir.join("cache").join("announces");
-        match crate::persistence::load_python_cached_announce(&announce_cache_dir, packet_hash) {
-            Ok(cached) => cached,
-            Err(e) => {
-                trace!("failed to load cached announce: {}", e);
-                None
-            }
-        }
+        let allow_db = !self.storage_client();
+        let (raw_packet, interface_reference) = self.kd.fetch_announce(packet_hash, allow_db)?;
+        Some(crate::persistence::PythonCachedAnnounce {
+            raw_packet,
+            interface_reference,
+        })
     }
 
-    /// Event-driven announce cache write at receive (Python parity:
-    /// `Transport.cache(packet, force_cache=True)` on announce ingest).
-    /// One file per announce packet; skipped when the file already exists
-    /// (SINGLE announces are retransmitted byte-identical). No fsync — the
-    /// cache is best-effort and rebuilt from live traffic, and an fsync
-    /// chain here would stall the actor on every announce.
-    pub(super) fn cache_announce_to_disk(
-        &self,
+    /// Announce cache write at receive (Python `Transport.cache(packet,
+    /// force_cache=True)` on announce ingest), which upstream skips on a
+    /// shared-instance client. Pending until the next flush; a later store for
+    /// the same packet hash replaces it.
+    pub(super) fn cache_announce(
+        &mut self,
         packet_hash: &[u8; 32],
         raw: &[u8],
         interface_id: InterfaceId,
     ) {
-        if self.shared_instance_client_mode {
+        if self.storage_client() || self.storage_dir.is_none() {
             return;
         }
-        let Some(dir) = self.storage_dir.as_ref() else {
-            return;
-        };
-        let announce_cache_dir = dir.join("cache").join("announces");
+        // Transport.cache stores `str(packet.receiving_interface)`.
         let interface_name = self
             .interfaces
             .get(&interface_id)
-            .map(|entry| entry.name.clone());
-        if let Err(e) = crate::persistence::write_python_cached_announce_if_absent(
-            &announce_cache_dir,
-            packet_hash,
-            raw,
-            interface_name.as_deref(),
-        ) {
-            trace!("failed to write announce cache file: {}", e);
-        }
+            .map(|entry| entry.upstream_name().to_string());
+        self.kd.store_announce(*packet_hash, raw, interface_name);
     }
 
     fn routing_snapshot(&self) -> RoutingSnapshot {
@@ -256,15 +200,48 @@ impl TransportActor {
             path_table: self.path_table.clone(),
             tunnel_table: self.tunnel_table.clone(),
             blackhole_table: self.blackhole_table.clone(),
-            recent_announces: self.recent_announces.values().cloned().collect(),
             // Accepted clients' names recur across restarts for other peers.
             interface_names: self
                 .interfaces
                 .iter()
-                .filter(|(_, entry)| entry.parent_id.is_none())
-                .map(|(&id, entry)| (id, entry.name.clone()))
+                .filter(|(_, entry)| !entry.accepted)
+                .map(|(&id, entry)| (id, entry.upstream_name().to_string()))
                 .collect(),
             transport_identity_hash: self.transport_identity_hash,
+        }
+    }
+
+    /// `Identity.flush_known_destinations`: hand the pending marks to the store
+    /// worker without waiting. Shared-instance clients write nothing.
+    pub(super) fn flush_known_destinations(&mut self) {
+        self.last_known_destinations_flush = now();
+        if self.storage_client() {
+            self.kd.pending = store_worker::KdPending::default();
+            return;
+        }
+        self.kd.flush(&self.recent_announces);
+    }
+
+    /// Full persist of routing state, known destinations and the hashlist
+    /// (Python `Reticulum.__persist_data`), off-actor.
+    pub(super) fn persist_data_async(&mut self) {
+        // Reticulum.py: a persist already running skips this one untimed.
+        if self
+            .routing_save_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        self.save_state_async();
+        self.flush_known_destinations();
+        self.last_data_persist = now();
+    }
+
+    /// Python `Reticulum._should_persist_data`, called when a local client
+    /// disconnects: persist unless one ran within `GRACIOUS_PERSIST_INTERVAL`.
+    pub(super) fn maybe_gracious_persist(&mut self) {
+        if now() > self.last_data_persist + GRACIOUS_PERSIST_INTERVAL {
+            self.persist_data_async();
         }
     }
 
@@ -273,7 +250,7 @@ impl TransportActor {
     /// in flight keeps `state_dirty` set so the next tick retries — two
     /// writers would race on the shared `<file>.tmp` names.
     pub(super) fn save_routing_state_async(&mut self) {
-        if self.shared_instance_client_mode {
+        if self.storage_client() {
             trace!("skipping routing-state save in shared-instance client mode");
             self.state_dirty = false;
             self.last_state_save = now();
@@ -325,32 +302,34 @@ impl TransportActor {
         self.last_state_save = now();
     }
 
-    /// Reference-counted prune of the on-disk announce cache — Python
-    /// `Transport.clean_announce_cache` parity. The keep-set is every packet
-    /// hash a path response could still be served from: live paths, tunnel
-    /// paths, RPC-retained announces (Rust pin extension), and persisted
-    /// entries still waiting for their interface to re-register. The walk
-    /// and unlinks run on the blocking pool; the actor only snapshots.
-    /// Returns true when a sweep was scheduled (or ran inline).
-    pub(super) fn maybe_sweep_announce_cache(&mut self) -> bool {
-        if self.shared_instance_client_mode {
-            // Python parity: shared-instance clients never clean the cache —
-            // an empty client routing table must not wipe files the owning
-            // instance still references.
-            return false;
+    /// Jobs-loop flush of the pending announces (Python `Transport.jobs`). A
+    /// shared-instance client has no announce cache and writes nothing.
+    pub(super) fn flush_cached_announces(&mut self, now: f64) {
+        if self.storage_dir.is_none() {
+            return;
         }
-        let Some(dir) = self.storage_dir.clone() else {
-            return false;
-        };
-        if self
-            .announce_sweep_in_flight
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            trace!("announce-cache sweep already in flight; retry next pass");
-            return false;
+        if self.storage_client() {
+            self.kd.discard_announces();
+            return;
         }
+        self.kd.flush_announces_due(now);
+    }
 
-        let mut keep: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    /// Reference-counted clean of the cached announces (Python `Transport.clean_cache`
+    /// and `clean_announce_cache`). Keeps the packet hash of every path and every
+    /// tunnel path, as upstream does, and of every restored path still waiting for
+    /// its interface: upstream binds those at load, this actor when the interface
+    /// registers, and the announce must still be there then.
+    pub(super) fn clean_announce_cache(&mut self) {
+        // Transport.clean_cache: never on a shared-instance client, never two at once.
+        if self.storage_client() || self.storage_dir.is_none() {
+            return;
+        }
+        if self.kd.announce_clean_in_flight() {
+            debug!("announce-cache clean still running, postponing until the next interval");
+            return;
+        }
+        let mut keep: HashSet<[u8; 32]> = HashSet::new();
         keep.extend(self.path_table.iter().filter_map(|(_, e)| e.packet_hash));
         keep.extend(
             self.tunnel_table
@@ -358,43 +337,12 @@ impl TransportActor {
                 .filter_map(|(_, p)| p.packet_hash),
         );
         keep.extend(
-            self.recent_announces
-                .values()
-                .filter(|a| a.retained)
-                .filter_map(|a| a.packet_hash),
-        );
-        keep.extend(
             self.pending_path_entries
                 .iter()
                 .filter_map(|e| e.packet_hash.as_deref())
                 .filter_map(|h| <[u8; 32]>::try_from(h).ok()),
         );
-
-        self.announce_sweep_in_flight
-            .store(true, std::sync::atomic::Ordering::Release);
-        let in_flight = self.announce_sweep_in_flight.clone();
-        let grace =
-            std::time::Duration::from_secs(crate::constants::ANNOUNCE_CACHE_SWEEP_GRACE_SECS);
-        let sweep = move || {
-            let started = std::time::Instant::now();
-            let (removed, total) = crate::persistence::sweep_announce_cache(&dir, &keep, grace);
-            if removed > 0 {
-                debug!(
-                    removed,
-                    total,
-                    elapsed = ?started.elapsed(),
-                    "cleaned cached announces"
-                );
-            }
-            in_flight.store(false, std::sync::atomic::Ordering::Release);
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn_blocking(sweep);
-            }
-            Err(_) => sweep(),
-        }
-        true
+        self.kd.clean_announces(keep);
     }
 
     /// Wait (bounded) for an older asynchronous hashlist snapshot before a
@@ -429,7 +377,7 @@ impl TransportActor {
     /// Synchronous: used by shutdown / falling-edge / RPC-forced saves where
     /// completion must be guaranteed before proceeding.
     pub(super) fn save_routing_state(&mut self) {
-        if self.shared_instance_client_mode {
+        if self.storage_client() {
             trace!("skipping routing-state save in shared-instance client mode");
             self.state_dirty = false;
             self.last_state_save = now();
@@ -520,10 +468,13 @@ impl TransportActor {
             crate::messages::LinkEndpointTerminalReason::TransportShutdown,
         );
         self.save_state();
+        // Transport.exit_handler, then Identity.exit_handler: flush, apply, close.
+        let write = !self.storage_client();
+        self.kd.shutdown(&self.recent_announces, write);
     }
 
     fn owns_persistent_hashlist(&self) -> bool {
-        self.is_transport_enabled && !self.shared_instance_client_mode
+        self.is_transport_enabled && !self.storage_client()
     }
 
     /// Restore the canonical packet hashlist once both storage and the
@@ -620,39 +571,36 @@ impl TransportActor {
     /// path entries lacking an interface name or hash (pre-v3) are dropped.
     /// Tunnels load unbound.
     pub(super) fn load_state(&mut self) {
+        let destination_cost = self.stamp_policy.destination_cost;
         let Some(dir) = self.storage_dir.clone() else {
             return;
         };
         let now_ts = now();
+        // Python defers the first announce-cache clean (Transport.py).
+        self.last_announce_cache_sweep = now_ts + ANNOUNCE_CACHE_SWEEP_DEFER;
+
+        // Transport.start restores paths and tunnels only on an instance that
+        // is not connected to a shared instance.
+        let owner = !self.storage_client();
 
         // Python destination_table — canonical interop shape. Defer interface
         // hash remap until matching interfaces register.
         let destination_table_path = dir.join("destination_table");
-        let loaded_python_destination_table = if destination_table_path.exists() {
+        let loaded_python_destination_table = if owner && destination_table_path.exists() {
             match crate::persistence::load_python_destination_table(&destination_table_path) {
                 Ok(entries) => {
                     let total = entries.len();
                     let mut expired = 0usize;
                     let mut missing_cache = 0usize;
                     let mut pending = 0usize;
-                    let announce_cache_dir = dir.join("cache").join("announces");
-                    let announce_cache_index = python_announce_cache_index(&announce_cache_dir);
                     for pe in entries {
                         if pe.expires <= now_ts {
                             expired += 1;
                             continue;
                         }
-                        let cached = match load_indexed_python_cached_announce(
-                            &announce_cache_dir,
-                            announce_cache_index.as_ref(),
-                            &pe.packet_hash,
-                        ) {
-                            Ok(Some(cached)) => cached,
-                            Ok(None) => {
-                                missing_cache += 1;
-                                continue;
-                            }
-                            Err(_) => {
+                        let cached = match self.cached_announce(&pe.packet_hash) {
+                            Some(cached) => cached,
+                            None => {
                                 missing_cache += 1;
                                 continue;
                             }
@@ -678,6 +626,8 @@ impl TransportActor {
                                 interface_name: cached.interface_reference.clone(),
                                 interface_hash: Some(pe.interface_hash.to_vec()),
                                 packet_hash: Some(pe.packet_hash.to_vec()),
+                                // Transport.py: a legacy row loads as used now.
+                                used: Some(pe.used.unwrap_or(now_ts)),
                             });
                         self.recent_announces
                             .entry(pe.destination_hash)
@@ -687,6 +637,7 @@ impl TransportActor {
                                     pe.hops,
                                     pe.timestamp,
                                     cached.raw_packet,
+                                    destination_cost,
                                 )
                             });
                         pending += 1;
@@ -708,7 +659,7 @@ impl TransportActor {
 
         // path_table — legacy Rust sidecar fallback, defer remap.
         let path_table_path = dir.join("path_table.msgpack");
-        if !loaded_python_destination_table && path_table_path.exists() {
+        if owner && !loaded_python_destination_table && path_table_path.exists() {
             match crate::persistence::load_path_table(&path_table_path) {
                 Ok(entries) => {
                     let total = entries.len();
@@ -727,6 +678,8 @@ impl TransportActor {
                             legacy += 1;
                             continue;
                         }
+                        let mut pe = pe;
+                        pe.used.get_or_insert(now_ts);
                         self.pending_path_entries.push(pe);
                         pending += 1;
                     }
@@ -775,17 +728,15 @@ impl TransportActor {
 
         // Python tunnels — canonical interop shape. A path loads only when
         // its cached announce is present, and every tunnel loads unbound
-        // until a synthesis rebinds it (Transport.py:462-499).
+        // until a synthesis rebinds it (Transport.py).
         let python_tunnels_path = dir.join("tunnels");
-        let loaded_python_tunnel_table = if python_tunnels_path.exists() {
+        let loaded_python_tunnel_table = if owner && python_tunnels_path.exists() {
             match crate::persistence::load_python_tunnel_table(&python_tunnels_path) {
                 Ok(entries) => {
                     let total = entries.len();
                     let mut expired = 0usize;
                     let mut missing_cache = 0usize;
                     let mut loaded = 0usize;
-                    let announce_cache_dir = dir.join("cache").join("announces");
-                    let announce_cache_index = python_announce_cache_index(&announce_cache_dir);
                     for te in entries {
                         if te.expires <= now_ts {
                             expired += 1;
@@ -798,13 +749,9 @@ impl TransportActor {
                                 expired += 1;
                                 continue;
                             }
-                            let cached = match load_indexed_python_cached_announce(
-                                &announce_cache_dir,
-                                announce_cache_index.as_ref(),
-                                &tp.packet_hash,
-                            ) {
-                                Ok(Some(cached)) => cached,
-                                Ok(None) | Err(_) => {
+                            let cached = match self.cached_announce(&tp.packet_hash) {
+                                Some(cached) => cached,
+                                None => {
                                     missing_cache += 1;
                                     continue;
                                 }
@@ -826,6 +773,8 @@ impl TransportActor {
                                     .map(|blob| blob.to_vec())
                                     .collect(),
                                 packet_hash: Some(tp.packet_hash.to_vec()),
+                                // Transport.py: a legacy row loads as used now.
+                                used: Some(tp.used.unwrap_or(now_ts)),
                             });
                             self.recent_announces
                                 .entry(tp.destination_hash)
@@ -835,6 +784,7 @@ impl TransportActor {
                                         tp.hops,
                                         tp.timestamp,
                                         cached.raw_packet,
+                                        destination_cost,
                                     )
                                 });
                         }
@@ -860,7 +810,7 @@ impl TransportActor {
 
         // tunnel_table — legacy Rust sidecar fallback.
         let tunnel_path = dir.join("tunnel_table.msgpack");
-        if !loaded_python_tunnel_table && tunnel_path.exists() {
+        if owner && !loaded_python_tunnel_table && tunnel_path.exists() {
             match crate::persistence::load_tunnel_table(&tunnel_path) {
                 Ok(entries) => {
                     let total = entries.len();
@@ -882,103 +832,82 @@ impl TransportActor {
                 }
             }
         }
+    }
 
-        // announce_cache — no interface dependency, bind directly.
-        let announce_path = dir.join("announce_cache.msgpack");
-        if announce_path.exists() {
-            let loaded = match crate::persistence::load_announce_cache(&announce_path) {
-                Ok(entries) => Some(entries),
-                Err(v6_err) => {
-                    // Pre-v6 caches carried raw announce bytes inline. Migrate
-                    // them into per-packet disk cache files once, then proceed
-                    // with the slim v6 metadata shape.
-                    match crate::persistence::load_announce_cache_legacy_v5(&announce_path) {
-                        Ok(legacy) => {
-                            let announce_cache_dir = dir.join("cache").join("announces");
-                            let migrated = crate::persistence::migrate_legacy_announce_entries(
-                                legacy,
-                                &announce_cache_dir,
-                            );
-                            debug!(
-                                count = migrated.len(),
-                                "migrated legacy announce cache to disk-backed v6"
-                            );
-                            Some(migrated)
-                        }
-                        Err(_) => {
-                            trace!("failed to load announce cache: {}", v6_err);
-                            None
-                        }
+    /// Fill the known-destination table with the rows loaded at start-up
+    /// (`Identity.load_known_destinations`). Ratchets stay in the store and are
+    /// read on demand.
+    pub(super) fn merge_known_destinations(
+        &mut self,
+        rows: Vec<crate::store::KnownDestinationRow>,
+    ) {
+        let count = rows.len();
+        for row in rows {
+            let mut loaded = store_worker::recent_from_row(row);
+            match self.recent_announces.entry(loaded.dest_hash) {
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    // The store flushes far more often than the routing snapshot:
+                    // the row wins, and the path's cached announce fills in only
+                    // the facts the row lacks.
+                    let e = o.get_mut();
+                    if !loaded.facts_known {
+                        loaded.hops = e.hops;
+                        loaded.name_hash = e.name_hash;
+                        loaded.is_path_response = e.is_path_response;
+                        loaded.facts_known = e.facts_known;
                     }
+                    loaded.packet_hash = loaded.packet_hash.or(e.packet_hash);
+                    *e = loaded;
                 }
-            };
-            if let Some(entries) = loaded {
-                let count = entries.len();
-                let mut expired = 0usize;
-                for ae in entries {
-                    if ae.destination_hash.len() == 16 {
-                        let mut hash = [0u8; 16];
-                        hash.copy_from_slice(&ae.destination_hash);
-                        let stale_pathless = !ae.retained
-                            && !self.recent_announces.contains_key(&hash)
-                            && now_ts - ae.timestamp > DESTINATION_TIMEOUT as f64;
-                        if stale_pathless {
-                            expired += 1;
-                            continue;
-                        }
-                        let public_key = ae.public_key.and_then(|k| {
-                            if k.len() == 64 {
-                                let mut arr = [0u8; 64];
-                                arr.copy_from_slice(&k);
-                                Some(arr)
-                            } else {
-                                None
-                            }
-                        });
-                        let ratchet = ae.ratchet.and_then(|r| {
-                            if r.len() == 32 {
-                                let mut arr = [0u8; 32];
-                                arr.copy_from_slice(&r);
-                                Some(arr)
-                            } else {
-                                None
-                            }
-                        });
-                        let name_hash = if ae.name_hash.len() == 10 {
-                            let mut nh = [0u8; 10];
-                            nh.copy_from_slice(&ae.name_hash);
-                            nh
-                        } else {
-                            [0u8; 10]
-                        };
-                        let packet_hash = ae.packet_hash.and_then(|h| {
-                            if h.len() == 32 {
-                                let mut arr = [0u8; 32];
-                                arr.copy_from_slice(&h);
-                                Some(arr)
-                            } else {
-                                None
-                            }
-                        });
-                        self.recent_announces
-                            .entry(hash)
-                            .or_insert_with(|| RecentAnnounce {
-                                dest_hash: hash,
-                                hops: ae.hops,
-                                app_data: ae.app_data,
-                                timestamp: ae.timestamp,
-                                public_key,
-                                ratchet,
-                                packet_hash,
-                                is_path_response: ae.is_path_response,
-                                retained: ae.retained,
-                                last_used: ae.last_used,
-                                name_hash,
-                            });
-                    }
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(loaded);
                 }
-                debug!(count, expired, "loaded announce cache entries from disk");
             }
+        }
+        debug!(count, "loaded known destinations from storage");
+    }
+
+    /// Write `blackhole/local` now, as upstream does on every local change
+    /// (Transport.py).
+    pub(super) fn persist_local_blackhole(&mut self) {
+        if self.storage_client() {
+            return;
+        }
+        let (Some(dir), Some(local_identity_hash)) =
+            (self.storage_dir.as_ref(), self.transport_identity_hash)
+        else {
+            return;
+        };
+        let _guard = self
+            .routing_save_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = crate::persistence::save_local_blackhole_file(
+            &self.blackhole_table,
+            local_identity_hash,
+            &dir.join("blackhole"),
+        ) {
+            warn!("failed to persist local blackhole list: {}", e);
+        }
+    }
+
+    /// Store a publisher's fetched `/list` reply as its blackhole file.
+    pub(super) fn persist_blackhole_source(&mut self, publisher: [u8; 16], payload: &[u8]) {
+        if self.storage_client() {
+            return;
+        }
+        let Some(dir) = self.storage_dir.as_ref() else {
+            return;
+        };
+        if let Err(e) = crate::persistence::save_blackhole_source_file(
+            publisher,
+            payload,
+            &dir.join("blackhole"),
+        ) {
+            warn!(
+                publisher = hex::encode(publisher),
+                "failed to persist blackhole list: {}", e
+            );
         }
     }
 
@@ -1057,6 +986,7 @@ impl TransportActor {
                         .packet_hash
                         .as_deref()
                         .and_then(|packet_hash| <[u8; 32]>::try_from(packet_hash).ok()),
+                    used: tp.used.unwrap_or_else(now_f64),
                 };
                 Some((dest, path))
             })
@@ -1076,14 +1006,31 @@ impl TransportActor {
     /// Drain pending path entries whose interface name or hash matches the
     /// just-registered interface. Bound to `RegisterInterface` so each entry
     /// rebinds to whatever `interface_id` the runtime allocated this boot.
-    pub(super) fn drain_pending_for_interface(&mut self, id: InterfaceId, name: &str) {
+    ///
+    /// A table names its interface by the hash of upstream's `str(interface)`
+    /// (`Transport.find_interface_from_hash`); one written before this crate
+    /// did the same hashes the registered name. Both are accepted.
+    pub(super) fn drain_pending_for_interface(
+        &mut self,
+        id: InterfaceId,
+        name: &str,
+        upstream_name: &str,
+    ) {
         if !self.pending_path_entries.is_empty() {
             let mut promoted = 0usize;
+            let hashes = [
+                crate::persistence::interface_hash_from_name(upstream_name),
+                crate::persistence::interface_hash_from_name(name),
+            ];
             self.pending_path_entries.retain(|pe| {
-                let name_matches = pe.interface_name.as_deref() == Some(name);
-                let hash_matches = pe.interface_hash.as_deref().is_some_and(|hash| {
-                    hash == crate::persistence::interface_hash_from_name(name).as_slice()
-                });
+                let name_matches = pe
+                    .interface_name
+                    .as_deref()
+                    .is_some_and(|saved| saved == upstream_name || saved == name);
+                let hash_matches = pe
+                    .interface_hash
+                    .as_deref()
+                    .is_some_and(|hash| hashes.iter().any(|h| h.as_slice() == hash));
                 if !name_matches && !hash_matches {
                     return true;
                 }
@@ -1129,6 +1076,7 @@ impl TransportActor {
                             None
                         }
                     }),
+                    used: pe.used.unwrap_or_else(now_f64),
                 };
                 if !self.path_table.has_path(&hash) {
                     self.path_table.insert(hash, entry);
@@ -1159,184 +1107,234 @@ impl TransportActor {
     }
 }
 
-#[cfg(test)]
-mod announce_sweep_actor_tests {
+#[cfg(all(test, feature = "sqlite-store"))]
+mod announce_clean_tests {
     use super::*;
 
     fn temp_storage(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rns-sweep-actor-{tag}-{}-{}",
+            "rns-announce-clean-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(dir.join("cache").join("announces")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    /// Write an announce-cache file whose mtime is one hour in the past so
-    /// the sweep's grace window never protects it.
-    fn write_aged(storage: &std::path::Path, hash: [u8; 32]) -> std::path::PathBuf {
-        let p = storage
-            .join("cache")
-            .join("announces")
-            .join(hex::encode(hash));
-        std::fs::write(&p, b"announce").unwrap();
-        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let file = std::fs::File::options().write(true).open(&p).unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(aged))
-            .unwrap();
-        p
+    fn settle(actor: &mut TransportActor) {
+        let result = actor
+            .kd
+            .results
+            .blocking_recv()
+            .expect("store worker answers");
+        actor.kd.handle(result);
     }
 
-    fn sweep_actor(storage: &std::path::Path) -> TransportActor {
-        let (mut actor, _tx) = TransportActor::new();
-        actor.storage_dir = Some(storage.to_path_buf());
-        actor
-    }
-
-    fn retained_announce(hash: [u8; 32]) -> super::super::RecentAnnounce {
-        super::super::RecentAnnounce {
-            dest_hash: [0x01; 16],
-            hops: 1,
-            app_data: None,
-            timestamp: crate::now_f64(),
-            public_key: None,
-            ratchet: None,
-            packet_hash: Some(hash),
-            is_path_response: false,
-            retained: true,
-            last_used: None,
-            name_hash: [0u8; 10],
-        }
-    }
-
-    /// Keep-set covers every source a path response can be served from:
-    /// live paths, tunnel paths, retained pins, and persisted entries still
-    /// waiting for interface re-registration. Everything else, aged past the
-    /// grace window, is removed. No tokio runtime → the sweep runs inline,
-    /// making the test fully deterministic.
+    /// The keep-set is every path, every tunnel path, and every restored path
+    /// still waiting for its interface. Everything else goes, whatever its age,
+    /// a retained destination's announce and a not yet flushed one included.
     #[test]
-    fn sweep_keeps_all_reference_sources_and_removes_orphans() {
+    fn clean_keeps_every_reference_source_and_removes_the_rest() {
         let storage = temp_storage("keepset");
         let path_hash = [0x33; 32];
         let tunnel_hash = [0x44; 32];
         let pin_hash = [0x55; 32];
         let pending_path_hash = [0x66; 32];
+        let unflushed_path_hash = [0x77; 32];
         let orphan_hash = [0x88; 32];
-        for h in [
+        let unflushed_orphan_hash = [0x99; 32];
+        for hash in [
             path_hash,
             tunnel_hash,
             pin_hash,
             pending_path_hash,
             orphan_hash,
         ] {
-            write_aged(&storage, h);
+            crate::store::seed_cached_announce(&storage, &hash, &[0x01; 40], None).unwrap();
         }
 
-        let mut actor = sweep_actor(&storage);
-        actor.path_table.insert(
-            [0x11; 16],
-            crate::path_table::PathEntry {
-                timestamp: crate::now_f64(),
-                next_hop: Some([0x22; 16]),
-                hops: 1,
-                expires: crate::now_f64() + 600.0,
-                random_blobs: std::collections::VecDeque::new(),
-                interface_id: 7,
-                packet_hash: Some(path_hash),
-            },
-        );
+        let (mut actor, _tx) = TransportActor::new();
+        actor.initialize_storage(storage.clone());
+        let now = crate::now_f64();
+        for (dest, hash) in [([0x11; 16], path_hash), ([0x14; 16], unflushed_path_hash)] {
+            actor.path_table.insert(
+                dest,
+                crate::path_table::PathEntry {
+                    used: 0.0,
+                    timestamp: now,
+                    next_hop: Some([0x22; 16]),
+                    hops: 1,
+                    expires: now + 600.0,
+                    random_blobs: std::collections::VecDeque::new(),
+                    interface_id: 7,
+                    packet_hash: Some(hash),
+                },
+            );
+        }
         actor.tunnel_table.insert(crate::tunnel::TunnelEntry {
             tunnel_id: [0xAB; 32],
             interface_id: Some(7),
             tunnel_paths: std::collections::HashMap::from([(
                 [0x12; 16],
                 crate::tunnel::TunnelPath {
-                    timestamp: crate::now_f64(),
+                    used: 0.0,
+                    timestamp: now,
                     next_hop: None,
                     hops: 2,
-                    expires: crate::now_f64() + 600.0,
+                    expires: now + 600.0,
                     random_blobs: Vec::new(),
                     packet_hash: Some(tunnel_hash),
                 },
             )]),
-            expires: crate::now_f64() + 600.0,
+            expires: now + 600.0,
         });
-        actor
-            .recent_announces
-            .insert([0x01; 16], retained_announce(pin_hash));
+        actor.recent_announces.insert(
+            [0x01; 16],
+            super::super::RecentAnnounce {
+                dest_hash: [0x01; 16],
+                hops: 1,
+                app_data: None,
+                timestamp: now,
+                public_key: None,
+                ratchet: None,
+                ratchet_received: None,
+                packet_hash: Some(pin_hash),
+                is_path_response: false,
+                retained: true,
+                last_used: None,
+                name_hash: [0u8; 10],
+                stamp: None,
+                stamp_value: 0.0,
+                lr_cost: None,
+                facts_known: true,
+            },
+        );
         actor
             .pending_path_entries
             .push(crate::persistence::PersistedPathEntry {
+                used: None,
                 destination_hash: vec![0x13; 16],
-                timestamp: crate::now_f64(),
+                timestamp: now,
                 next_hop: None,
                 hops: 1,
-                expires: crate::now_f64() + 600.0,
+                expires: now + 600.0,
                 random_blobs: Vec::new(),
                 interface_id: 9,
                 interface_name: None,
                 interface_hash: None,
                 packet_hash: Some(pending_path_hash.to_vec()),
             });
+        actor.cache_announce(&unflushed_path_hash, &[0x02; 40], 7);
+        actor.cache_announce(&unflushed_orphan_hash, &[0x02; 40], 7);
 
-        actor.maybe_sweep_announce_cache();
+        actor.clean_announce_cache();
+        assert!(actor.kd.announce_clean_in_flight());
+        // The flush of the pending rows, then the clean.
+        settle(&mut actor);
+        settle(&mut actor);
+        assert!(!actor.kd.announce_clean_in_flight());
 
-        let dir = storage.join("cache").join("announces");
-        for (h, why) in [
-            (path_hash, "live path"),
+        for (hash, why) in [
+            (path_hash, "path"),
             (tunnel_hash, "tunnel path"),
-            (pin_hash, "retained pin"),
-            (pending_path_hash, "pending path entry"),
+            (pending_path_hash, "restored path waiting for its interface"),
+            (unflushed_path_hash, "path whose announce was still pending"),
         ] {
             assert!(
-                dir.join(hex::encode(h)).exists(),
-                "{why} announce must survive the sweep"
+                actor.cached_announce(&hash).is_some(),
+                "the announce of a {why} must survive the clean"
             );
         }
-        assert!(
-            !dir.join(hex::encode(orphan_hash)).exists(),
-            "orphan must be removed"
-        );
-        assert!(
-            !actor
-                .announce_sweep_in_flight
-                .load(std::sync::atomic::Ordering::Acquire),
-            "inline sweep must clear the in-flight flag"
-        );
-
+        for (hash, why) in [
+            (orphan_hash, "orphan"),
+            (pin_hash, "retained destination"),
+            (unflushed_orphan_hash, "pending orphan"),
+        ] {
+            assert!(
+                actor.cached_announce(&hash).is_none(),
+                "the announce of a {why} must be removed"
+            );
+        }
+        actor.on_shutdown();
         let _ = std::fs::remove_dir_all(&storage);
     }
 
     #[test]
-    fn sweep_skips_when_in_flight_or_shared_client() {
-        let storage = temp_storage("guards");
-        let orphan = write_aged(&storage, [0x99; 32]);
-        let mut actor = sweep_actor(&storage);
-
-        actor
-            .announce_sweep_in_flight
-            .store(true, std::sync::atomic::Ordering::Release);
-        actor.maybe_sweep_announce_cache();
-        assert!(orphan.exists(), "in-flight guard must skip the sweep");
-        actor
-            .announce_sweep_in_flight
-            .store(false, std::sync::atomic::Ordering::Release);
-
-        actor.shared_instance_client_mode = true;
-        actor.maybe_sweep_announce_cache();
+    fn a_second_clean_waits_for_the_one_in_flight() {
+        let storage = temp_storage("in-flight");
+        let (mut actor, _tx) = TransportActor::new();
+        actor.initialize_storage(storage.clone());
+        actor.clean_announce_cache();
+        actor.clean_announce_cache();
+        settle(&mut actor);
         assert!(
-            orphan.exists(),
-            "shared-instance clients must never clean the cache"
+            actor.kd.results.try_recv().is_err(),
+            "only one clean was queued"
+        );
+        actor.on_shutdown();
+        let _ = std::fs::remove_dir_all(&storage);
+    }
+
+    #[test]
+    fn clean_is_not_queued_without_storage() {
+        let (mut actor, _tx) = TransportActor::new();
+        actor.clean_announce_cache();
+        assert!(!actor.kd.announce_clean_in_flight());
+    }
+
+    /// Only legacy files and a persisted path: start-up imports the file, then
+    /// restores the path from the database (`Transport.init_announce_cache`
+    /// runs before the path table is loaded).
+    #[test]
+    fn a_path_whose_announce_is_a_legacy_file_is_restored_at_start() {
+        let storage = temp_storage("legacy-restore");
+        let now = crate::now_f64();
+        let dest = [0xCA; 16];
+        let packet_hash = [0x11; 32];
+        let mut entry =
+            crate::path_table::PathEntry::new(None, 1, 7, crate::constants::InterfaceMode::Gateway);
+        entry.timestamp = now;
+        entry.expires = now + 3600.0;
+        entry.packet_hash = Some(packet_hash);
+        let mut table = crate::path_table::PathTable::new();
+        table.insert(dest, entry);
+        let names = std::collections::HashMap::from([(7u64, "Border_TCP".to_string())]);
+        crate::persistence::save_python_destination_table(
+            &table,
+            &names,
+            &storage.join("destination_table"),
+        )
+        .unwrap();
+        let legacy_dir = storage.join("cache").join("announces");
+        crate::persistence::write_python_cached_announce(
+            &legacy_dir,
+            &packet_hash,
+            &[0xFE; 42],
+            Some("Border_TCP"),
+        )
+        .unwrap();
+
+        let (mut actor, _tx) = TransportActor::new();
+        actor.initialize_storage(storage.clone());
+        assert_eq!(actor.pending_path_entries.len(), 1);
+        assert_eq!(
+            actor.pending_path_entries[0].destination_hash,
+            dest.to_vec()
+        );
+        assert_eq!(
+            actor.pending_path_entries[0].interface_name.as_deref(),
+            Some("Border_TCP")
+        );
+        assert!(storage.join("cache").join("announces.db").is_file());
+        assert!(
+            !legacy_dir.join(hex::encode(packet_hash)).exists(),
+            "the file was imported before the restore"
         );
 
-        actor.shared_instance_client_mode = false;
-        actor.maybe_sweep_announce_cache();
-        assert!(!orphan.exists(), "unguarded sweep collects the orphan");
-
+        actor.on_shutdown();
         let _ = std::fs::remove_dir_all(&storage);
     }
 }
@@ -1378,6 +1376,7 @@ mod async_save_tests {
         actor.path_table.insert(
             [0x11; 16],
             crate::path_table::PathEntry {
+                used: 0.0,
                 timestamp: crate::now_f64(),
                 next_hop: Some([0x22; 16]),
                 hops: 1,
@@ -1389,6 +1388,115 @@ mod async_save_tests {
         );
         actor.state_dirty = true;
         actor
+    }
+
+    /// Pending known-destination marks are handed to the store on the 10 s cadence,
+    /// without waiting for the routing tables' periodic save.
+    #[test]
+    fn known_destinations_flush_on_their_own_cadence() {
+        let dir = temp_storage();
+        let mut actor = dirty_actor(&dir);
+        actor.recent_announces.insert(
+            [0x11; 16],
+            RecentAnnounce {
+                dest_hash: [0x11; 16],
+                hops: 1,
+                app_data: None,
+                timestamp: crate::now_f64(),
+                public_key: Some([0x25; 64]),
+                ratchet: None,
+                ratchet_received: None,
+                packet_hash: None,
+                is_path_response: false,
+                retained: false,
+                last_used: None,
+                name_hash: [0u8; 10],
+                stamp: None,
+                stamp_value: 0.0,
+                lr_cost: None,
+                facts_known: true,
+            },
+        );
+        let now = crate::now_f64();
+        actor.last_state_save = now;
+        actor.kd.pending.mark_dirty([0x11; 16]);
+        actor.last_known_destinations_flush = now;
+        actor.on_tick();
+        assert!(
+            !actor.kd.pending.is_empty(),
+            "marks wait until the flush interval has passed"
+        );
+        actor.last_known_destinations_flush = now - KD_FLUSH_INTERVAL - 1.0;
+        actor.on_tick();
+        assert!(
+            actor.kd.pending.is_empty(),
+            "the tick hands the marks to the store"
+        );
+        assert!(
+            !dir.join("path_table.msgpack").exists(),
+            "routing tables wait for their own interval"
+        );
+        actor.last_state_save = now - STATE_SAVE_INTERVAL_SECS - 1.0;
+        actor.on_tick();
+        assert!(dir.join("path_table.msgpack").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A departing local client triggers a full persist once
+    /// `GRACIOUS_PERSIST_INTERVAL` has passed since the last one.
+    #[test]
+    fn local_client_disconnect_persists_after_gracious_interval() {
+        let dir = temp_storage();
+        let mut actor = dirty_actor(&dir);
+        for id in [8, 9] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let mut client = crate::messages::InterfaceEntry::new(
+                "local client".to_string(),
+                crate::constants::InterfaceMode::Gateway,
+                crate::constants::InterfaceDirection::bidirectional(),
+                1_000_000,
+                rns_wire::constants::MTU as u32,
+                tx,
+            );
+            client.role = InterfaceRole::LocalClient;
+            actor.interfaces.insert(id, client);
+        }
+        let path = dir.join("path_table.msgpack");
+
+        actor.last_data_persist = crate::now_f64() - GRACIOUS_PERSIST_INTERVAL + 5.0;
+        actor.deregister_interface(8);
+        assert!(
+            !path.exists(),
+            "inside the gracious interval nothing persists"
+        );
+
+        let late = crate::now_f64() - GRACIOUS_PERSIST_INTERVAL - 1.0;
+        actor.last_data_persist = late;
+        actor
+            .routing_save_in_flight
+            .store(true, std::sync::atomic::Ordering::Release);
+        actor.deregister_interface(9);
+        assert_eq!(
+            actor.last_data_persist, late,
+            "a persist skipped behind a running one is not timed"
+        );
+        actor
+            .routing_save_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        actor.maybe_gracious_persist();
+        assert!(path.exists(), "a late disconnect persists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Storage init defers the first announce-cache sweep by 60 s.
+    #[test]
+    fn storage_init_defers_the_first_announce_cache_sweep() {
+        let dir = temp_storage();
+        let (mut actor, _tx) = TransportActor::new();
+        let before = crate::now_f64();
+        actor.initialize_storage(dir.clone());
+        assert!(actor.last_announce_cache_sweep >= before + ANNOUNCE_CACHE_SWEEP_DEFER);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The periodic save must never run the fsync chain on the actor: the
@@ -1494,6 +1602,7 @@ mod async_save_tests {
             actor.path_table.insert(
                 [0x44; 16],
                 crate::path_table::PathEntry {
+                    used: 0.0,
                     timestamp: crate::now_f64(),
                     next_hop: Some([0x55; 16]),
                     hops: 2,

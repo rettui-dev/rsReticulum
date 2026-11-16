@@ -82,8 +82,9 @@ impl MessageBase for StreamDataMessage {
         self.compressed = compressed;
 
         let payload = &raw[2..];
-        if compressed && !payload.is_empty() {
-            // Mirror Python `Buffer.py:96`: cap decompression at MAX_CHUNK_LEN
+        if compressed {
+            // Mirror Python `Buffer.py`, which also rejects an empty
+            // compressed payload: cap decompression at MAX_CHUNK_LEN
             // (16 KiB) so a malicious peer can't expand a tiny bz2 payload into
             // a large allocation. The streaming hard-cap in `bz2_decompress`
             // returns an error rather than completing the allocation.
@@ -156,7 +157,7 @@ mod tests {
     }
 
     /// Regression for A2026-04.P-01: Buffer-protocol decompression must cap at
-    /// `MAX_CHUNK_LEN` (16 KiB), matching Python `Buffer.py:96`. A bz2 payload
+    /// `MAX_CHUNK_LEN` (16 KiB), matching Python `Buffer.py`. A bz2 payload
     /// that decompresses past that bound is a compression-bomb attack and must
     /// be rejected rather than amplified into a large allocation.
     #[test]

@@ -53,17 +53,21 @@ pub const PROCESSING_GRACE: f64 = 1.0;
 pub const PART_TIMEOUT_FACTOR: f64 = 4.0;
 pub const PART_TIMEOUT_FACTOR_AFTER_RTT: f64 = 2.0;
 pub const PROOF_TIMEOUT_FACTOR: f64 = 3.0;
+/// Proof-cache queries a sender makes before giving up (Resource.py).
+pub const PROOF_CACHE_QUERIES: usize = 3;
 pub const RETRY_GRACE_TIME: f64 = 0.25;
 pub const PER_RETRY_DELAY: f64 = 0.5;
 /// HMU-wait multiplier in the watchdog timeout (Python `Resource.HMU_WAIT_FACTOR`).
 /// Applied only when mid-HMU-wait or with no outstanding parts.
 pub const HMU_WAIT_FACTOR: f64 = 3.5;
-/// Cold-start byte count for the first `update_eifr` call (≈one link handshake);
-/// drops out once a real `req_data_rtt_rate` sample arrives.
+/// Establishment cost assumed by [`InboundTransfer::from_advertisement`] when
+/// the owner does not pass the Link's real `establishment_cost`.
 pub const EIFR_COLD_START_BYTES: usize = 600;
 pub const WATCHDOG_MAX_SLEEP: f64 = 1.0;
 pub const HASHMAP_IS_NOT_EXHAUSTED: u8 = 0x00;
 pub const HASHMAP_IS_EXHAUSTED: u8 = 0xFF;
+/// Request flag for an advertisement sent without its initial hashmap.
+pub const HASHMAP_IS_EMPTY: u8 = 0xFE;
 
 /// Link-resource encryption hook applied before chunking payload data.
 pub type ResourceEncryptor<'a> = dyn Fn(&[u8]) -> Vec<u8> + 'a;
@@ -74,7 +78,7 @@ pub type ResourceDecryptor<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, ResourceError>
 ///
 /// Wire layout (bit 0 = LSB):
 ///   0: encrypted, 1: compressed, 2: split,
-///   3: is_request, 4: is_response, 5: has_metadata.
+///   3: is_request, 4: is_response, 5: has_metadata, 6: app_flag.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResourceFlags {
     pub encrypted: bool,
@@ -83,6 +87,7 @@ pub struct ResourceFlags {
     pub is_request: bool,
     pub is_response: bool,
     pub has_metadata: bool,
+    pub app_flag: bool,
 }
 
 impl ResourceFlags {
@@ -106,6 +111,9 @@ impl ResourceFlags {
         if self.has_metadata {
             f |= 0x20;
         }
+        if self.app_flag {
+            f |= 0x40;
+        }
         f
     }
 
@@ -117,6 +125,7 @@ impl ResourceFlags {
             is_request: b & 0x08 != 0,
             is_response: b & 0x10 != 0,
             has_metadata: b & 0x20 != 0,
+            app_flag: b & 0x40 != 0,
         }
     }
 }
@@ -191,54 +200,61 @@ impl WindowState {
         }
     }
 
-    /// Grow the window after a received batch, before calculating the next
-    /// request size. The minimum follows a growing window; sustained fast rounds
-    /// promote its ceiling, while sustained very-slow rounds lower and clamp it.
-    pub fn grow(&mut self, rate: usize) {
+    /// Grow the window after a drained request round; the minimum follows a
+    /// growing window (Resource.py).
+    pub fn grow(&mut self) {
         if self.window < self.window_max {
             self.window += 1;
-            // saturating: a very-slow demotion can clamp `window` below `window_min` (Python's
-            // signed comparison is false there; a plain sub underflows).
+            // saturating: a carried-over window can sit below `window_min`.
             if self.window.saturating_sub(self.window_min) > (WINDOW_FLEXIBILITY - 1) {
                 self.window_min += 1;
             }
         }
+    }
 
-        // Only a run of consecutive fast/very-slow rounds promotes the
-        // ceiling, so one lucky RTT cannot stretch the window irrevocably.
-        if rate > RATE_FAST {
-            self.fast_rate_rounds += 1;
-            self.very_slow_rate_rounds = 0;
-            if self.fast_rate_rounds >= FAST_RATE_THRESHOLD {
-                self.window_max = WINDOW_MAX_FAST;
-            }
-        } else if rate < RATE_VERY_SLOW {
+    /// Count a fast round from the first part's request/response rate
+    /// (Resource.py). Fast rounds are never reset.
+    pub fn on_first_part(&mut self, req_resp_rate: f64) {
+        self.count_fast(req_resp_rate);
+    }
+
+    /// Count fast and very-slow rounds from a drained window's data rate
+    /// (Resource.py). Very-slow rounds count only before any fast
+    /// round, and demotion leaves the current window unclamped.
+    pub fn on_window_drained(&mut self, req_data_rate: f64) {
+        self.count_fast(req_data_rate);
+        if self.fast_rate_rounds == 0
+            && req_data_rate < RATE_VERY_SLOW as f64
+            && self.very_slow_rate_rounds < VERY_SLOW_RATE_THRESHOLD
+        {
             self.very_slow_rate_rounds += 1;
-            self.fast_rate_rounds = 0;
-            if self.very_slow_rate_rounds >= VERY_SLOW_RATE_THRESHOLD {
+            if self.very_slow_rate_rounds == VERY_SLOW_RATE_THRESHOLD {
                 self.window_max = WINDOW_MAX_VERY_SLOW;
-                if self.window > self.window_max {
-                    self.window = self.window_max;
-                }
             }
-        } else {
-            self.fast_rate_rounds = 0;
-            self.very_slow_rate_rounds = 0;
         }
     }
 
-    /// Shrink the window and ceiling toward their minimum after a timeout.
-    /// If the ceiling remains more than `WINDOW_FLEXIBILITY - 1` above the
-    /// window, lower it once more; one call need not close a larger gap.
+    fn count_fast(&mut self, rate: f64) {
+        if rate > RATE_FAST as f64 && self.fast_rate_rounds < FAST_RATE_THRESHOLD {
+            self.fast_rate_rounds += 1;
+            if self.fast_rate_rounds == FAST_RATE_THRESHOLD {
+                self.window_max = WINDOW_MAX_FAST;
+            }
+        }
+    }
+
+    /// Shrink after a part timeout. Nothing changes at the window minimum;
+    /// otherwise the ceiling follows, closing a gap wider than the
+    /// flexibility by one more step (Resource.py).
     pub fn shrink(&mut self) {
         if self.window > self.window_min {
             self.window -= 1;
-        }
-        if self.window_max > self.window_min {
-            self.window_max -= 1;
-        }
-        if self.window_max.saturating_sub(self.window) > WINDOW_FLEXIBILITY - 1 {
-            self.window_max -= 1;
+            if self.window_max > self.window_min {
+                self.window_max -= 1;
+                if self.window_max.saturating_sub(self.window) > WINDOW_FLEXIBILITY - 1 {
+                    self.window_max -= 1;
+                }
+            }
         }
     }
 }
@@ -445,6 +461,7 @@ impl OutboundResource {
             is_request: false,
             is_response: false,
             has_metadata,
+            app_flag: false,
         };
 
         Ok(Self {
@@ -509,7 +526,6 @@ impl OutboundResource {
 
         if exhausted {
             self.state = ResourceState::AwaitingProof;
-            self.window.grow(0);
             return Vec::new();
         }
 
@@ -723,8 +739,18 @@ impl InboundResource {
         let data = &stream[RANDOM_HASH_SIZE..];
 
         let final_data = if self.flags.compressed {
-            compression::bz2_decompress(data, MAX_EFFICIENT_SIZE)
-                .map_err(|_| ResourceError::DecompressionFailed)?
+            match compression::bz2_decompress(data, MAX_EFFICIENT_SIZE) {
+                Ok(decompressed) => decompressed,
+                Err(error) => {
+                    self.state = ResourceState::Corrupt;
+                    return Err(match error {
+                        compression::CompressionError::DecompressedTooLarge => {
+                            ResourceError::DecompressedTooLarge
+                        }
+                        _ => ResourceError::DecompressionFailed,
+                    });
+                }
+            }
         } else {
             data.to_vec()
         };
@@ -809,6 +835,10 @@ pub enum ResourceError {
     HashMismatch,
     #[error("decompression failed")]
     DecompressionFailed,
+    /// Upstream rejects this with RESOURCE_RCL and tears the Link down
+    /// (Resource.py); every other assembly error sends nothing.
+    #[error("decompressed resource exceeds the size limit")]
+    DecompressedTooLarge,
     #[error("invalid metadata prefix: declared {declared} bytes, available {available} bytes")]
     InvalidMetadata { declared: usize, available: usize },
     #[error("resource control {context:?} requires {encoded_len} packet bytes, MTU is {mtu}")]
@@ -830,13 +860,18 @@ pub enum ResourceError {
     DuplicateSegment,
 }
 
-/// Upper bound on input payload size across all segments (128 MiB - 1).
-/// The segment-count limit and first-segment metadata budget also apply.
+/// Local storage bound (128 MiB - 1) used by applications that buffer a whole
+/// Resource. The Resource protocol itself has no total size limit.
 pub const MAX_RESOURCE_SIZE: usize = 134_217_727;
 
-/// Max segments per split resource. Caps the ADV's `l` field so a peer
-/// can't force allocation of `u32::MAX` slot vectors. Runtime callers must
-/// validate `total_segments <= MAX_SEGMENTS` before constructing a coordinator.
+/// Default bound on the advertised total size of an inbound Resource that is
+/// reassembled in memory (128 MiB - 1). Upstream assembles every inbound
+/// Resource into a file and has no such bound (Resource.py); a receiver that
+/// takes larger Resources as files is not bound by it either.
+pub const DEFAULT_INBOUND_REASSEMBLY_LIMIT: usize = MAX_RESOURCE_SIZE;
+
+/// Former split-resource segment cap. The Resource protocol has no segment
+/// limit and this crate no longer enforces one; kept for API compatibility.
 pub const MAX_SEGMENTS: usize = 128;
 
 /// Sender-side coordinator for a resource split across multiple segments.
@@ -864,6 +899,8 @@ pub struct LazyMultiSegmentOutbound {
     metadata_wire_size: usize,
     request_id: Option<Vec<u8>>,
     is_response: bool,
+    app_flag: bool,
+    link_sdu: Option<usize>,
     next_offset: usize,
     next_segment_index: usize,
     pub original_hash: [u8; 32],
@@ -898,7 +935,7 @@ impl MultiSegmentOutbound {
         auto_compress: bool,
         encrypt_fn: Option<&ResourceEncryptor<'_>>,
     ) -> Result<Self, ResourceError> {
-        Self::with_options(data, auto_compress, None, None, false, encrypt_fn)
+        Self::with_options(data, auto_compress, None, None, false, encrypt_fn, None)
     }
 
     /// Split a resource while preserving its request ID and response flag.
@@ -912,6 +949,7 @@ impl MultiSegmentOutbound {
         request_id: Option<Vec<u8>>,
         is_response: bool,
         encrypt_fn: Option<&ResourceEncryptor<'_>>,
+        link_sdu: Option<usize>,
     ) -> Result<Self, ResourceError> {
         let mut lazy = LazyMultiSegmentOutbound::with_options(
             data,
@@ -919,7 +957,8 @@ impl MultiSegmentOutbound {
             metadata,
             request_id,
             is_response,
-        )?;
+        )?
+        .with_link_sdu(link_sdu);
         let original_hash = lazy.original_hash;
         let total_segments = lazy.total_segments;
         let data_size = lazy.data_size;
@@ -990,19 +1029,12 @@ impl LazyMultiSegmentOutbound {
         request_id: Option<Vec<u8>>,
         is_response: bool,
     ) -> Result<Self, ResourceError> {
-        if data.len() > MAX_RESOURCE_SIZE {
-            return Err(ResourceError::TooLarge);
-        }
-
         let data_size = data.len();
         let metadata_wire_size = metadata.as_ref().map(|value| 3 + value.len()).unwrap_or(0);
         if metadata_wire_size > MAX_EFFICIENT_SIZE {
             return Err(ResourceError::MetadataTooLarge);
         }
         let total_segments = required_segment_count(data_size, metadata_wire_size);
-        if total_segments > MAX_SEGMENTS {
-            return Err(ResourceError::TooLarge);
-        }
 
         crate::resource_control::preflight_outbound(
             data_size,
@@ -1023,17 +1055,32 @@ impl LazyMultiSegmentOutbound {
 
         Ok(Self {
             data,
-            auto_compress,
+            // The compression gate applies to the whole input, not each segment.
+            auto_compress: auto_compress && data_size <= compression::AUTO_COMPRESS_MAX_SIZE,
             metadata,
             metadata_wire_size,
             request_id,
             is_response,
+            app_flag: false,
+            link_sdu: None,
             next_offset: 0,
             next_segment_index: 1,
             original_hash,
             total_segments,
             data_size,
         })
+    }
+
+    /// Set the application flag carried by every segment.
+    pub fn with_app_flag(mut self, app_flag: bool) -> Self {
+        self.app_flag = app_flag;
+        self
+    }
+
+    /// Slice every segment into parts of the Link's resource SDU.
+    pub fn with_link_sdu(mut self, link_sdu: Option<usize>) -> Self {
+        self.link_sdu = link_sdu;
+        self
     }
 
     /// Number of segments that have not yet been materialised.
@@ -1075,11 +1122,14 @@ impl LazyMultiSegmentOutbound {
             chunk,
             self.auto_compress,
             segment_metadata,
-            None,
+            self.link_sdu,
             encrypt_fn,
         )?;
         resource.flags.split = true;
         resource.flags.is_response = self.is_response;
+        resource.flags.app_flag = self.app_flag;
+        // Later segments advertise the metadata flag without carrying metadata.
+        resource.flags.has_metadata |= self.metadata_wire_size > 0;
         resource.segment_index = segment_index;
         resource.total_segments = self.total_segments;
         resource.request_id = self.request_id.clone();
@@ -1111,29 +1161,44 @@ pub struct MultiSegmentInbound {
     /// can attach metadata to the first segment; the owner must carry it here
     /// after assembling that segment.
     pub metadata: Option<Vec<u8>>,
+    /// Largest total of segment payloads accepted; `None` accepts any total.
+    pub size_bound: Option<usize>,
 }
 
 impl MultiSegmentInbound {
-    /// Allocate slots and retain the sender's `original_hash`. Before calling,
-    /// validate a nonzero count no greater than `MAX_SEGMENTS` and the transfer
-    /// limits. This constructor does not check them and allocates directly from
-    /// `total_segments`.
+    /// Retain the sender's `original_hash` and segment count. Slots are
+    /// allocated only as segments arrive, so the wire count costs no memory.
     pub fn new(total_segments: usize, original_hash: [u8; 32]) -> Self {
         Self {
             original_hash,
             total_segments,
-            segments: (0..total_segments).map(|_| None).collect(),
-            assembled_segments: (0..total_segments).map(|_| None).collect(),
+            segments: Vec::new(),
+            assembled_segments: Vec::new(),
             data_size: 0,
             metadata: None,
+            size_bound: None,
         }
+    }
+
+    /// Refuse segment payloads once their total would exceed `bound`, such as
+    /// the advertised data size or a local reassembly limit.
+    pub fn with_size_bound(mut self, bound: usize) -> Self {
+        self.size_bound = Some(bound);
+        self
+    }
+
+    fn slot<T>(slots: &mut Vec<Option<T>>, idx: usize) -> &mut Option<T> {
+        if slots.len() <= idx {
+            slots.resize_with(idx + 1, || None);
+        }
+        &mut slots[idx]
     }
 
     /// Attach an inbound resource. `segment_index` is 1-based (as it appears
     /// on the wire) and silently ignored when out of range.
     pub fn set_segment(&mut self, segment_index: usize, resource: InboundResource) {
         if segment_index >= 1 && segment_index <= self.total_segments {
-            self.segments[segment_index - 1] = Some(resource);
+            *Self::slot(&mut self.segments, segment_index - 1) = Some(resource);
         }
     }
 
@@ -1148,9 +1213,9 @@ impl MultiSegmentInbound {
             return Err(ResourceError::InvalidAdvertisement);
         }
         let idx = segment_index - 1;
-        if let Some(ref mut resource) = self.segments[idx] {
+        if let Some(Some(resource)) = self.segments.get_mut(idx) {
             let data = resource.assemble(decrypt_fn)?;
-            self.assembled_segments[idx] = Some(data);
+            *Self::slot(&mut self.assembled_segments, idx) = Some(data);
             Ok(())
         } else {
             Err(ResourceError::Incomplete)
@@ -1159,7 +1224,8 @@ impl MultiSegmentInbound {
 
     /// Runtime ingest of an assembled segment at 1-based `segment_index`.
     /// Errors: `InvalidAdvertisement` for out-of-range index;
-    /// `DuplicateSegment` on overwrite (slot already accepted).
+    /// `DuplicateSegment` on overwrite (slot already accepted); `TooLarge`
+    /// when the payload total would exceed the size bound.
     pub fn set_segment_data(
         &mut self,
         segment_index: usize,
@@ -1168,12 +1234,16 @@ impl MultiSegmentInbound {
         if segment_index < 1 || segment_index > self.total_segments {
             return Err(ResourceError::InvalidAdvertisement);
         }
-        let idx = segment_index - 1;
-        if self.assembled_segments[idx].is_some() {
+        let data_size = self.data_size.saturating_add(data.len());
+        if self.size_bound.is_some_and(|bound| data_size > bound) {
+            return Err(ResourceError::TooLarge);
+        }
+        let slot = Self::slot(&mut self.assembled_segments, segment_index - 1);
+        if slot.is_some() {
             return Err(ResourceError::DuplicateSegment);
         }
-        self.data_size = self.data_size.saturating_add(data.len());
-        self.assembled_segments[idx] = Some(data);
+        self.data_size = data_size;
+        *slot = Some(data);
         Ok(())
     }
 
@@ -1185,7 +1255,7 @@ impl MultiSegmentInbound {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.assembled_segments.iter().all(|s| s.is_some())
+        self.assembled_count() == self.total_segments
     }
 
     /// Concatenate every assembled segment into the original payload.
@@ -1407,6 +1477,31 @@ pub enum TransferAction {
     Failed(String),
     /// `ICL` (initiator cancel) or `RCL` (receiver cancel), plus resource hash.
     SendCancel(CancelType, [u8; 32]),
+    /// Sender found no proof in time: ask the transport for the cached proof
+    /// whose data is `resource_hash || expected_proof`, as Python
+    /// `Transport.cache_request` (see [`resource_proof_packet_hash`]).
+    QueryProofCache(Vec<u8>),
+}
+
+/// Packet hash of the RESOURCE_PRF packet a receiver sends on `link_id`
+/// with `proof_data`, the key a CACHE_REQUEST names (Resource.py).
+pub fn resource_proof_packet_hash(link_id: &[u8; 16], proof_data: &[u8]) -> [u8; 32] {
+    let header = rns_wire::header::PacketHeader {
+        flags: rns_wire::flags::PacketFlags {
+            header_type: rns_wire::flags::HeaderType::Header1,
+            context_flag: false,
+            transport_type: rns_wire::flags::TransportType::Broadcast,
+            destination_type: rns_wire::flags::DestinationType::Link,
+            packet_type: rns_wire::flags::PacketType::Proof,
+        },
+        hops: 0,
+        transport_id: None,
+        destination_hash: *link_id,
+        context: rns_wire::context::PacketContext::ResourcePrf,
+    };
+    let mut raw = header.pack();
+    raw.extend_from_slice(proof_data);
+    rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1)
 }
 
 /// Cancel message types.
@@ -1438,10 +1533,18 @@ pub struct OutboundTransfer {
     pub sent_parts: usize,
     sent_part_indices: HashSet<usize>,
     req_hashlist: HashSet<[u8; 32]>,
-    // Only newly requested parts advance this clock. Link keepalives, duplicate
-    // requests and local polling are not Resource progress.
+    // Python `last_activity`: every part or HMU sent restarts the sender wait.
     last_progress: Instant,
-    last_request_parts: usize,
+    // Python sets the sender's `rtt` once, from advertisement to first request.
+    rtt_sampled: bool,
+    failure_reason: Option<String>,
+    /// Proof-cache queries left before the sender gives up (Resource.py).
+    proof_queries_left: usize,
+    /// Advertisement wait per attempt before PROCESSING_GRACE; `None` uses
+    /// `rtt * TRAFFIC_TIMEOUT_FACTOR`, as Resource does without a timeout.
+    pub advertisement_timeout: Option<Duration>,
+    /// Link MDU the advertisement must fit; past it the hashmap is deferred.
+    pub advertisement_mdu: usize,
 }
 
 impl OutboundTransfer {
@@ -1471,6 +1574,12 @@ impl OutboundTransfer {
         Ok(Self::from_resource(resource, rtt))
     }
 
+    /// Set the application flag (advertisement bit 6) on this transfer.
+    pub fn with_app_flag(mut self, app_flag: bool) -> Self {
+        self.resource.flags.app_flag = app_flag;
+        self
+    }
+
     /// Build a transfer from a pre-constructed resource (e.g. one with
     /// metadata attached via [`OutboundResource::with_options`]).
     pub fn from_prebuilt(resource: OutboundResource, rtt: Duration) -> Self {
@@ -1496,8 +1605,21 @@ impl OutboundTransfer {
             sent_part_indices: HashSet::new(),
             req_hashlist: HashSet::new(),
             last_progress: Instant::now(),
-            last_request_parts: 0,
+            rtt_sampled: false,
+            failure_reason: None,
+            proof_queries_left: PROOF_CACHE_QUERIES,
+            advertisement_timeout: None,
+            advertisement_mdu: rns_wire::constants::LINK_MDU,
         }
+    }
+
+    fn advertisement_attempt_timeout(&self) -> Duration {
+        self.advertisement_timeout
+            .unwrap_or_else(|| {
+                self.rtt
+                    .saturating_mul(rns_link::constants::TRAFFIC_TIMEOUT_FACTOR as u32)
+            })
+            .saturating_add(Duration::from_secs_f64(PROCESSING_GRACE))
     }
 
     /// Advertise and drive bounded phase timeouts. Parts are emitted only in
@@ -1511,7 +1633,7 @@ impl OutboundTransfer {
             self.resource.state,
             ResourceState::Failed | ResourceState::Rejected | ResourceState::Corrupt
         ) {
-            return TransferAction::Failed("transfer failed".to_string());
+            return self.check_timeout();
         }
 
         if !self.advertised {
@@ -1549,21 +1671,18 @@ impl OutboundTransfer {
             // Some owners send a request-handler's cancel action first and
             // conclude on their next poll. Do not leave that failed owner
             // dormant merely because it is no longer Advertised.
-            return TransferAction::Failed("transfer failed".to_string());
+            return TransferAction::Failed(
+                self.failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "transfer failed".to_string()),
+            );
         }
-        if matches!(
-            self.resource.state,
-            ResourceState::Transferring | ResourceState::AwaitingProof
-        ) {
-            let timeout = self.progress_timeout();
-            if self.last_progress.elapsed() > timeout {
-                let reason = if self.resource.state == ResourceState::AwaitingProof {
-                    "resource proof timed out"
-                } else {
-                    "resource part requests timed out"
-                };
-                self.resource.state = ResourceState::Failed;
-                return TransferAction::Failed(reason.to_string());
+        if self.resource.state == ResourceState::AwaitingProof {
+            return self.check_proof_timeout();
+        }
+        if self.resource.state == ResourceState::Transferring {
+            if self.last_progress.elapsed() > self.progress_timeout() {
+                return self.cancel("resource part requests timed out");
             }
             return TransferAction::None;
         }
@@ -1571,10 +1690,7 @@ impl OutboundTransfer {
             return TransferAction::None;
         }
 
-        let timeout = self
-            .rtt
-            .saturating_mul(rns_link::constants::TRAFFIC_TIMEOUT_FACTOR as u32)
-            .saturating_add(Duration::from_secs_f64(PROCESSING_GRACE));
+        let timeout = self.advertisement_attempt_timeout();
         if self.started_at.elapsed() <= timeout {
             return TransferAction::None;
         }
@@ -1590,9 +1706,22 @@ impl OutboundTransfer {
                 }
             }
         } else {
-            self.resource.state = ResourceState::Failed;
-            TransferAction::Failed("resource advertisement timed out".to_string())
+            self.cancel("resource advertisement timed out")
         }
+    }
+
+    /// Python `Resource.cancel()` on the initiator: fail and send ICL
+    /// (Resource.py). The owner sends it only while the Link is
+    /// active, then concludes; the next poll returns `Failed(reason)`.
+    pub fn cancel(&mut self, reason: &str) -> TransferAction {
+        self.resource.state = ResourceState::Failed;
+        self.failure_reason = Some(reason.to_string());
+        TransferAction::SendCancel(CancelType::Icl, self.resource.resource_hash)
+    }
+
+    /// Why a failed transfer failed, when it failed locally.
+    pub fn failure_reason(&self) -> Option<&str> {
+        self.failure_reason.as_deref()
     }
 
     /// Exact finite wait owned by this sender, as `(started_at, timeout)`.
@@ -1606,10 +1735,7 @@ impl OutboundTransfer {
     pub fn timeout_window(&self) -> Option<(Instant, Duration)> {
         match self.resource.state {
             ResourceState::Advertised => {
-                let attempt = self
-                    .rtt
-                    .saturating_mul(rns_link::constants::TRAFFIC_TIMEOUT_FACTOR as u32)
-                    .saturating_add(Duration::from_secs_f64(PROCESSING_GRACE));
+                let attempt = self.advertisement_attempt_timeout();
                 Some((
                     self.started_at,
                     attempt.saturating_mul(
@@ -1619,11 +1745,44 @@ impl OutboundTransfer {
                     ),
                 ))
             }
-            ResourceState::Transferring | ResourceState::AwaitingProof => {
-                Some((self.last_progress, self.progress_timeout()))
-            }
+            ResourceState::Transferring => Some((self.last_progress, self.progress_timeout())),
+            ResourceState::AwaitingProof => Some((
+                self.proof_wait_started(),
+                self.proof_wait()
+                    .saturating_mul(self.proof_queries_left.saturating_add(1) as u32),
+            )),
             _ => None,
         }
+    }
+
+    /// Python's AWAITING_PROOF watchdog (Resource.py).
+    fn check_proof_timeout(&mut self) -> TransferAction {
+        if self.proof_wait_started().elapsed() <= self.proof_wait() {
+            return TransferAction::None;
+        }
+        if self.proof_queries_left == 0 {
+            return self.cancel("resource proof timed out");
+        }
+        self.proof_queries_left -= 1;
+        self.last_part_sent = Some(Instant::now());
+        let mut proof_data = self.resource.resource_hash.to_vec();
+        proof_data.extend_from_slice(&self.resource.expected_proof);
+        TransferAction::QueryProofCache(proof_data)
+    }
+
+    fn proof_wait_started(&self) -> Instant {
+        self.last_part_sent.unwrap_or(self.last_progress)
+    }
+
+    fn proof_wait(&self) -> Duration {
+        self.rtt
+            .saturating_mul(PROOF_TIMEOUT_FACTOR as u32)
+            .saturating_add(Duration::from_secs_f64(SENDER_GRACE_TIME))
+    }
+
+    fn enter_awaiting_proof(&mut self) {
+        self.resource.state = ResourceState::AwaitingProof;
+        self.proof_queries_left = PROOF_CACHE_QUERIES;
     }
 
     /// Consume the receiver-feedback format paired with
@@ -1710,15 +1869,7 @@ impl OutboundTransfer {
             self.window_cursor = self.cursor;
             self.awaiting_hmu = false;
 
-            // Grow window on successful delivery
             if newly_confirmed > 0 {
-                let elapsed = self.started_at.elapsed().as_secs_f64();
-                let rate = if elapsed > 0.0 {
-                    (newly_confirmed * SDU) as f64 / elapsed
-                } else {
-                    0.0
-                };
-                self.resource.window.grow(rate as usize);
                 self.retries = 0;
             }
         } else {
@@ -1730,9 +1881,7 @@ impl OutboundTransfer {
             self.window_cursor = self.cursor;
             self.awaiting_hmu = false;
 
-            // Transition to awaiting proof
-            self.resource.state = ResourceState::AwaitingProof;
-            self.resource.window.grow(0);
+            self.enter_awaiting_proof();
         }
     }
 
@@ -1775,13 +1924,14 @@ impl OutboundTransfer {
         }
         if !matches!(
             request_data[0],
-            HASHMAP_IS_NOT_EXHAUSTED | HASHMAP_IS_EXHAUSTED
+            HASHMAP_IS_NOT_EXHAUSTED | HASHMAP_IS_EXHAUSTED | HASHMAP_IS_EMPTY
         ) {
             return Vec::new();
         }
 
-        let wants_more_hashmap = request_data[0] == HASHMAP_IS_EXHAUSTED;
-        let pad = if wants_more_hashmap {
+        let hashmap_is_empty = request_data[0] == HASHMAP_IS_EMPTY;
+        let wants_more_hashmap = hashmap_is_empty || request_data[0] == HASHMAP_IS_EXHAUSTED;
+        let pad = if request_data[0] == HASHMAP_IS_EXHAUSTED {
             1 + MAPHASH_LEN
         } else {
             1
@@ -1835,9 +1985,11 @@ impl OutboundTransfer {
             let mut last_map_hash = [0u8; MAPHASH_LEN];
             last_map_hash.copy_from_slice(&request_data[1..1 + MAPHASH_LEN]);
 
-            // Locate the part following the receiver's last received hash.
+            // Locate the part following the receiver's last received hash. An
+            // empty-hashmap request searches nothing and answers segment 0.
             let mut part_index = search_start;
-            for i in search_start..search_end {
+            let hashmap_search_end = if hashmap_is_empty { 0 } else { search_end };
+            for i in search_start..hashmap_search_end {
                 part_index = i + 1;
                 if i < self.resource.map_hashes.len()
                     && self.resource.map_hashes[i] == last_map_hash
@@ -1859,7 +2011,10 @@ impl OutboundTransfer {
 
             // Python cancels if an exhausted request cursor is not aligned to
             // a hashmap segment boundary.
-            if hashmap_max_len > 0 && !part_index.is_multiple_of(hashmap_max_len) {
+            if !hashmap_is_empty
+                && hashmap_max_len > 0
+                && !part_index.is_multiple_of(hashmap_max_len)
+            {
                 self.resource.state = ResourceState::Failed;
                 actions.push(TransferAction::SendCancel(
                     CancelType::Icl,
@@ -1901,24 +2056,30 @@ impl OutboundTransfer {
             }
         }
 
+        // Resource.request (Resource.py).
+        let now = Instant::now();
+        if !self.rtt_sampled {
+            self.rtt_sampled = true;
+            self.rtt = now.duration_since(self.started_at);
+        }
+        if self.resource.state == ResourceState::Advertised {
+            self.resource.state = ResourceState::Transferring;
+        }
         if sent_count > 0 {
-            let now = Instant::now();
-            if self.resource.state == ResourceState::Advertised && self.rtt == Duration::ZERO {
-                // A later window's request is not a new handshake sample, and
-                // must not collapse a known slow-Link RTT to a local tick.
-                self.rtt = now.duration_since(self.started_at);
-            }
             self.last_part_sent = Some(now);
+            self.last_progress = now;
             if self.sent_parts > previously_sent {
-                self.last_progress = now;
-                self.last_request_parts = sent_count;
                 self.retries = 0;
             }
-            self.resource.state = if self.sent_parts == self.resource.num_parts() {
-                ResourceState::AwaitingProof
-            } else {
-                ResourceState::Transferring
-            };
+        }
+        if actions
+            .iter()
+            .any(|action| matches!(action, TransferAction::SendHmu(_)))
+        {
+            self.last_progress = now;
+        }
+        if self.sent_parts == self.resource.num_parts() {
+            self.enter_awaiting_proof();
         }
 
         actions
@@ -1949,19 +2110,12 @@ impl OutboundTransfer {
     }
 
     fn progress_timeout(&self) -> Duration {
-        // Preserve the receiver's retry budget (including its increasing
-        // per-retry delay), and allow a whole requested window to traverse the
-        // slow link. No fixed 30-second cap: an individual LoRa packet can
-        // legitimately take longer than that. Only new parts restart this
-        // envelope, so repeated requests cannot keep a dead transfer alive.
+        // rtt * timeout_factor * max_retries + sender_grace_time + the
+        // receiver's summed per-retry delays (Resource.py).
         let retry_wait = PER_RETRY_DELAY * (MAX_RETRIES * (MAX_RETRIES + 1) / 2) as f64;
-        let request_count = MAX_RETRIES
-            .saturating_add(self.last_request_parts)
-            .try_into()
-            .unwrap_or(u32::MAX);
         self.rtt
-            .saturating_mul(PART_TIMEOUT_FACTOR as u32)
-            .saturating_mul(request_count)
+            .saturating_mul(rns_link::constants::TRAFFIC_TIMEOUT_FACTOR as u32)
+            .saturating_mul(MAX_RETRIES as u32)
             .saturating_add(Duration::from_secs_f64(SENDER_GRACE_TIME + retry_wait))
     }
 
@@ -2001,6 +2155,7 @@ impl OutboundTransfer {
             }
         }
         adv.request_id = self.resource.request_id.clone();
+        adv.defer_hashmap_if_over(self.advertisement_mdu)?;
 
         crate::resource_control::check_advertisement(&adv, mtu)?;
         Ok(adv.pack())
@@ -2056,9 +2211,27 @@ pub struct InboundTransfer {
     /// Most recent effective inflight rate, in bits/sec. Python `eifr`.
     /// `None` until `update_eifr()` runs at least once.
     pub eifr: Option<f64>,
-    /// Previous non-zero EIFR sample — seeded from the link's history on
-    /// link-level ports, or left `None` on fresh receivers. Python
+    /// EIFR the previous incoming resource on this Link ended with. Python
     /// `previous_eifr`.
+    pub previous_eifr: Option<f64>,
+    /// Bytes/sec of the first part after a request, request bytes included.
+    /// Python `req_resp_rtt_rate`; set once and never reset.
+    pub req_resp_rtt_rate: f64,
+    /// Raw packet length of the last RESOURCE_REQ. Python `req_sent_bytes`.
+    pub req_sent_bytes: usize,
+    /// Link establishment cost in bytes, the cold-start EIFR basis.
+    pub establishment_cost: usize,
+    rtt_seeded: bool,
+}
+
+/// Link facts an incoming resource starts from (Resource.py).
+#[derive(Debug, Clone, Copy)]
+pub struct InboundLinkFacts {
+    pub rtt: Duration,
+    pub establishment_cost: usize,
+    /// `Link.get_last_resource_window()`.
+    pub previous_window: Option<usize>,
+    /// `Link.get_last_resource_eifr()`.
     pub previous_eifr: Option<f64>,
 }
 
@@ -2077,8 +2250,38 @@ impl InboundTransfer {
         map_hashes: Vec<[u8; MAPHASH_LEN]>,
         rtt: Duration,
     ) -> Result<Self, ResourceError> {
+        Self::from_advertisement_with_link(
+            total_parts,
+            total_size,
+            data_size,
+            random_hash,
+            resource_hash,
+            flags,
+            map_hashes,
+            InboundLinkFacts {
+                rtt,
+                establishment_cost: EIFR_COLD_START_BYTES,
+                previous_window: None,
+                previous_eifr: None,
+            },
+        )
+    }
+
+    /// Create from a received advertisement, starting from the owning Link's
+    /// RTT, establishment cost and the previous resource's window and EIFR.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_advertisement_with_link(
+        total_parts: usize,
+        total_size: usize,
+        data_size: usize,
+        random_hash: [u8; RANDOM_HASH_SIZE],
+        resource_hash: [u8; 32],
+        flags: ResourceFlags,
+        map_hashes: Vec<[u8; MAPHASH_LEN]>,
+        link: InboundLinkFacts,
+    ) -> Result<Self, ResourceError> {
         let hashmap_height = map_hashes.len();
-        let resource = InboundResource::new(
+        let mut resource = InboundResource::new(
             total_parts,
             total_size,
             data_size,
@@ -2087,6 +2290,9 @@ impl InboundTransfer {
             flags,
             map_hashes,
         )?;
+        if let Some(window) = link.previous_window.filter(|window| *window > 0) {
+            resource.window.window = window;
+        }
 
         let now = Instant::now();
         Ok(Self {
@@ -2094,7 +2300,7 @@ impl InboundTransfer {
             parts_since_hmu: 0,
             started_at: now,
             accepted: true,
-            rtt,
+            rtt: link.rtt,
             outstanding_parts: 0,
             last_activity: now,
             req_sent: None,
@@ -2107,7 +2313,11 @@ impl InboundTransfer {
             rtt_rxd_bytes_at_part_req: 0,
             req_data_rtt_rate: 0.0,
             eifr: None,
-            previous_eifr: None,
+            previous_eifr: link.previous_eifr.filter(|eifr| *eifr > 0.0),
+            req_resp_rtt_rate: 0.0,
+            req_sent_bytes: 0,
+            establishment_cost: link.establishment_cost,
+            rtt_seeded: false,
         })
     }
 
@@ -2121,28 +2331,19 @@ impl InboundTransfer {
         }
     }
 
-    /// Refresh `self.eifr` in bits/sec, preferring the last measured
-    /// `req_data_rtt_rate` (bytes/sec → bits/sec), falling back to the
-    /// last `previous_eifr`, and finally to a cold-start estimate
-    /// `EIFR_COLD_START_BYTES * 8 / rtt`.
+    /// Refresh `self.eifr` in bits/sec: the last window's data rate, else
+    /// the previous resource's EIFR, else `establishment_cost * 8 / rtt`
+    /// (Resource.py).
     pub fn update_eifr(&mut self) {
         let rtt_secs = self.rtt.as_secs_f64().max(0.001);
-
-        let rate = if self.req_data_rtt_rate > 0.0 {
+        let rate = if self.req_data_rtt_rate != 0.0 {
             self.req_data_rtt_rate * 8.0
         } else if let Some(prev) = self.previous_eifr {
             prev
         } else {
-            (EIFR_COLD_START_BYTES as f64 * 8.0) / rtt_secs
+            (self.establishment_cost as f64 * 8.0) / rtt_secs
         };
-
         self.eifr = Some(rate);
-        // Keep `previous_eifr` warm with the most recent non-zero rate so
-        // a later transfer on the same link can seed from it (Python's
-        // `link.expected_rate = self.eifr` maps here).
-        if rate > 0.0 {
-            self.previous_eifr = Some(rate);
-        }
     }
 
     /// Accept a data part and decide what to send next.
@@ -2164,27 +2365,38 @@ impl InboundTransfer {
             return TransferAction::None;
         }
         let payload_len = data.len();
-        if !self.resource.receive_part(data) {
-            // Malformed, irrelevant and duplicate parts are not progress and
-            // must not refill the receiver's retry budget.
-            return TransferAction::None;
-        }
+        // Every part, duplicates included, is activity (Resource.py).
         self.last_activity = Instant::now();
         self.retries_left = MAX_RETRIES;
 
-        // The first reply after a request gives us an RTT sample; once we
-        // have it we can relax the initial timeout multiplier.
         if self.req_resp.is_none() {
             self.req_resp = Some(self.last_activity);
+            self.part_timeout_factor = PART_TIMEOUT_FACTOR_AFTER_RTT;
             if let Some(sent) = self.req_sent {
-                let rtt = self.last_activity.duration_since(sent);
-                self.rtt = rtt;
-                self.part_timeout_factor = PART_TIMEOUT_FACTOR_AFTER_RTT;
+                let sample = self.last_activity.duration_since(sent);
+                if !self.rtt_seeded {
+                    // The first sample keeps the Link RTT (Resource.py).
+                    self.rtt_seeded = true;
+                } else if sample < self.rtt {
+                    self.rtt = self.rtt.mul_f64(0.95).max(sample);
+                } else if sample > self.rtt {
+                    self.rtt = self.rtt.mul_f64(1.05).min(sample);
+                }
+                let sample_secs = sample.as_secs_f64();
+                if sample_secs > 0.0 {
+                    let cost =
+                        rns_wire::constants::HEADER_MINSIZE + payload_len + self.req_sent_bytes;
+                    self.req_resp_rtt_rate = cost as f64 / sample_secs;
+                    self.resource.window.on_first_part(self.req_resp_rtt_rate);
+                }
             }
         }
 
+        if !self.resource.receive_part(data) {
+            return TransferAction::None;
+        }
+
         self.parts_since_hmu += 1;
-        // Count accepted bytes only when measuring a completed window.
         self.rtt_rxd_bytes = self.rtt_rxd_bytes.saturating_add(payload_len);
 
         if self.outstanding_parts > 0 {
@@ -2197,30 +2409,22 @@ impl InboundTransfer {
         }
 
         if self.outstanding_parts == 0 {
-            // Window drained — compute req_data_rtt_rate from the byte
-            // delta since last request, refresh EIFR, then grow the
-            // window. Mirrors Python Resource.py:896-903.
+            // Resource.py.
+            self.resource.window.grow();
             if let Some(sent_at) = self.req_sent {
                 let rtt = self.last_activity.duration_since(sent_at).as_secs_f64();
-                if rtt > 0.0 {
+                if rtt != 0.0 {
                     let req_transferred = self
                         .rtt_rxd_bytes
                         .saturating_sub(self.rtt_rxd_bytes_at_part_req);
                     self.req_data_rtt_rate = req_transferred as f64 / rtt;
                     self.update_eifr();
                     self.rtt_rxd_bytes_at_part_req = self.rtt_rxd_bytes;
+                    self.resource
+                        .window
+                        .on_window_drained(self.req_data_rtt_rate);
                 }
             }
-
-            let elapsed = self.started_at.elapsed().as_secs_f64();
-            let received = self.resource.received_count();
-            let rate = if elapsed > 0.0 {
-                (received * SDU) as f64 / elapsed
-            } else {
-                0.0
-            };
-            self.resource.window.grow(rate as usize);
-
             return self.request_next();
         }
         TransferAction::None
@@ -2247,8 +2451,16 @@ impl InboundTransfer {
         let search_size = self.resource.window.window;
         let search_end = (search_start + search_size).min(self.resource.total_parts);
 
+        // The advertisement carried no hashmap, so no part can be named yet.
+        if self.resource.map_hashes.is_empty() {
+            hashmap_exhausted = HASHMAP_IS_EMPTY;
+        }
+
         let mut count = 0;
         for pn in search_start..search_end {
+            if hashmap_exhausted == HASHMAP_IS_EMPTY {
+                break;
+            }
             if self.resource.parts[pn].is_none() {
                 if pn < self.resource.map_hashes.len() {
                     requested_hashes.extend_from_slice(&self.resource.map_hashes[pn]);
@@ -2278,15 +2490,20 @@ impl InboundTransfer {
             }
             self.waiting_for_hmu = true;
         }
+        if hashmap_exhausted == HASHMAP_IS_EMPTY {
+            self.waiting_for_hmu = true;
+        }
 
         request_data.extend_from_slice(&self.resource.resource_hash);
         request_data.extend_from_slice(&requested_hashes);
 
         self.last_activity = Instant::now();
         self.req_sent = Some(self.last_activity);
+        self.req_sent_bytes = crate::resource_control::encrypted_len(request_data.len())
+            .map_or(0, |len| rns_wire::constants::HEADER_MINSIZE + len);
         self.req_resp = None;
         // Snapshot the byte counter so the next round's completion can
-        // compute the delta over this window. Python Resource.py:964.
+        // compute the delta over this window. Python Resource.py.
         self.rtt_rxd_bytes_at_part_req = self.rtt_rxd_bytes;
 
         TransferAction::SendRequest(request_data)
@@ -2305,11 +2522,14 @@ impl InboundTransfer {
     ///     (only when `waiting_for_hmu || outstanding_parts == 0`)
     ///   `extra_wait               = retries_used * PER_RETRY_DELAY`
     ///
-    /// The pre-RTT-sample branch (`req_data_rtt_rate == 0`) uses the
-    /// cold-start form `part_timeout_factor * (3*sdu / eifr) + grace`,
-    /// which lengthens the window on slow links where we haven't measured
-    /// a rate yet.
+    /// Before the first part of any request arrived (`req_resp_rtt_rate == 0`)
+    /// the cold-start form `part_timeout_factor * (3*sdu / eifr) + grace`
+    /// applies. When retries run out the receiver cancels with RCL.
     pub fn check_timeout(&mut self) -> TransferAction {
+        if self.resource.state == ResourceState::Failed {
+            // Owners that only send the cancel conclude on the next poll.
+            return TransferAction::Failed("resource transfer failed".to_string());
+        }
         if self.resource.state != ResourceState::Transferring {
             return TransferAction::None;
         }
@@ -2338,7 +2558,7 @@ impl InboundTransfer {
         };
         let expected_tof_remaining = (self.outstanding_parts as f64 * sdu_f * 8.0) / eifr;
 
-        let timeout = if self.req_data_rtt_rate > 0.0 {
+        let timeout = if self.req_resp_rtt_rate != 0.0 {
             self.part_timeout_factor * expected_tof_remaining
                 + expected_hmu_wait_remaining
                 + RETRY_GRACE_TIME
@@ -2357,8 +2577,8 @@ impl InboundTransfer {
                 self.waiting_for_hmu = false;
                 return self.request_next();
             } else {
-                self.resource.state = ResourceState::Failed;
-                return TransferAction::Failed("resource transfer timed out".to_string());
+                // Resource.cancel() on the receiver sends RCL (Resource.py).
+                return self.cancel();
             }
         }
 
@@ -2560,6 +2780,7 @@ mod tests {
             is_request: true,
             is_response: false,
             has_metadata: true,
+            app_flag: true,
         };
         let byte = flags.to_byte();
         let flags2 = ResourceFlags::from_byte(byte);
@@ -2569,6 +2790,8 @@ mod tests {
         assert_eq!(flags.is_request, flags2.is_request);
         assert_eq!(flags.is_response, flags2.is_response);
         assert_eq!(flags.has_metadata, flags2.has_metadata);
+        assert_eq!(flags.app_flag, flags2.app_flag);
+        assert_eq!(byte, 0x6b);
     }
 
     #[test]
@@ -2766,7 +2989,7 @@ mod tests {
         let mut ws = WindowState::new();
         let initial = ws.window;
 
-        ws.grow(RATE_FAST + 1);
+        ws.grow();
         assert_eq!(ws.window, initial + 1);
 
         ws.shrink();
@@ -2869,7 +3092,7 @@ mod tests {
         let mut ws = WindowState::new();
         let initial_window = ws.window;
 
-        ws.grow(RATE_FAST + 1);
+        ws.grow();
         assert_eq!(ws.window, initial_window + 1);
 
         let request_window = ws.window;
@@ -2883,36 +3106,34 @@ mod tests {
 
         for _ in 0..(WINDOW_FLEXIBILITY + 2) {
             ws.window_max = WINDOW_MAX_FAST;
-            ws.grow(RATE_FAST + 1);
+            ws.grow();
         }
 
         // Once the window outgrows its flexibility band, `window_min` slides up.
         assert!(ws.window_min > initial_min);
     }
 
-    // Regression: a very-slow demotion can clamp `window` below an already-raised `window_min`;
-    // the next promoted grow must not underflow `window - window_min` (Python's signed comparison
-    // is simply false there).
+    // A very-slow demotion lowers the ceiling but never clamps the current window,
+    // and fast rounds are only counted, never reset (Resource.py).
     #[test]
-    fn window_grow_survives_demote_then_promote() {
+    fn very_slow_demotion_keeps_window_and_counters_are_sticky() {
         let mut w = WindowState::new();
         for _ in 0..6 {
-            w.grow(1000);
+            w.grow();
         }
         assert_eq!((w.window, w.window_min, w.window_max), (10, 7, 10));
         for _ in 0..VERY_SLOW_RATE_THRESHOLD {
-            w.grow(RATE_VERY_SLOW - 1);
+            w.on_window_drained((RATE_VERY_SLOW - 1) as f64);
         }
-        assert_eq!(
-            (w.window, w.window_min, w.window_max),
-            (WINDOW_MAX_VERY_SLOW, 7, WINDOW_MAX_VERY_SLOW)
-        );
-        for _ in 0..FAST_RATE_THRESHOLD + 1 {
-            w.grow(RATE_FAST + 1);
+        assert_eq!((w.window, w.window_max), (10, WINDOW_MAX_VERY_SLOW));
+        w.on_window_drained(0.0);
+        assert_eq!(w.very_slow_rate_rounds, VERY_SLOW_RATE_THRESHOLD);
+        for _ in 0..FAST_RATE_THRESHOLD {
+            w.on_first_part((RATE_FAST + 1) as f64);
         }
         assert_eq!(w.window_max, WINDOW_MAX_FAST);
-        assert_eq!(w.window, 5);
-        assert_eq!(w.window_min, 7); // unchanged: window has not outgrown the band
+        w.on_window_drained(1000.0);
+        assert_eq!(w.fast_rate_rounds, FAST_RATE_THRESHOLD);
     }
 
     #[test]
@@ -3071,6 +3292,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_advertisement_timeout_delays_readvertisement() {
+        let mut transfer =
+            OutboundTransfer::new(b"request body".to_vec(), false, Duration::from_millis(1))
+                .unwrap();
+        transfer.advertisement_timeout = Some(Duration::from_secs(30));
+        transfer.tick();
+
+        transfer.started_at = ago_or_skip!(Duration::from_secs(20));
+        assert!(matches!(transfer.check_timeout(), TransferAction::None));
+        assert_eq!(transfer.retries, 0);
+
+        transfer.started_at = ago_or_skip!(Duration::from_secs(32));
+        assert!(matches!(
+            transfer.check_timeout(),
+            TransferAction::SendAdvertisement(_)
+        ));
+        assert_eq!(transfer.retries, 1);
+    }
+
+    #[test]
     fn test_outbound_advertisement_watchdog_fails_after_retry_limit() {
         let mut transfer = OutboundTransfer::new(
             b"failed advertisement".to_vec(),
@@ -3082,11 +3323,15 @@ mod tests {
         transfer.retries = MAX_ADV_RETRIES;
         transfer.started_at = ago_or_skip!(Duration::from_secs(60));
 
-        assert!(matches!(
+        assert_eq!(
             transfer.check_timeout(),
-            TransferAction::Failed(_)
-        ));
+            TransferAction::SendCancel(CancelType::Icl, transfer.resource.resource_hash)
+        );
         assert_eq!(transfer.resource.state, ResourceState::Failed);
+        assert_eq!(
+            transfer.check_timeout(),
+            TransferAction::Failed("resource advertisement timed out".to_string())
+        );
     }
 
     #[test]
@@ -3554,13 +3799,15 @@ mod tests {
         };
         assert!(!sender.handle_request(&request).is_empty());
         assert_eq!(sender.resource.state, ResourceState::Transferring);
-        let progress_at = sender.last_progress;
-        // Repeating a valid request can recover loss but is not new progress.
-        for _ in 0..20 {
-            sender.handle_request(&request);
-        }
-        assert_eq!(sender.last_progress, progress_at);
+        // Every part sent in answer to a request restarts the sender wait.
+        sender.last_progress = ago_or_skip!(Duration::from_secs(5));
+        sender.handle_request(&request);
+        assert!(sender.last_progress.elapsed() < Duration::from_secs(5));
         sender.last_progress = ago_or_skip!(sender.progress_timeout() + Duration::from_secs(1));
+        assert_eq!(
+            sender.tick(),
+            TransferAction::SendCancel(CancelType::Icl, sender.resource.resource_hash)
+        );
         assert_eq!(
             sender.tick(),
             TransferAction::Failed("resource part requests timed out".to_string())
@@ -3575,10 +3822,10 @@ mod tests {
             ));
         }
         receiver.last_activity = ago_or_skip!(Duration::from_secs(600));
-        assert!(matches!(
+        assert_eq!(
             receiver.check_timeout(),
-            TransferAction::Failed(_)
-        ));
+            TransferAction::SendCancel(CancelType::Rcl, receiver.resource.resource_hash)
+        );
         assert_eq!(
             receiver.receive_part(sender.resource.parts[0].clone()),
             TransferAction::None
@@ -3592,9 +3839,24 @@ mod tests {
         let (received, proof) = receiver.complete(None).unwrap();
         assert_eq!(received, data);
         assert_eq!(sender.resource.state, ResourceState::AwaitingProof);
-        // Receiver has delivered, but its proof is lost. Sender must release
-        // ownership as failed, never infer success from all parts being sent.
-        sender.last_progress = ago_or_skip!(sender.progress_timeout() + Duration::from_secs(1));
+        // Receiver has delivered, but its proof is lost. The sender queries
+        // the proof cache three times, then fails; it never infers success.
+        let mut expected_query = sender.resource.resource_hash.to_vec();
+        expected_query.extend_from_slice(&sender.resource.expected_proof);
+        for _ in 0..PROOF_CACHE_QUERIES {
+            sender.last_part_sent =
+                Some(ago_or_skip!(sender.proof_wait() + Duration::from_secs(1)));
+            assert_eq!(
+                sender.tick(),
+                TransferAction::QueryProofCache(expected_query.clone())
+            );
+            assert_eq!(sender.tick(), TransferAction::None);
+        }
+        sender.last_part_sent = Some(ago_or_skip!(sender.proof_wait() + Duration::from_secs(1)));
+        assert_eq!(
+            sender.tick(),
+            TransferAction::SendCancel(CancelType::Icl, sender.resource.resource_hash)
+        );
         assert_eq!(
             sender.tick(),
             TransferAction::Failed("resource proof timed out".to_string())
@@ -3609,16 +3871,16 @@ mod tests {
 
     #[test]
     fn resource_loss_slow_window_progress_can_exceed_three_minutes() {
-        let (_, mut sender, mut receiver) = loss_test_pair(100_000, Duration::from_secs(30));
+        let (_, mut sender, mut receiver) = loss_test_pair(100_000, Duration::from_millis(500));
         let TransferAction::SendRequest(request) = receiver.request_next() else {
             panic!()
         };
+        // The sender RTT is the advertisement-to-first-request time, set once
+        // (Resource.py).
+        sender.started_at = ago_or_skip!(Duration::from_secs(30));
         sender.handle_request(&request);
-        assert_eq!(
-            sender.rtt,
-            Duration::from_secs(30),
-            "do not replace the slow RTT with local scheduling time"
-        );
+        assert!(sender.rtt >= Duration::from_secs(30));
+        let sampled = sender.rtt;
         assert!(sender.progress_timeout() > Duration::from_secs(180));
         sender.last_progress = ago_or_skip!(Duration::from_secs(180));
         assert_eq!(sender.check_timeout(), TransferAction::None);
@@ -3629,12 +3891,13 @@ mod tests {
         next.extend_from_slice(&sender.resource.map_hashes[4]);
         sender.started_at = ago_or_skip!(Duration::from_secs(3600));
         sender.handle_request(&next);
+        assert_eq!(sender.rtt, sampled);
         assert!(sender.last_progress.elapsed() < Duration::from_secs(1));
         assert_eq!(sender.check_timeout(), TransferAction::None);
     }
 
     #[test]
-    fn resource_loss_invalid_or_duplicate_input_does_not_rearm_liveness() {
+    fn resource_loss_invalid_request_is_ignored_and_any_part_rearms_receiver() {
         let (_, mut sender, mut receiver) = loss_test_pair(8192, Duration::from_secs(2));
         let TransferAction::SendRequest(mut request) = receiver.request_next() else {
             panic!()
@@ -3647,12 +3910,14 @@ mod tests {
         assert!(sender.handle_request(&request).is_empty());
         assert_eq!(sender.resource.state, ResourceState::Advertised);
         receiver.receive_part(sender.resource.parts[0].clone());
-        let progress_at = receiver.last_activity;
+        // Resource.receive_part refreshes activity and retries for every part,
+        // duplicates included (Resource.py).
         receiver.retries_left = 3;
         receiver.receive_part(sender.resource.parts[0].clone());
+        assert_eq!(receiver.retries_left, MAX_RETRIES);
+        receiver.retries_left = 3;
         receiver.receive_part(vec![0; 5]);
-        assert_eq!(receiver.last_activity, progress_at);
-        assert_eq!(receiver.retries_left, 3);
+        assert_eq!(receiver.retries_left, MAX_RETRIES);
         sender.handle_cancel();
         let mut proof = sender.resource.resource_hash.to_vec();
         proof.extend_from_slice(&sender.resource.expected_proof);
@@ -3668,8 +3933,8 @@ mod tests {
             panic!()
         };
         sender.handle_request(&request);
-        assert_eq!(sender.progress_timeout(), Duration::MAX);
-        assert_eq!(sender.timeout_window().unwrap().1, Duration::MAX);
+        // The first request replaces the Link RTT with the advertisement-to-request time.
+        assert!(sender.rtt < Duration::from_secs(60));
         assert_eq!(sender.check_timeout(), TransferAction::None);
         assert_eq!(sender.tick(), TransferAction::None);
     }
@@ -3953,7 +4218,8 @@ mod tests {
                 .is_some_and(|wire| wire.ends_with(&metadata))
         );
         assert_eq!(first.metadata_size, metadata.len() + 3);
-        assert!(!second.flags.has_metadata);
+        assert!(second.flags.has_metadata);
+        assert!(second.metadata.is_none());
         assert_eq!(first.request_id, Some(request_id.clone()));
         assert_eq!(second.request_id, Some(request_id));
         assert!(first.flags.is_response);
@@ -3966,9 +4232,11 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_segment_outbound_too_large() {
-        let data = vec![0; MAX_RESOURCE_SIZE + 1];
-        assert!(MultiSegmentOutbound::new(data, false).is_err());
+    fn test_split_plan_has_no_segment_limit() {
+        let data = vec![0; MAX_EFFICIENT_SIZE * MAX_SEGMENTS + 1];
+        let plan = LazyMultiSegmentOutbound::new(data, false).unwrap();
+        assert_eq!(plan.total_segments, MAX_SEGMENTS + 1);
+        assert_eq!(plan.remaining_segments(), MAX_SEGMENTS + 1);
     }
 
     #[test]
@@ -4352,6 +4620,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(multi_out.total_segments, 2);
@@ -4367,20 +4636,24 @@ mod tests {
             multi_out.segments[0].metadata_size + multi_out.segments[0].data.len()
                 <= MAX_EFFICIENT_SIZE
         );
-        assert!(!multi_out.segments[1].flags.has_metadata);
+        assert!(multi_out.segments[1].flags.has_metadata);
+        assert!(multi_out.segments[1].metadata.is_none());
 
         let total_segments = multi_out.total_segments;
         let original_hash = multi_out.original_hash;
         let mut multi_in = MultiSegmentInbound::new(total_segments, original_hash);
 
         for mut segment in multi_out.segments {
+            // Receivers strip metadata from segment 1 only (Resource.py).
+            let mut flags = segment.flags;
+            flags.has_metadata &= segment.segment_index == 1;
             let mut inbound = InboundTransfer::from_advertisement(
                 segment.num_parts(),
                 segment.total_size,
                 segment.data.len(),
                 segment.random_hash,
                 segment.resource_hash,
-                segment.flags,
+                flags,
                 segment.map_hashes.clone(),
                 Duration::from_millis(500),
             )
@@ -4845,9 +5118,12 @@ mod tests {
         inbound.retries_left = 0;
         inbound.last_activity = ago_or_skip!(Duration::from_secs(60));
 
-        let action = inbound.check_timeout();
-        assert!(matches!(action, TransferAction::Failed(_)));
+        assert_eq!(
+            inbound.check_timeout(),
+            TransferAction::SendCancel(CancelType::Rcl, outbound.resource_hash)
+        );
         assert_eq!(inbound.resource.state, ResourceState::Failed);
+        assert!(matches!(inbound.check_timeout(), TransferAction::Failed(_)));
     }
 
     #[test]
@@ -5250,8 +5526,8 @@ mod tests {
             "measured rate should win: expected 4000.0 bits/sec, got {}",
             eifr
         );
-        // Non-zero sample must warm previous_eifr.
-        assert_eq!(inbound.previous_eifr, Some(4_000.0));
+        // previous_eifr is only seeded from the Link, never rewritten here.
+        assert_eq!(inbound.previous_eifr, Some(1_000.0));
     }
 
     #[test]
