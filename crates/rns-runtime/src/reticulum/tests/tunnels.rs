@@ -1,7 +1,7 @@
 //! Runtime wiring for tunnel synthesis, server interface ids and accepted
 //! clients' routing state, observed from the wire and the public handle.
 use super::*;
-use rns_transport::messages::InterfaceStatRpcEntry;
+use rns_transport::messages::{DetachReason, InterfaceStatRpcEntry};
 use rns_transport::path_table::{PathEntry, PathTable};
 use rns_transport::tunnel::TunnelSynthesisData;
 use rns_wire::context::PacketContext;
@@ -855,22 +855,26 @@ fn synthesis_in(frame: &[u8]) -> Option<TunnelSynthesisData> {
         && header.flags.destination_type == DestinationType::Plain
         && header.flags.packet_type == PacketType::Data
         && header.hops == 0
-        && header.context == PacketContext::None
-        && frame.len() == offset + 176;
+        && header.context == PacketContext::None;
     shape
         .then(|| TunnelSynthesisData::unpack(&frame[offset..]))
         .flatten()
 }
 
+/// Python 1.6.1 signs the extension too, and a Rust node sends it always.
 fn assert_signed(synthesis: &TunnelSynthesisData) {
     let signer = Identity::from_public_key(&synthesis.public_key).unwrap();
     let mut signed = synthesis.public_key.to_vec();
     signed.extend_from_slice(&synthesis.interface_hash);
     signed.extend_from_slice(&synthesis.random_hash);
+    signed.extend_from_slice(&synthesis.ext);
     assert!(
         signer.verify(&signed, &synthesis.signature),
         "the synthesis verifies under its own Ed25519 key"
     );
+    let ext = rns_transport::tunnel::RemoteTransportInfo::decode(&synthesis.ext)
+        .expect("an extended synthesis");
+    assert_eq!(ext.implementation, "rsRNS");
 }
 
 /// Python `Interface.get_hash()`: the full hash of `str(interface)`.
@@ -1177,6 +1181,7 @@ async fn a_rust_hub_restores_a_reconnecting_rust_clients_paths() {
             .is_some(),
         "the client connects"
     );
+    let _stamps = crate::destination_stamper::test_settings::unstamped().await;
     let destination = client
         .register_destination(
             Identity::new(),
@@ -1204,6 +1209,328 @@ async fn a_rust_hub_restores_a_reconnecting_rust_clients_paths() {
     assert!(
         path_state_within(&hub, dest, true, Duration::from_secs(20)).await,
         "the client's reconnect synthesis restores its path without a new announce"
+    );
+
+    client.shutdown_and_wait().await;
+    hub.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(client_dir);
+    let _ = std::fs::remove_dir_all(hub_dir);
+}
+
+fn hub_answer(identity: &Identity) -> Vec<u8> {
+    rns_transport::tunnel::build_tunnel_synthesis_packet_with_ext(
+        identity,
+        python_interface_hash("TCPInterface[Client on Hub/127.0.0.1:4242]"),
+        &rns_transport::tunnel::TunnelExt::local(true, 23.5, 15.8),
+    )
+    .unwrap()
+}
+
+fn tcp_client_config(port: u16) -> String {
+    format!(
+        "[reticulum]\n  share_instance = No\n\n[interfaces]\n  [[Uplink]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 127.0.0.1\n    target_port = {port}\n"
+    )
+}
+
+/// A Rust client learns its hub from the hub's answer, and its own synthesis
+/// names the tunnel (Transport.py:3205, :3290-3292).
+#[tokio::test]
+async fn a_tcp_client_records_the_hub_that_answers_its_synthesis() {
+    let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hub.local_addr().unwrap().port();
+    let dir = config_dir("tcp-answer", &tcp_client_config(port));
+    let handle = start(&dir).await;
+
+    let mut connection = Frames::accept(&hub, false).await;
+    let opening = connection
+        .next(Duration::from_secs(5))
+        .await
+        .and_then(|frame| synthesis_in(&frame))
+        .expect("the client synthesizes");
+    let hub_identity = Identity::new();
+    connection
+        .reader
+        .get_mut()
+        .write_all(&rns_interface::hdlc::frame(&hub_answer(&hub_identity)))
+        .await
+        .unwrap();
+    let entry = wait_for_interface(&handle, |entry| {
+        entry.name == "Uplink" && entry.remote_transport_id == Some(hub_identity.hash)
+    })
+    .await
+    .expect("the client records its hub");
+    assert_eq!(entry.tunnel_id, Some(opening.tunnel_id()));
+    assert_eq!(
+        entry.remote_transport.map(|remote| remote.implementation),
+        Some("rsRNS".to_string())
+    );
+
+    handle.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A tunnel synthesis whose signature fails.
+fn bad_synthesis() -> Vec<u8> {
+    let mut synthesis = hub_answer(&Identity::new());
+    synthesis[rns_wire::constants::HEADER_MINSIZE + 120] ^= 0x01;
+    synthesis
+}
+
+async fn next_detach(
+    detaches: &mut tokio::sync::broadcast::Receiver<InterfaceDetach>,
+) -> InterfaceDetach {
+    tokio::time::timeout(Duration::from_secs(10), detaches.recv())
+        .await
+        .expect("the detach is published")
+        .unwrap()
+}
+
+/// An answer with a bad signature tears the client down for good, with
+/// interface management off and nobody subscribed to detaches
+/// (Transport.py:3245-3248, Reticulum.py:976-1015).
+#[tokio::test]
+async fn a_client_answered_with_a_bad_signature_is_torn_down() {
+    let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hub.local_addr().unwrap().port();
+    let dir = config_dir(
+        "tcp-bad-answer",
+        &tcp_client_config(port).replace(
+            "share_instance = No\n",
+            "share_instance = No\n  enable_interface_management = No\n",
+        ),
+    );
+    let handle = start(&dir).await;
+    assert!(!handle.config.enable_interface_management);
+
+    let mut connection = Frames::accept(&hub, false).await;
+    assert!(
+        connection
+            .next(Duration::from_secs(5))
+            .await
+            .is_some_and(|frame| synthesis_in(&frame).is_some())
+    );
+    connection
+        .reader
+        .get_mut()
+        .write_all(&rns_interface::hdlc::frame(&bad_synthesis()))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while interfaces(&handle)
+        .await
+        .iter()
+        .any(|entry| entry.name == "Uplink")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the client is detached"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(rns_interface::tcp::RECONNECT_WAIT + 2),
+            hub.accept()
+        )
+        .await
+        .is_err(),
+        "a detached client does not reconnect"
+    );
+
+    handle.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The hub answers badly as the client connects, while the runtime starts:
+/// that detach, made before anyone subscribes, reaches the first subscriber,
+/// and a later one hears only what follows.
+#[tokio::test]
+async fn a_start_up_detach_reaches_the_first_subscriber() {
+    let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hub.local_addr().unwrap().port();
+    let torn_down = tokio::spawn(async move {
+        let (mut stream, _) = hub.accept().await.unwrap();
+        stream
+            .write_all(&rns_interface::hdlc::frame(&bad_synthesis()))
+            .await
+            .unwrap();
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    });
+    let dir = config_dir("detach-start-up", &tcp_client_config(port));
+    let handle = start(&dir).await;
+    tokio::time::timeout(Duration::from_secs(10), torn_down)
+        .await
+        .expect("the runtime detaches the client before anyone subscribes")
+        .unwrap();
+
+    let detach = next_detach(&mut handle.subscribe_interface_detaches()).await;
+    assert_eq!(
+        (detach.name.as_str(), detach.parent_id, detach.reason),
+        ("Uplink", None, DetachReason::InvalidSynthesis)
+    );
+    assert!(
+        interfaces(&handle)
+            .await
+            .iter()
+            .all(|entry| entry.id != detach.interface_id)
+    );
+    assert!(matches!(
+        handle.subscribe_interface_detaches().try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    handle.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_later_detach_reaches_every_subscriber() {
+    let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hub.local_addr().unwrap().port();
+    let dir = config_dir("detach-later", &tcp_client_config(port));
+    let handle = start(&dir).await;
+    let mut subscribers = [
+        handle.subscribe_interface_detaches(),
+        handle.subscribe_interface_detaches(),
+    ];
+
+    let mut connection = Frames::accept(&hub, false).await;
+    assert!(
+        connection
+            .next(Duration::from_secs(5))
+            .await
+            .is_some_and(|frame| synthesis_in(&frame).is_some())
+    );
+    let uplink = wait_for_interface(&handle, |entry| entry.name == "Uplink")
+        .await
+        .unwrap();
+    connection
+        .reader
+        .get_mut()
+        .write_all(&rns_interface::hdlc::frame(&bad_synthesis()))
+        .await
+        .unwrap();
+    for subscriber in &mut subscribers {
+        assert_eq!(
+            next_detach(subscriber).await,
+            InterfaceDetach {
+                name: "Uplink".to_string(),
+                interface_id: uplink.id,
+                parent_id: None,
+                reason: DetachReason::InvalidSynthesis,
+            }
+        );
+    }
+
+    handle.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A server's accepted client that fails verification goes on its own, and
+/// the detach names the server it came from.
+#[tokio::test]
+async fn a_detached_accepted_client_names_its_server() {
+    let port = unused_port().await;
+    let dir = config_dir(
+        "detach-accepted",
+        &format!(
+            "[reticulum]\n  share_instance = No\n  enable_transport = Yes\n\n[interfaces]\n  [[Hub]]\n    type = TCPServerInterface\n    enabled = yes\n    listen_ip = 127.0.0.1\n    listen_port = {port}\n"
+        ),
+    );
+    let handle = start(&dir).await;
+    let mut detaches = handle.subscribe_interface_detaches();
+    let server = wait_for_interface(&handle, |entry| entry.name == "Hub")
+        .await
+        .unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let accepted = wait_for_interface(&handle, |entry| entry.parent_id == Some(server.id))
+        .await
+        .expect("the client registers");
+    client
+        .write_all(&rns_interface::hdlc::frame(&bad_synthesis()))
+        .await
+        .unwrap();
+
+    let detach = next_detach(&mut detaches).await;
+    assert_eq!(
+        (detach.interface_id, detach.parent_id, detach.reason),
+        (accepted.id, Some(server.id), DetachReason::InvalidSynthesis)
+    );
+    assert_eq!(detach.name, "Client on Hub");
+    assert!(
+        interfaces(&handle)
+            .await
+            .iter()
+            .any(|entry| entry.id == server.id),
+        "the server stays"
+    );
+
+    handle.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Python 1.6.1 `_detach_interface`: text that names no interface but spells a
+/// tunnel id in hex, as `bytes.fromhex` reads it, detaches the interface whose
+/// `tunnel_id or local_tunnel_id` it is (Reticulum.py:976-1015).
+#[tokio::test]
+async fn detach_by_tunnel_id_finds_either_end_of_the_tunnel() {
+    let hub_port = unused_port().await;
+    let hub_dir = config_dir(
+        "detach-hub",
+        &format!(
+            "[reticulum]\n  share_instance = No\n  enable_transport = Yes\n\n[interfaces]\n  [[Hub]]\n    type = TCPServerInterface\n    enabled = yes\n    listen_ip = 127.0.0.1\n    listen_port = {hub_port}\n"
+        ),
+    );
+    let hub = start(&hub_dir).await;
+    let client_dir = config_dir("detach-client", &tcp_client_config(hub_port));
+    let client = start(&client_dir).await;
+    let accepted = wait_for_interface(&hub, |entry| {
+        entry.parent_id.is_some() && entry.tunnel_id.is_some()
+    })
+    .await
+    .expect("the hub takes the client's synthesis");
+    let uplink = wait_for_interface(&client, |entry| {
+        entry.name == "Uplink" && entry.tunnel_id.is_some()
+    })
+    .await
+    .expect("the client names its tunnel");
+    assert_eq!(accepted.tunnel_id, uplink.tunnel_id);
+    let tunnel = hex::encode(accepted.tunnel_id.unwrap());
+
+    assert_eq!(hub.detach_interface("not hex").await.unwrap(), None);
+    assert_eq!(hub.detach_interface(&"00".repeat(32)).await.unwrap(), None);
+    let spaced: Vec<String> = tunnel
+        .to_uppercase()
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| String::from_utf8(pair.to_vec()).unwrap())
+        .collect();
+    assert_eq!(
+        hub.detach_interface(&spaced.join(" ")).await.unwrap(),
+        Some(true)
+    );
+    assert!(
+        interfaces(&hub)
+            .await
+            .iter()
+            .all(|entry| entry.id != accepted.id),
+        "the accepted client is gone"
+    );
+    assert!(
+        interfaces(&hub)
+            .await
+            .iter()
+            .any(|entry| entry.name == "Hub"),
+        "its listener stays"
+    );
+    assert_eq!(client.detach_interface(&tunnel).await.unwrap(), Some(true));
+    assert!(
+        interfaces(&client)
+            .await
+            .iter()
+            .all(|entry| entry.name != "Uplink"),
+        "the client's own end goes by its local tunnel id"
     );
 
     client.shutdown_and_wait().await;

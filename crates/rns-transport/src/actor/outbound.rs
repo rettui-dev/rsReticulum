@@ -674,7 +674,6 @@ impl TransportActor {
                 data.get(PR_LENGTH..).and_then(|ext| ext.try_into().ok());
             (Some(id), &data[32..48], ext)
         };
-        let tag_bytes = Some(tag);
 
         let now = now_f64();
         let mut unique_tag = [0u8; 32];
@@ -714,19 +713,25 @@ impl TransportActor {
                 }
             }
         }
-        // Python counts a path request once its tag and stamp pass these gates
-        // (Transport.py).
+        // Python counts a path request once its tag and stamp pass these gates,
+        // then classifies it against the updated burst state (Transport.py).
+        self.set_inbound_verdict(super::inbound::InboundVerdict::Batched);
         self.record_interface_event(interface_id, InterfaceEvent::ReceivedPathRequest, raw_len);
         self.count_transport_event(InterfaceEvent::ReceivedPathRequest);
+        let ingress_limited = self
+            .interfaces
+            .get_mut(&interface_id)
+            .is_some_and(|iface| iface.ingress.should_ingress_limit_pr());
 
         // Transport.py: a request for a destination already
         // in flight joins the waiting requesters instead of being processed.
-        if self.inflight_path_requests.contains_key(&requested_dest) {
+        // A local client's request for a live path is answered from the table.
+        let answer_from_table =
+            is_from_local_client && self.path_table.get_live(&requested_dest).is_some();
+        if !answer_from_table && self.inflight_path_requests.contains_key(&requested_dest) {
             // A leaf answers batched requesters only for its local clients;
             // upstream would also emit PATH_RESPONSEs naming the leaf as relay.
-            if (self.is_transport_enabled || is_from_local_client)
-                && !self.processing_ingress_limited
-            {
+            if (self.is_transport_enabled || is_from_local_client) && !ingress_limited {
                 pathing!(
                     dest = %hex::encode(requested_dest),
                     interface_id,
@@ -736,7 +741,54 @@ impl TransportActor {
             }
             return;
         }
+        self.set_inbound_verdict(super::inbound::InboundVerdict::Accepted);
         self.inflight_path_requests.insert(requested_dest, now);
+
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes.copy_from_slice(tag);
+        let request = crate::inbound_queues::PendingPathRequest {
+            interface_id,
+            destination: requested_dest,
+            requestor: requestor_transport_id,
+            tag: tag_bytes,
+            ext,
+        };
+        if ingress_limited {
+            // Transport.py: answered after every other class, still in flight.
+            if !self.inbound_rx.push_ingress_limited(
+                &self.inbound_queues,
+                crate::inbound_queues::Queued::PathRequest(Box::new(request)),
+            ) {
+                self.release_path_request_gate(&requested_dest);
+            }
+            return;
+        }
+        self.path_request(request, false);
+    }
+
+    /// Python `Transport.path_request` for a request past the inbound gates.
+    pub(super) fn path_request(
+        &mut self,
+        request: crate::inbound_queues::PendingPathRequest,
+        ingress_limited: bool,
+    ) {
+        let crate::inbound_queues::PendingPathRequest {
+            interface_id,
+            destination: requested_dest,
+            requestor: requestor_transport_id,
+            tag,
+            ext,
+        } = request;
+        let tag = &tag[..];
+        let tag_bytes = Some(tag);
+        let now = now_f64();
+        let is_from_local_client = self.is_local_client_interface(interface_id);
+        // Transport.py consults the limiter for every request it processes.
+        let should_ingress_limit = ingress_limited
+            || self
+                .interfaces
+                .get_mut(&interface_id)
+                .is_some_and(|iface| iface.ingress.should_ingress_limit_pr());
 
         if self.local_destinations.contains(&requested_dest) {
             pathing!(
@@ -787,81 +839,103 @@ impl TransportActor {
                 .is_some_and(|iface| iface.mode == InterfaceMode::Roaming)
                 && path.interface_id == interface_id;
 
-            if requestor_is_next_hop || same_roaming_interface {
-                // Transport.py: answered, even when declined.
-                self.inflight_path_requests.remove(&requested_dest);
-            }
-            if requestor_is_next_hop {
+            // Transport.py: a known path answers the request even when the
+            // reply is declined or its announce cannot be read.
+            let Some(raw) = path
+                .packet_hash
+                .and_then(|hash| self.cached_announce_raw(&hash))
+            else {
                 pathing!(
                     dest = %hex::encode(requested_dest),
-                    "not answering path request — requester is our next hop"
+                    "ignoring path request — cached announce for the known path is unavailable"
                 );
+                self.inflight_path_requests.remove(&requested_dest);
                 return;
-            }
+            };
             if same_roaming_interface {
                 pathing!(
                     dest = %hex::encode(requested_dest),
                     "not answering path request on roaming interface learned from same interface"
                 );
-                return;
-            }
-
-            let cached_raw: Option<(u8, Vec<u8>)> = path
-                .packet_hash
-                .and_then(|hash| self.cached_announce_raw(&hash))
-                .map(|raw| (path.hops, raw));
-            if let Some((hops, raw)) = cached_raw {
-                // Python 1.3.8 Transport.py: unparseable cached announce
-                // aborts the answer entirely (no fall-through to discovery).
-                let Some(response) =
-                    self.path_response_from_cached_announce(&raw, requested_dest, hops)
-                else {
-                    return;
-                };
-                pathing!(
-                    dest = %hex::encode(requested_dest),
-                    hops,
-                    "answering path request — path is known, queueing path response"
-                );
-                let now = now_f64();
-                let path_on_local_client = self.is_local_client_interface(path.interface_id);
-                let response_delay = if is_from_local_client || path_on_local_client {
-                    0.0
-                } else {
-                    let roaming_extra = if self
-                        .interfaces
-                        .get(&interface_id)
-                        .is_some_and(|iface| iface.mode == InterfaceMode::Roaming)
-                    {
-                        PATH_REQUEST_RG
-                    } else {
-                        0.0
-                    };
-                    PATH_REQUEST_GRACE + roaming_extra
-                };
-                if let Some(held_entry) = self.announce_table.remove(&requested_dest) {
-                    self.held_announces.insert(requested_dest, held_entry);
-                }
-                self.announce_table.insert(
-                    requested_dest,
-                    crate::announce::AnnounceEntry {
-                        timestamp: now,
-                        retransmit_timeout: now + response_delay,
-                        retries: 0,
-                        hops,
-                        packet_raw: response,
-                        local_rebroadcasts: 0,
-                        block_rebroadcast: true,
-                        attached_interface: Some(interface_id),
-                        source_interface: None,
-                    },
-                );
-                if !self.shared_instance_client_mode {
-                    self.use_destination(&requested_dest);
-                }
                 self.inflight_path_requests.remove(&requested_dest);
                 return;
             }
+            // Transport.py returns here before the pop; this is a miss like any other.
+            let Some(response) =
+                self.path_response_from_cached_announce(&raw, requested_dest, path.hops)
+            else {
+                self.inflight_path_requests.remove(&requested_dest);
+                return;
+            };
+            if requestor_is_next_hop {
+                pathing!(
+                    dest = %hex::encode(requested_dest),
+                    "not answering path request — requester is our next hop"
+                );
+                self.inflight_path_requests.remove(&requested_dest);
+                return;
+            }
+            let hops = path.hops;
+            pathing!(
+                dest = %hex::encode(requested_dest),
+                hops,
+                "answering path request — path is known, queueing path response"
+            );
+            let path_on_local_client = self.is_local_client_interface(path.interface_id);
+            let response_delay = if is_from_local_client || path_on_local_client {
+                0.0
+            } else {
+                let roaming_extra = if self
+                    .interfaces
+                    .get(&interface_id)
+                    .is_some_and(|iface| iface.mode == InterfaceMode::Roaming)
+                {
+                    PATH_REQUEST_RG
+                } else {
+                    0.0
+                };
+                PATH_REQUEST_GRACE + roaming_extra
+            };
+            // A repeat request keeps the time of an answer already queued to the
+            // same interface; Transport.py restarts the grace, so a requester
+            // repeating faster than grace plus the announce check is never answered.
+            let queued = self.announce_table.get(&requested_dest).filter(|entry| {
+                entry.block_rebroadcast && entry.attached_interface == Some(interface_id)
+            });
+            let (timestamp, retransmit_timeout) = match queued {
+                Some(entry) => (
+                    entry.timestamp,
+                    entry.retransmit_timeout.min(now + response_delay),
+                ),
+                None => {
+                    if let Some(held_entry) = self.announce_table.remove(&requested_dest) {
+                        self.held_announces.insert(requested_dest, held_entry);
+                    }
+                    (now, now + response_delay)
+                }
+            };
+            self.announce_table.insert(
+                requested_dest,
+                crate::announce::AnnounceEntry {
+                    timestamp,
+                    retransmit_timeout,
+                    // Transport.py: lets an overheard answer cancel this one.
+                    retries: PATHFINDER_R,
+                    hops,
+                    packet_raw: response,
+                    local_rebroadcasts: 0,
+                    block_rebroadcast: true,
+                    attached_interface: Some(interface_id),
+                    source_interface: None,
+                    packet_hash: path.packet_hash.unwrap_or_default(),
+                    dedup_interfaces: Vec::new(),
+                },
+            );
+            if !self.shared_instance_client_mode {
+                self.use_destination(&requested_dest);
+            }
+            self.inflight_path_requests.remove(&requested_dest);
+            return;
         }
 
         // Python 1.3.8 Transport.py: recursive_prs forces discovery
@@ -886,17 +960,13 @@ impl TransportActor {
                 None,
             );
         } else if self.is_transport_enabled && should_search_unknown {
-            let ingress_limited = self.processing_ingress_limited
-                || self
-                    .interfaces
-                    .get_mut(&interface_id)
-                    .is_some_and(|iface| iface.ingress.should_ingress_limit_pr());
-            if ingress_limited {
+            if should_ingress_limit {
                 pathing!(
                     dest = %hex::encode(requested_dest),
                     interface_id,
                     "not forwarding recursive path request — ingress PR burst active"
                 );
+                self.release_path_request_gate(&requested_dest);
                 return;
             }
 
@@ -907,6 +977,7 @@ impl TransportActor {
                     dest = %hex::encode(requested_dest),
                     "reached rebroadcast decision for unstamped path request under stamp enforcement"
                 );
+                self.release_path_request_gate(&requested_dest);
                 return;
             }
             if self.begin_or_join_recursive_discovery(requested_dest, interface_id, now) {
@@ -919,6 +990,8 @@ impl TransportActor {
                     true,
                     search.flatten(),
                 );
+            } else {
+                self.release_path_request_gate(&requested_dest);
             }
         } else if self.has_local_client_interfaces() {
             pathing!(
@@ -941,6 +1014,7 @@ impl TransportActor {
                 interface_id,
                 "ignoring unknown path request on non-discovery interface"
             );
+            self.release_path_request_gate(&requested_dest);
         }
     }
 
@@ -1336,14 +1410,14 @@ mod cache_miss_tests {
     use crate::messages::InterfaceEntry;
     use crate::path_table::PathEntry;
 
+    /// Transport.py answers a known path whose announce cannot be read by
+    /// ignoring the request: no discovery, and nothing left in flight.
     #[test]
-    fn live_path_without_cached_announce_uses_normal_discovery_gates() {
-        // A Boundary requester searches only Boundary and Gateway interfaces
-        // (Transport.py), so the Full route gets no request.
-        for (mode, discovers, sent) in [
-            (InterfaceMode::Gateway, true, true),
-            (InterfaceMode::Boundary, true, false),
-            (InterfaceMode::Full, false, false),
+    fn live_path_without_cached_announce_is_ignored() {
+        for mode in [
+            InterfaceMode::Gateway,
+            InterfaceMode::Boundary,
+            InterfaceMode::Full,
         ] {
             let (mut actor, _actor_tx) = TransportActor::new();
             actor.is_transport_enabled = true;
@@ -1383,11 +1457,9 @@ mod cache_miss_tests {
             let mut request = requested.to_vec();
             request.extend_from_slice(&[0x55; 16]);
             actor.handle_inbound_path_request(&request, 1);
-            assert_eq!(egress_rx.try_recv().is_ok(), sent);
-            assert_eq!(
-                actor.discovery_path_requests.contains_key(&requested),
-                discovers
-            );
+            assert!(egress_rx.try_recv().is_err(), "{mode:?}");
+            assert!(!actor.discovery_path_requests.contains_key(&requested));
+            assert!(!actor.inflight_path_requests.contains_key(&requested));
             assert!(actor.announce_table.is_empty());
         }
     }
@@ -1505,6 +1577,7 @@ mod path_request_stamp_tests {
     #[test]
     fn without_enforcement_unstamped_requests_are_counted_and_relayed_as_received() {
         let (mut actor, _a, mut b) = actor_with_two_interfaces(true);
+        actor.stamp_policy.stamp_prs = false;
         let data = hex::decode(STAMPED_TAG_1).unwrap()[..PR_LENGTH].to_vec();
         actor.handle_inbound_path_request(&data, 1);
         assert_eq!(received(&actor, 1), 1);
@@ -1512,9 +1585,8 @@ mod path_request_stamp_tests {
     }
 
     #[test]
-    fn a_stamping_transport_relays_unstamped_requests_with_the_lenient_marker() {
+    fn a_default_transport_relays_unstamped_requests_with_the_lenient_marker() {
         let (mut actor, _a, mut b) = actor_with_two_interfaces(true);
-        actor.stamp_policy.stamp_prs = true;
         let data = hex::decode(STAMPED_TAG_1).unwrap()[..PR_LENGTH].to_vec();
         actor.handle_inbound_path_request(&data, 1);
         let relayed = payload(&b.try_recv().expect("relayed without waiting for a stamp"));
@@ -1527,6 +1599,7 @@ mod path_request_stamp_tests {
     #[test]
     fn unstamped_emission_carries_the_transport_id_on_a_leaf() {
         let (mut actor, mut a, _b) = actor_with_two_interfaces(false);
+        actor.stamp_policy.stamp_prs = false;
         actor.on_path_request([0x77; 16]);
         let sent = payload(&a.try_recv().expect("sent"));
         assert_eq!(sent.len(), PR_LENGTH);
@@ -1534,9 +1607,8 @@ mod path_request_stamp_tests {
     }
 
     #[test]
-    fn stamped_emission_waits_for_the_stamper_then_uses_the_cached_stamp() {
+    fn default_emission_waits_for_the_stamper_then_uses_the_cached_stamp() {
         let (mut actor, mut a, _b) = actor_with_two_interfaces(false);
-        actor.stamp_policy.stamp_prs = true;
         actor.stamp_policy.pr_value = 4.0;
         let dest = [0x77; 16];
         let tag = [0x55; 16];

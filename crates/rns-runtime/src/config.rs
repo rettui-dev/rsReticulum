@@ -94,14 +94,13 @@ impl ConfigSection {
             .find(|key| self.has(key) && self.get_bool(key).is_none())
     }
 
+    /// Parses like Python `int()`, which ConfigObj `as_int` uses.
     pub fn get_int(&self, key: &str) -> Option<i64> {
-        let v = self.get(key)?;
-        v.parse().ok()
+        python_number_text(self.get(key)?)?.parse().ok()
     }
 
     pub fn get_uint(&self, key: &str) -> Option<u64> {
-        let v = self.get(key)?;
-        v.parse().ok()
+        python_number_text(self.get(key)?)?.parse().ok()
     }
 
     /// Parses like Python `float()`, which ConfigObj `as_float` uses.
@@ -595,9 +594,15 @@ fn strip_comment(line: &str) -> &str {
 
 /// Python `float()` also accepts single underscores between digits (PEP 515).
 fn parse_python_float(s: &str) -> Option<f64> {
+    python_number_text(s)?.parse().ok()
+}
+
+/// Number text as Python's `int()` and `float()` read it: surrounding
+/// whitespace dropped, and `_` allowed only between two digits.
+fn python_number_text(s: &str) -> Option<std::borrow::Cow<'_, str>> {
     let s = s.trim();
     if !s.contains('_') {
-        return s.parse().ok();
+        return Some(s.into());
     }
     let bytes = s.as_bytes();
     let grouped = bytes.iter().enumerate().all(|(i, &b)| {
@@ -606,10 +611,7 @@ fn parse_python_float(s: &str) -> Option<f64> {
                 && bytes[i - 1].is_ascii_digit()
                 && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
     });
-    if !grouped {
-        return None;
-    }
-    s.replace('_', "").parse().ok()
+    grouped.then(|| s.replace('_', "").into())
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -796,6 +798,32 @@ const DEFAULT_CONFIG: &str = r#"################################################
     enabled = Yes
 "#;
 
+/// A list file in the config directory as Reticulum.py reads one: the whole
+/// text stripped and split into lines, each line stripped, `#` lines skipped.
+/// `None` when the file is absent.
+pub(crate) fn read_list_file(path: &Path) -> std::io::Result<Option<Vec<String>>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(list_file_lines(&std::fs::read_to_string(path)?)))
+}
+
+/// Python `str.strip().splitlines()`, then per-line `strip()`.
+fn list_file_lines(text: &str) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.replace("\r\n", "\n")
+        .split([
+            '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+        ])
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,9 +854,47 @@ mod tests {
     }
 
     #[test]
+    fn get_int_accepts_python_int_syntax() {
+        let mut sec = ConfigSection::new();
+        for (raw, expected) in [
+            ("1_0", Some(10)),
+            ("1_000_000", Some(1_000_000)),
+            ("+4", Some(4)),
+            ("-1_2", Some(-12)),
+            (" 7 ", Some(7)),
+            ("1__0", None),
+            ("_1", None),
+            ("1_", None),
+            ("1.0", None),
+            ("", None),
+        ] {
+            sec.set("k", raw);
+            assert_eq!(sec.get_int("k"), expected, "{raw:?}");
+        }
+        sec.set("k", "1_0");
+        assert_eq!(sec.get_uint("k"), Some(10));
+    }
+
+    #[test]
     fn test_parse_empty() {
         let config = Config::parse("").unwrap();
         assert!(config.sections.is_empty());
+    }
+
+    #[test]
+    fn list_files_read_like_upstream() {
+        assert_eq!(
+            list_file_lines("\n# names\n lxmf.delivery \r\n\n#x\nnomadnetwork.node\n\n"),
+            ["lxmf.delivery", "", "nomadnetwork.node"]
+        );
+        assert!(list_file_lines(" \n\t").is_empty());
+        let dir = std::env::temp_dir().join(format!("rns-list-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_destination_types");
+        assert!(read_list_file(&path).unwrap().is_none());
+        std::fs::write(&path, "a.b\n#c.d\n").unwrap();
+        assert_eq!(read_list_file(&path).unwrap().unwrap(), ["a.b"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

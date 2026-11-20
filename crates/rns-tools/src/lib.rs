@@ -23,7 +23,7 @@ pub const RETICULUM_COMPAT_VERSION: &str = rns_runtime::constants::RETICULUM_COM
 
 /// A tool's `--version` line: its own name and crate version, then the
 /// releases it follows, `also` first and Reticulum last, as
-/// `lxmd-rs 1.4.0 (LXMF 1.3.0, Reticulum 1.6.0)`.
+/// `lxmd-rs 1.4.0 (LXMF 1.3.0, Reticulum 1.6.1)`.
 pub fn version_line(tool: &str, crate_version: &str, also: &[(&str, &str)]) -> String {
     let follows: Vec<String> = also
         .iter()
@@ -333,6 +333,21 @@ impl RpcRegistration {
             tracing::debug!(%error, "shared instance RPC failed while setting destination type filters");
         }
     }
+}
+
+/// Python `RNS.Transport.has_path`: this process's own path table. A
+/// shared-instance client fills it from the path responses it asks for and
+/// sends to a destination only once it holds a path; `ReticulumHandle::has_path`
+/// asks the shared instance instead.
+pub async fn has_local_path(handle: &ReticulumHandle, destination: [u8; 16]) -> bool {
+    matches!(
+        handle
+            .query_transport(rns_transport::messages::TransportQuery::HasPath { dest: destination })
+            .await,
+        Some(rns_transport::messages::TransportQueryResponse::BoolResult(
+            true
+        ))
+    )
 }
 
 /// Reticulum.get_medium_path_timeout (Reticulum.py): ask the shared

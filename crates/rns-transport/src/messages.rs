@@ -51,6 +51,9 @@ pub struct InterfaceInspectionSnapshot {
     /// Python `tx_stalled` and `len(transmit_buffer)` in bytes.
     pub tx_stalled: bool,
     pub tx_buffered: u64,
+    /// See [`InterfaceStatRpcEntry::last_connect_error`].
+    pub last_connect_error: Option<&'static str>,
+    pub connect_failures: u32,
 }
 
 /// How Python names an interface: `str(interface)`, `interface.name` and
@@ -384,6 +387,8 @@ pub struct InterfaceEntry {
     /// polling. `None` when the driver doesn't expose one (e.g. in-memory test
     /// interfaces).
     pub online: Option<Arc<AtomicBool>>,
+    /// The driver's count of every deframed frame. Stats report the bytes
+    /// transport accepted and filtered instead, as Python 1.6.1 does.
     pub rxb: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub txb: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Optional driver-owned aggregate inspection source.
@@ -419,12 +424,42 @@ pub struct InterfaceEntry {
     /// Path preference among equal announces; a copy of the same emission
     /// heard on a higher-gravity interface replaces the path.
     pub gravity: i64,
+    /// Python `shared_medium`: other peers may not hear what one peer sent,
+    /// as on a radio, a serial line or UDP. A queued announce heard again on
+    /// an interface that is not shared is not rebroadcast there.
+    pub shared_medium: bool,
+    /// Packets arriving with this many wire hops or more are dropped before
+    /// the instance-wide limit; `None` or 0 is off (Transport.py).
+    pub hop_limiter: Option<u8>,
     /// Configured announce stamp requirement; `None` follows
     /// `StampPolicy::destination_cost`. Resolve with `StampPolicy::interface_destination_cost`.
     pub destination_cost: Option<f64>,
     /// Configured path request stamp requirement; `None` follows
     /// `StampPolicy::pr_cost`. Resolve with `StampPolicy::interface_pr_cost`.
     pub pr_cost: Option<f64>,
+    /// Python 1.6.1 `rxb` and `frxb`: inbound frame bytes transport accepted
+    /// or filtered, a spawned child's included in its parent's.
+    pub(crate) received: ReceivedBytes,
+    pub(crate) tunnel: crate::tunnel::InterfaceTunnel,
+}
+
+/// Inbound frame bytes, counted once each as Python's `Transport.inbound`
+/// does: IFAC included, accepted or filtered by preprocessing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReceivedBytes {
+    pub(crate) accepted: u64,
+    pub(crate) filtered: u64,
+}
+
+impl ReceivedBytes {
+    pub(crate) fn count(&mut self, len: u64, accepted: bool) {
+        let counter = if accepted {
+            &mut self.accepted
+        } else {
+            &mut self.filtered
+        };
+        *counter = counter.saturating_add(len);
+    }
 }
 
 impl InterfaceEntry {
@@ -432,10 +467,15 @@ impl InterfaceEntry {
     /// registered name. Persisted tables name an interface by its hash
     /// (`Interface.get_hash`).
     pub(crate) fn upstream_name(&self) -> &str {
+        self.upstream_identity()
+            .map_or(self.name.as_str(), |identity| identity.name.as_str())
+    }
+
+    /// How upstream names the interface, where the driver supplies it.
+    pub(crate) fn upstream_identity(&self) -> Option<&InterfaceIdentity> {
         self.inspection
             .as_ref()
             .and_then(InterfaceInspectionSource::identity)
-            .map_or(self.name.as_str(), |identity| identity.name.as_str())
     }
 
     /// Minimal entry with defaults for everything optional. Use the
@@ -487,9 +527,24 @@ impl InterfaceEntry {
             announces_from_internal: true,
             announces_to_internal: None,
             gravity: 0,
+            shared_medium: false,
+            hop_limiter: None,
             destination_cost: None,
             pr_cost: None,
+            received: ReceivedBytes::default(),
+            tunnel: crate::tunnel::InterfaceTunnel::default(),
         }
+    }
+
+    /// Python 1.6.1 `tunnels_allowed`: only TCP, Backbone and I2P interfaces,
+    /// named by their driver, take a tunnel synthesis.
+    pub fn tunnels_allowed(&self) -> bool {
+        self.inspection
+            .as_ref()
+            .and_then(InterfaceInspectionSource::identity)
+            .is_some_and(|identity| {
+                crate::tunnel::TUNNEL_INTERFACE_CLASSES.contains(&identity.class_name.as_str())
+            })
     }
 
     /// Replace admission capacity without changing the separately reported `mtu`.
@@ -548,6 +603,12 @@ impl InterfaceEntry {
     /// Store the multipoint metadata flag.
     pub fn with_multipoint(mut self, multipoint: bool) -> Self {
         self.multipoint = multipoint;
+        self
+    }
+
+    /// Mark the interface a shared medium (Python `shared_medium`).
+    pub fn with_shared_medium(mut self, shared_medium: bool) -> Self {
+        self.shared_medium = shared_medium;
         self
     }
 
@@ -629,6 +690,8 @@ pub struct AnnounceHandlerEvent {
     pub announce_packet_hash: [u8; 32],
     pub is_path_response: bool,
     pub hops: u8,
+    /// Unix seconds the announcer stamped into the random hash (Python `Transport.announce_emitted`).
+    pub emitted: u64,
     pub app_data: Option<Vec<u8>>,
     /// X25519 || Ed25519 public key from the announce payload.
     pub public_key: Option<[u8; 64]>,
@@ -873,12 +936,22 @@ pub enum TransportMessage {
     SharedConnectionRestored {
         interface_id: InterfaceId,
     },
-    /// Driver-built tunnel synthesis packet ready for transmission on the
-    /// given interface. The actor does not build these because it does not
-    /// hold the signing identity.
+    /// A client opened a connection: forget its tunnel peer and send its
+    /// synthesis, signed with the `SetTunnelIdentity` identity, before the
+    /// interface reports online (Python 1.6.1 `connect()`).
     SynthesizeTunnel {
         interface_id: InterfaceId,
-        raw_packet: Bytes,
+    },
+    /// The wire-facing transport identity that signs tunnel syntheses (Python
+    /// `Transport.identity`). It signs only while its hash is the actor's
+    /// visible transport hash.
+    SetTunnelIdentity {
+        identity: Arc<rns_identity::identity::Identity>,
+    },
+    /// Where the actor asks its embedder to stop an interface, as Python's
+    /// transport calls `_detach_interface(..., internal_forced=True)`.
+    SetInterfaceControl {
+        tx: mpsc::UnboundedSender<InterfaceControl>,
     },
     /// Register a legacy receipt for later proof matching and destination fan-out.
     /// An existing entry with the same truncated hash is replaced. The caller must
@@ -979,6 +1052,8 @@ pub fn msg_variant_name(msg: &TransportMessage) -> &'static str {
         TransportMessage::SharedConnectionLost => "SharedConnectionLost",
         TransportMessage::SharedConnectionRestored { .. } => "SharedConnectionRestored",
         TransportMessage::SynthesizeTunnel { .. } => "SynthesizeTunnel",
+        TransportMessage::SetTunnelIdentity { .. } => "SetTunnelIdentity",
+        TransportMessage::SetInterfaceControl { .. } => "SetInterfaceControl",
         TransportMessage::RegisterReceipt { .. } => "RegisterReceipt",
         TransportMessage::RegisterReceiptWithProof { .. } => "RegisterReceiptWithProof",
         TransportMessage::RegisterLink { .. } => "RegisterLink",
@@ -986,6 +1061,28 @@ pub fn msg_variant_name(msg: &TransportMessage) -> &'static str {
         TransportMessage::AwaitPath { .. } => "AwaitPath",
         TransportMessage::Shutdown => "Shutdown",
     }
+}
+
+/// A request from the actor to the interface owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InterfaceControl {
+    /// Stop the interface and those it spawned, whatever the interface
+    /// management setting; I2P listeners and local interfaces stay.
+    Detach {
+        interface_id: InterfaceId,
+        reason: DetachReason,
+    },
+}
+
+/// Why transport asked for a detach (Transport.py:3245-3252, :4832-4839).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DetachReason {
+    /// A tunnel synthesis with an invalid signature.
+    InvalidSynthesis,
+    /// The tunnel peer's transport identity is blackholed.
+    BlackholedTransport,
 }
 
 /// Local introspection and mutation operations carried by `TransportMessage::Rpc`.
@@ -1007,6 +1104,9 @@ pub enum TransportQuery {
     /// The top-level traffic, packet, link and path counts of Python's
     /// `get_interface_stats()`, answered as `TrafficTotals`.
     GetTrafficTotals,
+    /// Python 1.6.1 `Transport.link_distribution()`: relayed Links grouped by
+    /// destination, answered as `LinkDistribution`.
+    GetLinkDistribution,
     GetRecentAnnounces,
     /// Return cached identity metadata without updating `last_used`. Locally
     /// restored cache metadata is trusted; this query performs no fresh signature
@@ -1182,6 +1282,17 @@ pub enum TransportQuery {
     /// Run announce-metadata cleanup now and return the remaining count. Periodic
     /// cleanup is additionally subject to its interval and startup-grace gates.
     CleanKnownDestinations,
+    /// Python `Reticulum.get_known_destinations`: every known destination with
+    /// an identity key, as `KnownDestinations` rows.
+    GetKnownDestinations,
+    /// Whether this shared-instance client read the owner's known destinations
+    /// database at start-up (`Identity.load_known_destinations`); `BoolResult`.
+    KnownDestinationsLoaded,
+    /// Python 1.6.1's split-mode fallback: known destinations a shared-instance
+    /// client fetched over RPC, merged as rows read from the database are.
+    LoadKnownDestinations {
+        rows: Vec<crate::store::KnownDestinationRow>,
+    },
     /// Resolve a raw 16-byte value as a destination first, then as an identity hash,
     /// using cached public keys. Returns `HashResult(None)` on a miss. This does
     /// not freshly authenticate the cache or contact a peer.
@@ -1229,6 +1340,8 @@ pub enum TransportQueryResponse {
     PathTable(Vec<PathTableRpcEntry>),
     InterfaceStats(Vec<InterfaceStatRpcEntry>),
     TrafficTotals(TrafficTotalsRpcEntry),
+    LinkDistribution(Vec<LinkDistributionRpcEntry>),
+    KnownDestinations(Vec<crate::store::KnownDestinationRow>),
     RateTable(Vec<RateTableRpcEntry>),
     Announces(Vec<AnnounceRpcEntry>),
     RecalledDestination(Option<RecalledDestinationRpcEntry>),
@@ -1248,6 +1361,22 @@ pub enum TransportQueryResponse {
     Data(Vec<u8>),
     Ok,
     Error(String),
+}
+
+/// Relayed Links toward one destination (Python `link_distribution`), sorted
+/// by destination hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LinkDistributionRpcEntry {
+    pub destination_hash: [u8; 16],
+    /// Validated Links.
+    pub active: u64,
+    /// Links still awaiting their proof.
+    pub pending: u64,
+    /// Bytes the Links forwarded (`IDX_LT_TRXB`).
+    pub traffic: u64,
+    /// `Interface.get_hash()` of each interface a request arrived on, sorted.
+    pub from_interfaces: Vec<[u8; 32]>,
 }
 
 /// Snapshot of a cached route. Times are Unix seconds; returned interface
@@ -1270,6 +1399,11 @@ pub struct PathTableRpcEntry {
     /// Announced link-request cost, if any.
     pub lr_cost: Option<f64>,
     pub interface: String,
+    /// Upstream's `Interface.get_hash()`, SHA-256 of `str(interface)`: the
+    /// `hash` interface stats report for the same interface.
+    pub interface_hash: [u8; 32],
+    /// Python `Transport.get_path_state`.
+    pub state: crate::constants::PathState,
     pub interface_id: InterfaceId,
     pub interface_mode: InterfaceMode,
     pub interface_role: InterfaceRole,
@@ -1287,8 +1421,13 @@ pub struct PathTableRpcEntry {
 pub struct InterfaceStatRpcEntry {
     pub id: InterfaceId,
     pub name: String,
+    /// Python 1.6.1 `rxb`: received bytes transport accepted.
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    /// Python `frxb`: received bytes transport filtered, duplicates included.
+    pub filtered_rx_bytes: u64,
+    /// Python `ftxb`, which upstream never increments.
+    pub filtered_tx_bytes: u64,
     pub rx_rate: u64,
     pub tx_rate: u64,
     pub online: bool,
@@ -1326,6 +1465,10 @@ pub struct InterfaceStatRpcEntry {
     pub announces_sent: u64,
     pub path_requests_received: u64,
     pub path_requests_sent: u64,
+    /// Python `afrxc`: announces dropped by the type filter, the prefilter,
+    /// a stamp or blackhole check, or a refused hold; a parent counts its
+    /// children's.
+    pub announces_filtered: u64,
     pub protocol_violations: u64,
     pub ifac_violations: u64,
     pub packet_filter_hits: u64,
@@ -1343,6 +1486,16 @@ pub struct InterfaceStatRpcEntry {
     /// Python `current_rx/tx/arx/atx/prx/ptx_speed` in bits per second, set by
     /// the traffic count on top-level interfaces after their first second.
     pub speeds: Option<[f64; 6]>,
+    /// Python `current_frx_speed` and `current_ftx_speed`, sampled with `speeds`.
+    pub filtered_speeds: Option<[f64; 2]>,
+    /// Python `tunnel_id or local_tunnel_id`: the tunnel a peer's synthesis
+    /// named, or the one this client's own synthesis names.
+    pub tunnel_id: Option<[u8; 32]>,
+    /// Python `remote_transport.hash`: the transport identity of the tunnel peer.
+    pub remote_transport_id: Option<[u8; 16]>,
+    /// Python `rem_impl`, `rem_vers`, `rem_is_tn`, `rem_dst_cost` and
+    /// `rem_pr_cost`, from the peer's synthesis extension.
+    pub remote_transport: Option<crate::tunnel::RemoteTransportInfo>,
     /// Python `arxb`, `atxb`, `prxb` and `ptxb`.
     pub announce_rx_bytes: u64,
     pub announce_tx_bytes: u64,
@@ -1363,6 +1516,13 @@ pub struct InterfaceStatRpcEntry {
     pub tx_buffered: u64,
     /// Driver radio keys; these replace the generic `rssi`/`snr`/`signal_quality`.
     pub radio: Vec<(&'static str, InterfaceStatValue)>,
+    /// Why a reconnecting TCP or Backbone client's latest attempt failed:
+    /// `refused`, `timed_out`, `dns`, `unreachable`, `closed_by_peer` or
+    /// `other`; `None` once a connection stays up. Rust-only: the
+    /// shared-instance RPC does not carry it or `connect_failures`.
+    pub last_connect_error: Option<String>,
+    /// Consecutive failed attempts since the last connection that stayed up.
+    pub connect_failures: u32,
 }
 
 /// Python's top-level `get_interface_stats()` counters (Reticulum.py,
@@ -1391,12 +1551,28 @@ pub struct TrafficTotalsRpcEntry {
     pub ptxs: f64,
     pub prxf: f64,
     pub ptxf: f64,
+    /// Python `filtered_rxb` and `filtered_txb`, summed like `rxb`, and
+    /// `filtered_speed_rx` and `filtered_speed_tx`.
+    pub frxb: u64,
+    pub ftxb: u64,
+    pub frxs: f64,
+    pub ftxs: f64,
+    /// Python `link_rxb` and `link_txb`: Link packets relayed in and out other
+    /// than to or from local clients, and those of this instance's own Links;
+    /// `link_speed_rx` and `link_speed_tx` in bits per second.
+    pub lrxb: u64,
+    pub ltxb: u64,
+    pub lrxs: f64,
+    pub ltxs: f64,
     pub rxpps: u64,
     pub txpps: u64,
+    /// Python 1.6.1 `rx_packets`: packets that passed preprocessing.
     pub rx_packets: u64,
     pub tx_packets: u64,
     pub announce_rx_packets: u64,
     pub announce_tx_packets: u64,
+    /// Python `Transport.filtered_arxc`, which upstream does not export.
+    pub announce_filtered_packets: u64,
     pub pr_rx_packets: u64,
     pub pr_tx_packets: u64,
     pub link_count: u64,
@@ -1666,10 +1842,15 @@ impl std::fmt::Debug for TransportMessage {
                 .debug_struct("SharedConnectionRestored")
                 .field("interface_id", interface_id)
                 .finish(),
-            Self::SynthesizeTunnel { interface_id, .. } => f
+            Self::SynthesizeTunnel { interface_id } => f
                 .debug_struct("SynthesizeTunnel")
                 .field("interface_id", interface_id)
                 .finish(),
+            Self::SetTunnelIdentity { identity } => f
+                .debug_struct("SetTunnelIdentity")
+                .field("identity_hash", &hex::encode(identity.hash))
+                .finish(),
+            Self::SetInterfaceControl { .. } => f.write_str("SetInterfaceControl"),
             Self::RegisterReceipt {
                 truncated_hash,
                 msg_id,
@@ -1723,6 +1904,8 @@ impl Default for PathTableRpcEntry {
             used: 0.0,
             lr_cost: None,
             interface: String::new(),
+            interface_hash: [0; 32],
+            state: crate::constants::PathState::Unknown,
             interface_id: 0,
             interface_mode: InterfaceMode::Full,
             interface_role: InterfaceRole::Normal,

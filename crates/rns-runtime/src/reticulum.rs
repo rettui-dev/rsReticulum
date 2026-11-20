@@ -104,6 +104,7 @@ struct SpawnInheritance {
     announces_from_internal: bool,
     announces_to_internal: Option<bool>,
     gravity: i64,
+    hop_limiter: Option<u8>,
 }
 
 impl SpawnInheritance {
@@ -125,6 +126,8 @@ struct TransportCompletion {
 }
 
 const RUNTIME_INTERFACE_DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+/// Python `Reticulum.RPC_EXIT_TIMEOUT`: the exit deregistration's whole budget.
+const RPC_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Python `Transport.application_identity.hash`: one random requester per
 /// process for destination type requests (Transport.py).
@@ -292,8 +295,12 @@ impl RuntimeShutdownCoordinator {
                 requester: application_requester().to_vec(),
                 signature: None,
             };
-            if let Err(error) = target.request(&request).await {
-                tracing::debug!(%error, "shared instance RPC failed while deregistering destination types");
+            match tokio::time::timeout(RPC_EXIT_TIMEOUT, target.request(&request)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!("Could not deregister destination types at exit: {error}")
+                }
+                Err(_) => tracing::debug!("Shared instance RPC timed out during exit"),
             }
         }
         let drain = match self.inner.interface_registry.begin_drain() {
@@ -522,6 +529,7 @@ pub struct ReticulumHandle {
     pub handle_tx: mpsc::Sender<rns_interface::traits::InterfaceHandle>,
     interface_controls: InterfaceControlMap,
     interface_registry: InterfaceRegistry,
+    interface_detaches: InterfaceDetachEvents,
     pub socket_base: PathBuf,
     pub config: ReticulumConfig,
     /// Mobile builds throttle tick rates when the app is backgrounded.
@@ -644,6 +652,50 @@ pub enum AnnounceSubscriptionError {
     InvalidCapacity,
     #[error("transport channel is unavailable")]
     TransportUnavailable,
+}
+
+/// An interface the runtime detached because transport asked it to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InterfaceDetach {
+    /// Python `interface.name`: the config section's for a configured interface.
+    pub name: String,
+    pub interface_id: rns_transport::messages::InterfaceId,
+    /// The interface that spawned it, as a server spawns each client's.
+    pub parent_id: Option<rns_transport::messages::InterfaceId>,
+    pub reason: rns_transport::messages::DetachReason,
+}
+
+const INTERFACE_DETACH_CAPACITY: usize = 64;
+
+/// The receiver opened with the channel holds every detach until the first
+/// subscriber takes it, so one made before anyone subscribes is not lost.
+#[derive(Clone)]
+struct InterfaceDetachEvents {
+    tx: tokio::sync::broadcast::Sender<InterfaceDetach>,
+    first: Arc<std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<InterfaceDetach>>>>,
+}
+
+impl InterfaceDetachEvents {
+    fn new() -> Self {
+        let (tx, first) = tokio::sync::broadcast::channel(INTERFACE_DETACH_CAPACITY);
+        Self {
+            tx,
+            first: Arc::new(std::sync::Mutex::new(Some(first))),
+        }
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<InterfaceDetach> {
+        self.first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| self.tx.subscribe())
+    }
+
+    fn publish(&self, detach: InterfaceDetach) {
+        let _ = self.tx.send(detach);
+    }
 }
 
 /// Typed snapshot of Reticulum interface and aggregate traffic state.
@@ -1326,6 +1378,13 @@ impl ReticulumHandle {
     /// clients do not spawn configured interfaces and return an empty slice.
     pub fn startup_interface_failures(&self) -> &[(String, String)] {
         &self.startup_interface_failures
+    }
+
+    /// The detaches transport asks for; the first subscriber also gets those made before it.
+    pub fn subscribe_interface_detaches(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<InterfaceDetach> {
+        self.interface_detaches.subscribe()
     }
 
     /// Last authenticated shared-client state. Generic automatic clients do
@@ -2405,12 +2464,111 @@ impl ReticulumHandle {
         Some((entry, spawned))
     }
 
+    /// Python 1.6.1 `_detach_interface`: by name, or else by the tunnel id the
+    /// text spells in hex (Reticulum.py:976-1015).
     async fn detach_running_interface(&self, name: &str) -> Option<bool> {
-        use rns_transport::messages::InterfaceRole;
-        let Some((entry, spawned)) = self.running_interface(name).await else {
-            tracing::warn!("Attempt to detach non-existing interface \"{name}\"");
+        let (entry, spawned) = match self.running_interface(name).await {
+            Some(found) => found,
+            None => {
+                let tunnel_id = python_fromhex(name)?;
+                let Some(found) = self.tunnel_interface(&tunnel_id).await else {
+                    tracing::warn!("Attempt to detach non-existing interface \"{name}\"");
+                    return None;
+                };
+                found
+            }
+        };
+        if !self.detach_entry(&entry, spawned).await {
+            return Some(false);
+        }
+        // Upstream's detach is synchronous: a reload attaches straight after it.
+        let gone_by = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.interface_registered(entry.id).await && tokio::time::Instant::now() < gone_by {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let shown = entry
+            .identity
+            .as_ref()
+            .map_or(entry.name.as_str(), |identity| identity.name.as_str());
+        rns_transport::notice!("Interface {shown} was detached");
+        Some(true)
+    }
+
+    /// The last interface whose `tunnel_id or local_tunnel_id` is `tunnel_id`,
+    /// with every interface it spawned.
+    async fn tunnel_interface(
+        &self,
+        tunnel_id: &[u8],
+    ) -> Option<(
+        rns_transport::messages::InterfaceStatRpcEntry,
+        Vec<rns_transport::messages::InterfaceId>,
+    )> {
+        let Ok(TransportQueryResponse::InterfaceStats(entries)) = self
+            .query_transport_result(TransportQuery::GetInterfaceStats)
+            .await
+        else {
             return None;
         };
+        let entry = entries
+            .iter()
+            .rfind(|entry| entry.tunnel_id.is_some_and(|id| id[..] == *tunnel_id))?
+            .clone();
+        let spawned = entries
+            .iter()
+            .filter(|child| child.parent_id == Some(entry.id))
+            .map(|child| child.id)
+            .collect();
+        Some((entry, spawned))
+    }
+
+    async fn interface_registered(&self, id: rns_transport::messages::InterfaceId) -> bool {
+        matches!(
+            self.query_transport_result(TransportQuery::GetInterfaceStats).await,
+            Ok(TransportQueryResponse::InterfaceStats(entries))
+                if entries.iter().any(|entry| entry.id == id)
+        )
+    }
+
+    /// Python `_detach_interface(..., internal_forced=True)`, which transport
+    /// calls for a bad or blackholed tunnel peer: it ignores
+    /// `enable_interface_management`, and a client so detached stays down until
+    /// restart or attach (Reticulum.py:976-1015). Returns the interface it
+    /// detached.
+    pub(crate) async fn detach_interface_by_id(
+        &self,
+        id: rns_transport::messages::InterfaceId,
+    ) -> Option<rns_transport::messages::InterfaceStatRpcEntry> {
+        let Ok(TransportQueryResponse::InterfaceStats(entries)) = self
+            .query_transport_result(TransportQuery::GetInterfaceStats)
+            .await
+        else {
+            return None;
+        };
+        let entry = entries.iter().find(|entry| entry.id == id)?.clone();
+        let spawned = entries
+            .iter()
+            .filter(|child| child.parent_id == Some(id))
+            .map(|child| child.id)
+            .collect();
+        if !self.detach_entry(&entry, spawned).await {
+            return None;
+        }
+        let name = entry
+            .identity
+            .as_ref()
+            .map_or(entry.name.as_str(), |identity| identity.name.as_str());
+        rns_transport::notice!("Interface {name} was detached");
+        Some(entry)
+    }
+
+    /// Tear down an interface and those it spawned; I2P listeners and local
+    /// interfaces refuse (Reticulum.py).
+    async fn detach_entry(
+        &self,
+        entry: &rns_transport::messages::InterfaceStatRpcEntry,
+        spawned: Vec<rns_transport::messages::InterfaceId>,
+    ) -> bool {
+        use rns_transport::messages::InterfaceRole;
         let i2p = entry
             .identity
             .as_ref()
@@ -2423,7 +2581,7 @@ impl ReticulumHandle {
         .iter()
         .any(|role| role.as_str() == entry.role);
         if i2p || local {
-            return Some(false);
+            return false;
         }
         self.discovery
             .bootstrap_interfaces
@@ -2439,14 +2597,7 @@ impl ReticulumHandle {
             teardown_interface(self, id).await;
         }
         teardown_interface(self, entry.id).await;
-        // Upstream's detach is synchronous: a reload attaches straight after it.
-        let gone_by = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self.running_interface(name).await.is_some() && tokio::time::Instant::now() < gone_by
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        rns_transport::notice!("Interface \"{name}\" was detached");
-        Some(true)
+        true
     }
 
     async fn attach_configured_interface(&self, name: &str) -> Option<bool> {
@@ -2754,6 +2905,8 @@ fn transport_query_to_rpc_request(query: &TransportQuery) -> Option<crate::rpc::
         TransportQuery::UnretainDestination { dest } => RpcRequest::UnretainDestination {
             destination_hash: dest.to_vec(),
         },
+        TransportQuery::GetLinkDistribution => RpcRequest::GetLinkDistribution,
+        TransportQuery::GetKnownDestinations => RpcRequest::GetKnownDestinations,
         _ => return None,
     })
 }
@@ -2777,8 +2930,19 @@ fn rpc_response_to_transport_response(
                         out.hops = entry.hops;
                         out.expires = entry.expires;
                         out.value = entry.value;
-                        out.used = entry.used;
+                        out.used = entry.used.unwrap_or(0.0);
                         out.lr_cost = entry.lr_cost;
+                        // Before 1.6.1 the hash is upstream's, of `str(interface)`.
+                        out.interface_hash = entry
+                            .interface_hash
+                            .as_deref()
+                            .and_then(|hash| hash.try_into().ok())
+                            .unwrap_or_else(|| rns_crypto::sha::sha256(entry.interface.as_bytes()));
+                        out.state = match entry.state {
+                            Some(1) => rns_transport::constants::PathState::Unresponsive,
+                            Some(2) => rns_transport::constants::PathState::Responsive,
+                            _ => rns_transport::constants::PathState::Unknown,
+                        };
                         out.interface = entry.interface;
                         out.interface_id = 0;
                         out.interface_mode = rns_transport::constants::InterfaceMode::Full;
@@ -2844,9 +3008,51 @@ fn rpc_response_to_transport_response(
                 .collect();
             TransportQueryResponse::BlackholeList(entries)
         }
+        RpcResponse::LinkDistribution(entries) => TransportQueryResponse::LinkDistribution(
+            entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let mut out = rns_transport::messages::LinkDistributionRpcEntry::default();
+                    out.destination_hash = entry.destination_hash.as_slice().try_into().ok()?;
+                    out.active = entry.active;
+                    out.pending = entry.pending;
+                    out.traffic = entry.traffic;
+                    out.from_interfaces = entry
+                        .from_interfaces
+                        .iter()
+                        .filter_map(|hash| hash.as_slice().try_into().ok())
+                        .collect();
+                    Some(out)
+                })
+                .collect(),
+        ),
+        RpcResponse::KnownDestinations(entries) => TransportQueryResponse::KnownDestinations(
+            entries
+                .iter()
+                .filter_map(crate::rpc::KnownDestinationEntry::to_row)
+                .collect(),
+        ),
         RpcResponse::Ok => TransportQueryResponse::Ok,
         RpcResponse::Error(e) => TransportQueryResponse::Error(e),
     })
+}
+
+/// Python `bytes.fromhex`: pairs of hex digits, ASCII whitespace allowed
+/// between pairs.
+fn python_fromhex(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chars = text.chars();
+    loop {
+        let high = loop {
+            match chars.next() {
+                None => return Some(bytes),
+                Some(' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') => {}
+                Some(c) => break c,
+            }
+        };
+        let low = chars.next()?;
+        bytes.push((high.to_digit(16)? * 16 + low.to_digit(16)?) as u8);
+    }
 }
 
 fn vec_to_16(bytes: &[u8]) -> Option<[u8; 16]> {
@@ -3012,6 +3218,8 @@ fn shared_tcp_port_is_free(port: u16) -> bool {
 struct TransportStorageStart<'a> {
     transport_tx: &'a mpsc::Sender<TransportMessage>,
     storage_dir: &'a Path,
+    /// Where a client without the owner's database loads known destinations.
+    rpc: Option<SharedRpcTarget>,
     started: bool,
 }
 
@@ -3029,6 +3237,63 @@ impl TransportStorageStart<'_> {
         if self.transport_tx.send(message).await.is_ok() {
             let _ = loaded.await;
         }
+        if role == StorageRole::SharedInstanceClient {
+            self.load_known_destinations_over_rpc().await;
+        }
+    }
+
+    async fn query(&self, query: TransportQuery) -> Option<TransportQueryResponse> {
+        let (response_tx, response) = tokio::sync::oneshot::channel();
+        self.transport_tx
+            .send(TransportMessage::Rpc { query, response_tx })
+            .await
+            .ok()?;
+        response.await.ok()
+    }
+
+    /// Python 1.6.1 `Identity.load_known_destinations`: a client that could
+    /// not read the owner's database, as in split mode, asks the shared
+    /// instance; a failed RPC leaves the table empty.
+    async fn load_known_destinations_over_rpc(&self) {
+        if matches!(
+            self.query(TransportQuery::KnownDestinationsLoaded).await,
+            Some(TransportQueryResponse::BoolResult(true))
+        ) {
+            return;
+        }
+        let Some(target) = &self.rpc else {
+            return;
+        };
+        tracing::debug!(
+            "Potentially running in split mode, attempting to load known destinations over RPC..."
+        );
+        let entries = match target
+            .request(&crate::rpc::RpcRequest::GetKnownDestinations)
+            .await
+        {
+            Ok(crate::rpc::RpcResponse::KnownDestinations(entries)) => entries,
+            Ok(other) => {
+                tracing::error!(
+                    ?other,
+                    "Shared instance RPC failed while getting known destinations"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::error!(
+                    "Shared instance RPC failed while getting known destinations: {error}"
+                );
+                return;
+            }
+        };
+        let rows: Vec<_> = entries
+            .iter()
+            .filter_map(crate::rpc::KnownDestinationEntry::to_row)
+            .collect();
+        let count = rows.len();
+        self.query(TransportQuery::LoadKnownDestinations { rows })
+            .await;
+        tracing::debug!("Loaded {count} known destinations from shared instance");
     }
 }
 
@@ -3145,6 +3410,8 @@ pub struct ReticulumConfig {
 
     /// Network stamp policy from the `[stamps]` section.
     pub stamps: rns_transport::stamps::StampPolicy,
+    /// `[stamps] max_workers` and `worker_niceness`, installed process-wide at init.
+    pub stamp_workers: rns_identity::stamps::StampWorkers,
     /// Destination-type filter and hop limiter from the `[filter]` section.
     pub filter: rns_transport::destination_filter::FilterPolicy,
 }
@@ -3193,6 +3460,7 @@ impl Default for ReticulumConfig {
             log_timestamps: true,
             bootstrap_configs: Vec::new(),
             stamps: rns_transport::stamps::StampPolicy::default(),
+            stamp_workers: rns_identity::stamps::StampWorkers::default(),
             filter: rns_transport::destination_filter::FilterPolicy::default(),
         }
     }
@@ -3317,6 +3585,21 @@ fn apply_stamps_section(
     Ok(())
 }
 
+/// Python `[stamps] max_workers` and `worker_niceness`: `as_int`, then clamped.
+fn apply_stamp_workers(
+    workers: &mut rns_identity::stamps::StampWorkers,
+    sec: &ConfigSection,
+) -> Result<(), ConfigError> {
+    use rns_identity::stamps::StampWorkers;
+    if let Some(v) = config_int("stamps", sec, "max_workers")? {
+        workers.max_workers = Some(StampWorkers::clamp_max_workers(v));
+    }
+    if let Some(v) = config_int("stamps", sec, "worker_niceness")? {
+        workers.niceness = StampWorkers::clamp_niceness(v);
+    }
+    Ok(())
+}
+
 fn config_u16(
     section_name: &str,
     section: &ConfigSection,
@@ -3395,6 +3678,40 @@ fn parse_autoconnect_interface_mode(value: &str) -> Option<rns_interface::traits
     }
 }
 
+/// Python 1.6.1 `__autoconnect_cap` and `__autoconnect_warn` (Reticulum.py).
+const AUTOCONNECT_CAP: usize = 12;
+const AUTOCONNECT_WARN: usize = 6;
+
+/// Python caps the auto-connect target at 12 and warns above 6, unless
+/// `autoconnect_discovered_interfaces_disable_caps` is set (Reticulum.py:743-768).
+fn cap_autoconnect_limit(limit: usize, caps_disabled: bool) -> usize {
+    let mut limit = limit;
+    if !caps_disabled && limit > AUTOCONNECT_CAP {
+        limit = AUTOCONNECT_CAP;
+        tracing::warn!("Auto-connect interface target was capped to {limit}");
+        tracing::warn!(
+            "Using large numbers of auto-connected interfaces will not lead to better \
+             connectivity or redundancy. If you really know what you're doing, and are \
+             certain that you need this, you will also know how to get around this check."
+        );
+    }
+    if limit > AUTOCONNECT_WARN {
+        tracing::warn!(
+            "You have configured more than {AUTOCONNECT_WARN} auto-connect interfaces. In almost \
+             all situations, this is excessive, and should be avoided. For a normal home or \
+             office node, 2-3 autoconnects will be sufficient."
+        );
+        tracing::warn!(
+            "If you're running a fast, well-connected transport node that can actually provide \
+             additional capacity and transport to the network, you can consider raising this \
+             number to {AUTOCONNECT_WARN}-{}. Only in the rarest of cases will going beyond this \
+             actually provide any benefit.",
+            AUTOCONNECT_WARN + 3
+        );
+    }
+    limit
+}
+
 fn parse_autoconnect_limit(sec: &ConfigSection) -> Result<Option<usize>, ConfigError> {
     if let Some(v) = config_uint("reticulum", sec, "autoconnect_discovered_interfaces")? {
         return Ok(Some(v as usize));
@@ -3462,6 +3779,7 @@ impl ReticulumConfig {
 
         if let Some(sec) = config.section("stamps") {
             apply_stamps_section(&mut rc.stamps, sec)?;
+            apply_stamp_workers(&mut rc.stamp_workers, sec)?;
         }
         rc.filter = config.filter_policy()?;
 
@@ -3560,8 +3878,17 @@ impl ReticulumConfig {
             if let Some(value) = config_bool("reticulum", sec, "discover_interfaces")? {
                 rc.discover_interfaces = value;
             }
-            rc.autoconnect_discovered_interfaces =
-                parse_autoconnect_limit(sec)?.unwrap_or(rc.autoconnect_discovered_interfaces);
+            // Python honours the switch only above the count in the file; it
+            // applies here wherever it appears.
+            let caps_disabled = config_bool(
+                "reticulum",
+                sec,
+                "autoconnect_discovered_interfaces_disable_caps",
+            )?
+            .unwrap_or(false);
+            if let Some(limit) = parse_autoconnect_limit(sec)? {
+                rc.autoconnect_discovered_interfaces = cap_autoconnect_limit(limit, caps_disabled);
+            }
             if let Some(value) =
                 config_bool("reticulum", sec, "autoconnect_unverified_implementations")?
             {
@@ -3774,6 +4101,7 @@ pub async fn init_with_policy(
     }
     let mut rc = ReticulumConfig::try_from_config(&config).map_err(ReticulumError::Config)?;
     rc.apply_init_options(&options);
+    load_config_dir_lists(&config_dir, &mut rc);
     match &policy {
         InstancePolicy::Configured => {}
         InstancePolicy::Standalone => rc.share_instance = false,
@@ -3870,6 +4198,7 @@ pub async fn init_with_policy(
     let _ = transport_tx.try_send(TransportMessage::SetBlackholeSources {
         sources: rc.blackhole_sources.clone(),
     });
+    rc.stamp_workers.install();
     let _ = transport_tx.try_send(TransportMessage::SetStampPolicy {
         policy: rc.stamps.clone(),
     });
@@ -3893,6 +4222,13 @@ pub async fn init_with_policy(
         Some(ephemeral) => Arc::new(ephemeral),
         None => transport_identity.clone(),
     };
+    let _ = transport_tx.try_send(TransportMessage::SetTunnelIdentity {
+        identity: wire_transport_identity.clone(),
+    });
+    let (interface_control_tx, interface_control_rx) = mpsc::unbounded_channel();
+    let _ = transport_tx.try_send(TransportMessage::SetInterfaceControl {
+        tx: interface_control_tx,
+    });
 
     let network_identity = rc
         .network_identity_path
@@ -3923,6 +4259,10 @@ pub async fn init_with_policy(
     let mut storage = TransportStorageStart {
         transport_tx: &transport_tx,
         storage_dir: &paths.storage_dir,
+        rpc: rc.rpc_key.clone().map(|rpc_key| SharedRpcTarget {
+            endpoint: rc.shared_rpc_endpoint(&socket_base),
+            rpc_key,
+        }),
         started: false,
     };
     let configured_policy = matches!(policy, InstancePolicy::Configured);
@@ -4587,6 +4927,7 @@ pub async fn init_with_policy(
         handle_tx: handle_tx.clone(),
         interface_controls: interface_controls.clone(),
         interface_registry: interface_registry.clone(),
+        interface_detaches: InterfaceDetachEvents::new(),
         socket_base: socket_base.clone(),
         config: rc.clone(),
         is_foreground,
@@ -4611,6 +4952,7 @@ pub async fn init_with_policy(
         .into());
     }
     let _ = interface_manager.set(handle.clone());
+    tokio::spawn(run_interface_control(handle.clone(), interface_control_rx));
 
     let mut management_announces = Vec::new();
     let mut blackhole_announce = None;
@@ -5156,6 +5498,8 @@ struct OwnedInterfaceHandle {
     /// The address a discoverable interface learns at runtime (I2P b32).
     discovery_address: Option<tokio::sync::watch::Receiver<Option<String>>>,
     hardware_failures: Option<InterfaceFailureWatch>,
+    /// A peer Python spawns for its configured interface (I2PInterface.py).
+    configured_peer: bool,
 }
 
 /// A driver's failures Python answers with `RNS.panic()` when
@@ -5333,6 +5677,7 @@ impl From<rns_interface::traits::InterfaceHandle> for OwnedInterfaceHandle {
             driver: None,
             discovery_address: None,
             hardware_failures: None,
+            configured_peer: false,
         }
     }
 }
@@ -5344,6 +5689,7 @@ impl From<rns_interface::rnode::SpawnedRNodeInterface> for OwnedInterfaceHandle 
             driver: Some(spawned.driver),
             discovery_address: None,
             hardware_failures: None,
+            configured_peer: false,
         }
     }
 }
@@ -5952,6 +6298,7 @@ async fn prepare_interface_with_role_and_overrides(
     entry.inspection = handle.inspection;
     entry.ingress = ingress;
     entry.multipoint = multipoint;
+    entry.shared_medium = kind.shared_medium();
     if let Some(parent) = inherited.as_ref() {
         entry.announce_cap = parent.announce_cap;
         entry.announce_rate_target = parent.announce_rate_target;
@@ -5961,6 +6308,7 @@ async fn prepare_interface_with_role_and_overrides(
         entry.announces_from_internal = parent.announces_from_internal;
         entry.announces_to_internal = parent.announces_to_internal;
         entry.gravity = parent.gravity;
+        entry.hop_limiter = parent.hop_limiter;
     }
     entry.destination_cost = child_stamp_costs.0;
     entry.pr_cost = child_stamp_costs.1;
@@ -6095,11 +6443,14 @@ fn clone_interface_post_init(
         default_ifac_size: post_init.default_ifac_size,
         ingress_control: post_init.ingress_control,
         announce_ingress_exempt: post_init.announce_ingress_exempt,
+        shared_medium: post_init.shared_medium,
         ingress_overrides: post_init.ingress_overrides.clone(),
         recursive_prs: post_init.recursive_prs,
         announces_from_internal: post_init.announces_from_internal,
         announces_to_internal: post_init.announces_to_internal,
         gravity: post_init.gravity,
+        hop_limiter: post_init.hop_limiter,
+        spawned_hop_limiter: post_init.spawned_hop_limiter,
         destination_cost: post_init.destination_cost,
         pr_cost: post_init.pr_cost,
         autoconnect_source: post_init.autoconnect_source.clone(),
@@ -6174,7 +6525,10 @@ async fn prepare_interface_with_post_init(
         ));
     }
     let OwnedInterfaceHandle {
-        interface, driver, ..
+        interface,
+        driver,
+        configured_peer,
+        ..
     } = owned;
     let handle = interface;
     // Outbound = physical capability AND `outgoing` config flag. An
@@ -6265,6 +6619,9 @@ async fn prepare_interface_with_post_init(
                     announces_from_internal: post_init.announces_from_internal,
                     announces_to_internal: post_init.announces_to_internal,
                     gravity: post_init.gravity.unwrap_or(0),
+                    hop_limiter: post_init
+                        .hop_limiter
+                        .filter(|_| post_init.spawned_hop_limiter),
                 }),
             },
         );
@@ -6296,6 +6653,12 @@ async fn prepare_interface_with_post_init(
     entry.announces_from_internal = post_init.announces_from_internal;
     entry.announces_to_internal = post_init.announces_to_internal;
     entry.gravity = post_init.gravity.unwrap_or(0);
+    entry.shared_medium = post_init.shared_medium;
+    // Reticulum.py sets it on the configured interface, not on an RNodeMulti
+    // subinterface or an I2P peer.
+    entry.hop_limiter = post_init
+        .hop_limiter
+        .filter(|_| handle.parent_id.is_none() && !configured_peer);
     entry.destination_cost = post_init.destination_cost;
     entry.pr_cost = post_init.pr_cost;
     Ok(PreparedInterfaceRegistration {
@@ -7583,6 +7946,12 @@ async fn start_on_network_discovery(handle: ReticulumHandle) {
         if !*started {
             *started = true;
             drop(started);
+            // InterfaceDiscovery registers its announce type (Discovery.py).
+            handle
+                .wants_destination_type(
+                    rns_transport::discovery::constants::DISCOVERY_ASPECT_FILTER,
+                )
+                .await;
 
             let (observer_tx, observer_rx) = if handle.config.autoconnect_discovered_interfaces > 0
             {
@@ -10440,8 +10809,42 @@ async fn finish_interface_shutdown(
     }
 }
 
+type InterfaceSpawnFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<Vec<OwnedInterfaceHandle>, String>> + Send + 'a>>;
+
+/// Type-erased so the spawn arms compile once, here, rather than again in every
+/// crate that awaits a caller.
 #[allow(clippy::too_many_arguments)]
-async fn spawn_interface_with_rnode_startup_options(
+fn spawn_interface_with_rnode_startup_options<'a>(
+    iface_config: &'a interface_factory::InterfaceConfig,
+    id: u64,
+    further_ids: &'a [u64],
+    transport_tx: mpsc::Sender<TransportMessage>,
+    id_gen: Arc<AtomicU64>,
+    handle_tx: mpsc::Sender<rns_interface::traits::InterfaceHandle>,
+    socket_base: &'a Path,
+    storage_dir: &'a Path,
+    is_foreground: Arc<AtomicBool>,
+    rnode_startup_options: rns_interface::rnode::RNodeStartupOptions,
+    tunnel_identity: &'a rns_interface::traits::TunnelIdentity,
+) -> InterfaceSpawnFuture<'a> {
+    Box::pin(spawn_configured_interface_driver(
+        iface_config,
+        id,
+        further_ids,
+        transport_tx,
+        id_gen,
+        handle_tx,
+        socket_base,
+        storage_dir,
+        is_foreground,
+        rnode_startup_options,
+        tunnel_identity,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_configured_interface_driver(
     iface_config: &interface_factory::InterfaceConfig,
     id: u64,
     further_ids: &[u64],
@@ -10693,7 +11096,10 @@ async fn spawn_interface_with_rnode_startup_options(
                 )
                 .await
                 {
-                    Ok(client) => handles.push(client.into()),
+                    Ok(client) => handles.push(OwnedInterfaceHandle {
+                        configured_peer: true,
+                        ..client.into()
+                    }),
                     Err(e) => {
                         for spawned in handles {
                             rollback_unreserved_interface(spawned, InterfaceKind::Standard).await;
@@ -10844,6 +11250,7 @@ async fn spawn_interface_with_rnode_startup_options(
                 config.fast_flapping_threshold = c.fast_flapping_threshold;
                 config.fast_flapping_grace = c.fast_flapping_grace;
                 config.fast_flapping_block_time = c.fast_flapping_block_time;
+                config.client_limit = c.client_limit;
                 config.bitrate = c.bitrate;
                 config.ifac_size = c.ifac_size;
                 rns_interface::backbone::spawn_backbone_server(
@@ -10861,12 +11268,103 @@ async fn spawn_interface_with_rnode_startup_options(
     }
 }
 
+/// Carry out the transport actor's interface requests until it stops or the
+/// runtime shuts down, telling subscribers of each detach.
+async fn run_interface_control(
+    handle: ReticulumHandle,
+    mut requests: mpsc::UnboundedReceiver<rns_transport::messages::InterfaceControl>,
+) {
+    use rns_transport::messages::InterfaceControl;
+    let shutdown = handle.shutdown.clone();
+    loop {
+        let request = tokio::select! {
+            request = requests.recv() => request,
+            () = shutdown.wait() => None,
+        };
+        match request {
+            Some(InterfaceControl::Detach {
+                interface_id,
+                reason,
+            }) => {
+                tracing::debug!(interface_id, ?reason, "transport asked for a detach");
+                if let Some(entry) = handle.detach_interface_by_id(interface_id).await {
+                    let name = entry
+                        .identity
+                        .map_or(entry.name, |identity| identity.short_name);
+                    handle.interface_detaches.publish(InterfaceDetach {
+                        name,
+                        interface_id,
+                        parent_id: entry.parent_id,
+                        reason,
+                    });
+                }
+            }
+            Some(_) => {}
+            None => return,
+        }
+    }
+}
+
 /// Return the first successfully initialized runtime retained in the
 /// process-wide cell. Later `init` calls still construct separate runtimes;
 /// this reference is not replaced or cleared on shutdown. Prefer the handle
 /// returned by the initialization call that owns your runtime.
 pub fn get_instance() -> Option<&'static ReticulumHandle> {
     INSTANCE.get()
+}
+
+/// The list files beside `config` (Reticulum.py), read before any interface
+/// starts; a file that cannot be read is logged and skipped, as upstream does.
+fn load_config_dir_lists(config_dir: &Path, rc: &mut ReticulumConfig) {
+    let read = |name: &str| match crate::config::read_list_file(&config_dir.join(name)) {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::error!(file = name, %error, "could not load config directory list");
+            None
+        }
+    };
+    if let Some(names) = read("known_destination_types") {
+        rc.filter.known_types = names;
+    }
+    if let Some(names) = read("flagged_destination_types") {
+        rc.filter.flagged_types = names;
+    }
+    let blocked = read("blocked_ips").map_or_else(Vec::new, |lines| parse_blocked_ips(&lines));
+    let count = rns_interface::backbone::set_blocked_ips(blocked);
+    if count > 0 {
+        tracing::debug!(count, "loaded blocked IPs");
+    }
+}
+
+/// `blocked_ips` lines that `ipaddress.ip_address` accepts: no CIDR, no
+/// hostnames, no inline comments (Discovery.py).
+fn parse_blocked_ips(lines: &[String]) -> Vec<std::net::IpAddr> {
+    lines.iter().filter_map(|line| line.parse().ok()).collect()
+}
+
+/// Configure the destination stamper as `init` would for this config
+/// directory, without starting anything, so a stamp made before the network
+/// starts is saved where `init` loads it. A missing config reads as the default.
+pub fn configure_destination_stamper(
+    configdir: Option<&str>,
+    options: &InitOptions,
+) -> Result<(), ReticulumError> {
+    let config_dir = resolve_config_dir(configdir);
+    let config_path = config_dir.join("config");
+    let config = if config_path.exists() {
+        Config::from_file(&config_path)
+    } else {
+        Config::parse(Config::default_config())
+    }
+    .map_err(ReticulumError::Config)?;
+    let mut rc = ReticulumConfig::try_from_config(&config).map_err(ReticulumError::Config)?;
+    rc.apply_init_options(options);
+    rc.stamp_workers.install();
+    crate::destination_stamper::configure(
+        rc.stamps,
+        Some(StoragePaths::from_config_dir(&config_dir).storage_dir),
+    );
+    Ok(())
 }
 
 fn load_or_create_config(path: &Path) -> Result<(Config, bool), ReticulumError> {
@@ -11091,7 +11589,64 @@ mod tests {
     mod concurrent_start;
     mod interface_stats;
     mod manage_interfaces;
+    mod paths_and_filters;
     mod tunnels;
+
+    // These shadow the entry points for every test here: each start writes the
+    // process destination-stamp settings (destination_stamper::test_settings).
+    async fn init(
+        configdir: Option<&str>,
+        socket_dir: Option<PathBuf>,
+        shutdown: ShutdownSignal,
+        is_foreground: Arc<AtomicBool>,
+    ) -> Result<ReticulumHandle, ReticulumError> {
+        crate::destination_stamper::test_settings::around_init(super::init(
+            configdir,
+            socket_dir,
+            shutdown,
+            is_foreground,
+        ))
+        .await
+    }
+
+    async fn init_with_options(
+        configdir: Option<&str>,
+        socket_dir: Option<PathBuf>,
+        shutdown: ShutdownSignal,
+        is_foreground: Arc<AtomicBool>,
+        options: InitOptions,
+    ) -> Result<ReticulumHandle, ReticulumError> {
+        crate::destination_stamper::test_settings::around_init(super::init_with_options(
+            configdir,
+            socket_dir,
+            shutdown,
+            is_foreground,
+            options,
+        ))
+        .await
+    }
+
+    #[cfg(feature = "rnode-tcp")]
+    async fn init_with_options_and_rnode_startup_options(
+        configdir: Option<&str>,
+        socket_dir: Option<PathBuf>,
+        shutdown: ShutdownSignal,
+        is_foreground: Arc<AtomicBool>,
+        options: InitOptions,
+        rnode_startup_options: rns_interface::rnode::RNodeStartupOptions,
+    ) -> Result<ReticulumHandle, ReticulumError> {
+        crate::destination_stamper::test_settings::around_init(
+            super::init_with_options_and_rnode_startup_options(
+                configdir,
+                socket_dir,
+                shutdown,
+                is_foreground,
+                options,
+                rnode_startup_options,
+            ),
+        )
+        .await
+    }
 
     #[test]
     fn processes_starting_together_end_with_one_transport_identity() {
@@ -11307,6 +11862,133 @@ mod tests {
             transport_rx.try_recv().is_err(),
             "already-stopped actor must not receive a redundant Shutdown"
         );
+    }
+
+    /// Python 1.6.1 `Identity.load_known_destinations`: a client without the
+    /// owner's database loads the table over RPC; one that read it does not ask.
+    #[tokio::test]
+    async fn a_client_without_the_owners_database_loads_known_destinations_over_rpc() {
+        let row = {
+            let mut row = rns_transport::store::KnownDestinationRow::new([0x5a; 16], 7.5, [9; 64]);
+            row.app_data = Some(b"shared".to_vec());
+            row.stamp_value = 4.0;
+            row
+        };
+        let (owner_tx, mut owner_rx) = mpsc::channel::<TransportMessage>(4);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = {
+            let (row, asked) = (row.clone(), asked.clone());
+            tokio::spawn(async move {
+                while let Some(TransportMessage::Rpc { query, response_tx }) = owner_rx.recv().await
+                {
+                    if matches!(query, TransportQuery::GetKnownDestinations) {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = response_tx
+                        .send(TransportQueryResponse::KnownDestinations(vec![row.clone()]));
+                }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = ShutdownSignal::new();
+        tokio::spawn(crate::rpc_server::run_rpc_server_with_listener(
+            listener,
+            vec![0x42; 32],
+            crate::rpc_server::RpcBackend::new(owner_tx),
+            shutdown.clone(),
+        ));
+
+        async fn client_storage(
+            dir: &Path,
+            port: u16,
+        ) -> Vec<rns_transport::store::KnownDestinationRow> {
+            let (actor, transport_tx) = rns_transport::actor::TransportActor::new();
+            tokio::spawn(actor.run());
+            let mut storage = TransportStorageStart {
+                transport_tx: &transport_tx,
+                storage_dir: dir,
+                rpc: Some(SharedRpcTarget {
+                    endpoint: SharedInstanceRpcEndpoint::Tcp(port),
+                    rpc_key: vec![0x42; 32],
+                }),
+                started: false,
+            };
+            storage.start(StorageRole::SharedInstanceClient).await;
+            let (response_tx, response) = oneshot::channel();
+            transport_tx
+                .send(TransportMessage::Rpc {
+                    query: TransportQuery::GetKnownDestinations,
+                    response_tx,
+                })
+                .await
+                .unwrap();
+            let _ = transport_tx.send(TransportMessage::Shutdown).await;
+            match response.await.unwrap() {
+                TransportQueryResponse::KnownDestinations(rows) => rows,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        let split = std::env::temp_dir().join(format!(
+            "rns-split-client-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&split).unwrap();
+        assert_eq!(client_storage(&split, port).await, vec![row]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // The owner's directory holds the database, so the client reads it.
+        let owned = split.join("owned");
+        std::fs::create_dir_all(&owned).unwrap();
+        let mut owner = rns_transport::actor::TransportActor::new().0;
+        owner.initialize_storage(owned.clone());
+        drop(owner);
+        assert!(owned.join("known_destinations.db").is_file());
+        assert!(client_storage(&owned, port).await.is_empty());
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "no RPC with a database");
+
+        shutdown.trigger();
+        served.abort();
+        let _ = std::fs::remove_dir_all(split);
+    }
+
+    /// A shared instance that accepts the exit deregistration and never
+    /// answers cannot hold shutdown past `RPC_EXIT_TIMEOUT` (Reticulum.py).
+    #[tokio::test]
+    async fn exit_deregistration_is_bounded_by_the_rpc_exit_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, mut accepted) = oneshot::channel();
+        let silent = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+        let (transport_tx, transport_rx) = mpsc::channel::<TransportMessage>(1);
+        drop(transport_rx);
+        let completion = Arc::new(TransportCompletion::default());
+        completion.mark_stopped();
+        let coordinator = RuntimeShutdownCoordinator::new(
+            ShutdownSignal::new(),
+            transport_tx,
+            completion,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            InterfaceRegistry::default(),
+        );
+        coordinator.install_exit_unwants(SharedRpcTarget {
+            endpoint: SharedInstanceRpcEndpoint::Tcp(port),
+            rpc_key: vec![0x42; 32],
+        });
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), coordinator.start_and_wait())
+            .await
+            .expect("a silent shared instance must not hold shutdown");
+        assert!(started.elapsed() >= RPC_EXIT_TIMEOUT);
+        assert!(accepted.try_recv().is_ok(), "the deregistration connected");
+        silent.abort();
     }
 
     #[tokio::test]
@@ -13407,6 +14089,7 @@ loglevel = 7
             handle_tx: htx,
             interface_controls,
             interface_registry,
+            interface_detaches: InterfaceDetachEvents::new(),
             socket_base: PathBuf::from("/tmp/dummy"),
             config: ReticulumConfig::default(),
             is_foreground: Arc::new(AtomicBool::new(true)),
@@ -14667,6 +15350,7 @@ loglevel = 7
 
     #[tokio::test(start_paused = true)]
     async fn discovery_publisher_registers_selected_signer_and_multiple_services() {
+        let _stamps = crate::destination_stamper::test_settings::unstamped().await;
         let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
         let mut runs = Vec::new();
@@ -14744,6 +15428,7 @@ loglevel = 7
     /// of announcing at once, so a flapping address cannot flood announces.
     #[tokio::test(start_paused = true)]
     async fn discovery_publisher_announces_a_learned_address_on_its_interval() {
+        let _stamps = crate::destination_stamper::test_settings::unstamped().await;
         let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
         let (handle, actor) = discovery_actor();
@@ -14789,6 +15474,7 @@ loglevel = 7
 
     #[tokio::test(start_paused = true)]
     async fn discovery_publisher_recovers_eligibility_fifo_and_services_attached_path_requests() {
+        let _stamps = crate::destination_stamper::test_settings::unstamped().await;
         let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
         let (mut handle, actor) = discovery_actor();
@@ -14907,6 +15593,7 @@ loglevel = 7
 
     #[tokio::test(start_paused = true)]
     async fn discovery_publisher_recalls_pending_service_when_it_goes_offline() {
+        let _stamps = crate::destination_stamper::test_settings::unstamped().await;
         let _clock = drive_paused_clock();
         struct CountedStamper(AtomicU64);
         impl DiscoveryStamper for CountedStamper {
@@ -15034,6 +15721,7 @@ loglevel = 7
 
     #[tokio::test(start_paused = true)]
     async fn discovery_publisher_sends_once_when_admitted_during_generation() {
+        let _stamps = crate::destination_stamper::test_settings::unstamped().await;
         let _clock = drive_paused_clock();
         let (handle, actor) = discovery_actor();
         let (tx, mut sink) =
@@ -15139,6 +15827,7 @@ loglevel = 7
 
     #[tokio::test(start_paused = true)]
     async fn discovery_enable_is_single_owner_and_clients_do_not_publish() {
+        let _stamps = crate::destination_stamper::test_settings::unstamped().await;
         let _clock = drive_paused_clock();
         use rns_interface::traits::InterfaceMode;
         let (mut handle, actor) = discovery_actor();
@@ -15552,6 +16241,32 @@ loglevel = 7
         assert!(rc.blackhole_sources.is_empty());
         assert!(!rc.publish_blackhole);
         assert!(rc.bootstrap_configs.is_empty());
+    }
+
+    #[test]
+    fn autoconnect_targets_above_twelve_are_capped_unless_caps_are_disabled() {
+        for (keys, expected) in [
+            ("autoconnect_discovered_interfaces = 6\n", 6),
+            ("autoconnect_discovered_interfaces = 9\n", 9),
+            ("autoconnect_discovered_interfaces = 13\n", 12),
+            ("discover_interfaces_autoconnect = 40\n", 12),
+            (
+                "autoconnect_discovered_interfaces = 40\n\
+                 autoconnect_discovered_interfaces_disable_caps = Yes\n",
+                40,
+            ),
+            (
+                "autoconnect_discovered_interfaces_disable_caps = No\n\
+                 autoconnect_discovered_interfaces = 40\n",
+                12,
+            ),
+        ] {
+            let config = Config::parse(&format!("[reticulum]\n{keys}")).unwrap();
+            let rc = ReticulumConfig::from_config(&config);
+            assert_eq!(rc.autoconnect_discovered_interfaces, expected, "{keys}");
+        }
+        assert_eq!(cap_autoconnect_limit(0, false), 0);
+        assert_eq!(cap_autoconnect_limit(12, false), 12);
     }
 
     #[test]
@@ -17411,6 +18126,43 @@ egress_control = Yes
                 matches!(
                     ReticulumConfig::try_from_config(&config),
                     Err(ConfigError::InvalidValue { ref section, .. }) if section == "stamps"
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn stamps_section_worker_keys_clamp_as_python() {
+        let parse = |body: &str| {
+            let config = Config::parse(&format!("[stamps]\n{body}\n")).unwrap();
+            ReticulumConfig::try_from_config(&config).map(|rc| rc.stamp_workers)
+        };
+        let workers = parse("max_workers = 3\nworker_niceness = 7").unwrap();
+        assert_eq!(workers.max_workers.map(usize::from), Some(3));
+        assert_eq!(workers.niceness, 7);
+        let workers = parse("max_workers = 0\nworker_niceness = 25").unwrap();
+        assert_eq!(
+            (workers.max_workers.map(usize::from), workers.niceness),
+            (Some(1), 20)
+        );
+        let workers = parse("max_workers = -3\nworker_niceness = -3").unwrap();
+        assert_eq!(
+            (workers.max_workers.map(usize::from), workers.niceness),
+            (Some(1), 0)
+        );
+        let workers = parse("destination_cost = 20").unwrap();
+        assert_eq!(workers, rns_identity::stamps::StampWorkers::default());
+        for body in [
+            "max_workers = x",
+            "max_workers = 2.5",
+            "worker_niceness = high",
+        ] {
+            assert!(
+                matches!(
+                    parse(body),
+                    Err(ConfigError::InvalidValue { ref key, .. })
+                        if key == body.split(' ').next().unwrap()
                 ),
                 "{body}"
             );

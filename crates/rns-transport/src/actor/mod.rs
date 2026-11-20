@@ -37,6 +37,7 @@ mod persistence;
 mod recursive_discovery;
 mod rpc;
 mod store_worker;
+mod tunnel_synthesis;
 pub use options::{StorageRole, TransportActorOptions};
 use rpc::InterfaceEvent;
 
@@ -46,6 +47,9 @@ use rpc::InterfaceEvent;
 // duplex route. They never appear on the wire or in the interface registry.
 const LOCAL_LINK_INITIATOR_INTERFACE: InterfaceId = InterfaceId::MAX;
 const LOCAL_LINK_RESPONDER_INTERFACE: InterfaceId = InterfaceId::MAX - 1;
+/// `Transport.register_destination`'s wait before a shared-instance client's
+/// registration path-response announce.
+const REGISTRATION_ANNOUNCE_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct LocalLinkRoute {
@@ -89,8 +93,6 @@ pub struct TransportActor {
     rx: mpsc::Receiver<TransportMessage>,
     inbound_queues: Arc<crate::inbound_queues::InboundQueues>,
     inbound_rx: crate::inbound_queues::InboundReceivers,
-    /// Set while an ingress-limited queue item is processed.
-    processing_ingress_limited: bool,
     mailbox: mpsc::WeakSender<TransportMessage>,
     announce_dispatch_tx: mpsc::Sender<crate::announce_dispatch::AnnounceDispatchRequest>,
     announce_dispatch_rx: mpsc::Receiver<crate::announce_dispatch::AnnounceDispatchRequest>,
@@ -126,6 +128,14 @@ pub struct TransportActor {
     pub(crate) blackhole_table: BlackholeTable,
     /// Python's interface traffic count and top-level stats counters.
     traffic_count: rpc::TrafficCount,
+    /// Python `preprocess_inbound`'s verdict on the frame being processed.
+    inbound_verdict: inbound::InboundVerdict,
+    /// Python `Transport.identity`, which signs tunnel syntheses.
+    tunnel_identity: Option<Arc<rns_identity::identity::Identity>>,
+    /// Where detach requests go; without one the actor deregisters itself.
+    interface_control: Option<mpsc::UnboundedSender<crate::messages::InterfaceControl>>,
+    /// Interfaces asked to detach; their frames are dropped until they go.
+    detaching: HashSet<InterfaceId>,
     /// Python's `local_client_rssi_cache`, `_snr_cache` and `_q_cache`: one
     /// 512-entry list per metric, first match wins (Transport.py).
     pub(crate) packet_rssi_cache: VecDeque<([u8; 32], f32)>,
@@ -501,7 +511,6 @@ impl TransportActor {
             rx,
             inbound_queues,
             inbound_rx,
-            processing_ingress_limited: false,
             mailbox: tx.downgrade(),
             announce_dispatch_tx,
             announce_dispatch_rx,
@@ -528,6 +537,10 @@ impl TransportActor {
             rate_table_retain: RATE_TABLE_RETAIN,
             blackhole_table: BlackholeTable::new(),
             traffic_count: rpc::TrafficCount::default(),
+            inbound_verdict: inbound::InboundVerdict::default(),
+            tunnel_identity: None,
+            interface_control: None,
+            detaching: HashSet::new(),
             packet_rssi_cache: VecDeque::new(),
             packet_snr_cache: VecDeque::new(),
             packet_q_cache: VecDeque::new(),
@@ -696,8 +709,8 @@ impl TransportActor {
                 _ = tokio::time::sleep(announce_wake.unwrap_or_default()), if announce_wake.is_some() => {
                     self.process_announce_queues(now_f64());
                 }
-                (class, msg) = std::future::poll_fn(|cx| self.inbound_rx.poll_recv(cx, &self.inbound_queues)) => {
-                    self.handle_inbound_event(class, msg);
+                (_, msg) = std::future::poll_fn(|cx| self.inbound_rx.poll_recv(cx, &self.inbound_queues)) => {
+                    self.handle_inbound_event(msg);
                 }
                 Some(request) = self.announce_dispatch_rx.recv() => {
                     self.handle_announce_dispatch(request);
@@ -743,33 +756,25 @@ impl TransportActor {
         }
     }
 
-    /// Path requests from an interface in a path-request burst wait in the
+    /// Path requests classified during a path-request burst wait in the
     /// ingress-limited queue, behind every other class (Transport.py).
-    fn handle_inbound_event(
-        &mut self,
-        class: crate::inbound_queues::TrafficClass,
-        item: crate::inbound_queues::Queued,
-    ) {
-        use crate::inbound_queues::{Queued, TrafficClass};
+    fn handle_inbound_event(&mut self, item: crate::inbound_queues::Queued) {
+        use crate::inbound_queues::Queued;
         match item {
             Queued::ReleasedAnnounce(announce) => self.on_released_announce(announce),
-            Queued::Message(msg)
-                if class == TrafficClass::PathRequest
-                    && matches!(&*msg, TransportMessage::InterfaceEvent { interface_id, .. }
-                        if self
-                            .interfaces
-                            .get_mut(interface_id)
-                            .is_some_and(|entry| entry.ingress.should_ingress_limit_pr())) =>
-            {
-                self.inbound_rx
-                    .push_ingress_limited(&self.inbound_queues, Queued::Message(msg));
+            Queued::PathRequest(request) => {
+                // Transport.py `_inbound` drops packets from an offline interface.
+                if self
+                    .interfaces
+                    .get(&request.interface_id)
+                    .is_some_and(|entry| !interface_marked_offline(entry))
+                {
+                    self.path_request(*request, true);
+                } else {
+                    self.release_path_request_gate(&request.destination);
+                }
             }
-            Queued::Message(msg) => {
-                // Python carries the class on the packet into path_request (Transport.py).
-                self.processing_ingress_limited = class == TrafficClass::IngressLimited;
-                self.handle_message(*msg);
-                self.processing_ingress_limited = false;
-            }
+            Queued::Message(msg) => self.handle_message(*msg),
         }
     }
 
@@ -1015,28 +1020,30 @@ impl TransportActor {
                     self.destination_channels.insert(hash, tx.clone());
                     self.registered_destination_names
                         .insert(hash, app_name.clone());
-                    // On a shared-instance connection, the destination is
-                    // brand new to the shared peer; fire an announce so it
-                    // learns the path immediately instead of waiting for the
-                    // next scheduled broadcast.
+                    // On a shared-instance connection, the shared peer learns the
+                    // new destination from a path-response announce sent after
+                    // REGISTRATION_ANNOUNCE_DELAY, so the application's own first
+                    // announce leaves first and is rebroadcast
+                    // (Transport.register_destination).
                     if self.is_shared_instance {
-                        if let Err(e) =
-                            tx.try_send(crate::link_messages::DestinationEvent::AnnounceRequested(
-                                crate::link_messages::AnnounceRequest {
-                                    app_name: app_name.clone(),
-                                    path_response: true,
-                                    tag: None,
-                                    attached_interface: None,
-                                },
-                            ))
-                        {
-                            self.channel_drops += 1;
-                            warn!(dest = hex::encode(hash), drops = self.channel_drops, err = %e,
-                                "failed to send AnnounceRequested (channel full)");
-                        }
+                        let request = crate::link_messages::DestinationEvent::AnnounceRequested(
+                            crate::link_messages::AnnounceRequest {
+                                app_name: app_name.clone(),
+                                path_response: true,
+                                tag: None,
+                                attached_interface: None,
+                            },
+                        );
+                        tokio::spawn(async move {
+                            tokio::time::sleep(REGISTRATION_ANNOUNCE_DELAY).await;
+                            if let Err(e) = tx.try_send(request) {
+                                warn!(dest = hex::encode(hash), err = %e,
+                                    "failed to send the registration path-response announce request");
+                            }
+                        });
                         debug!(
                             dest = hex::encode(hash),
-                            "auto-announce triggered for shared instance registration"
+                            "registration path-response announce scheduled for the shared instance"
                         );
                     }
                 }
@@ -1181,17 +1188,17 @@ impl TransportActor {
                 self.is_shared_instance = true;
                 self.request_announces_from_local_destinations();
             }
-            TransportMessage::SynthesizeTunnel {
-                interface_id,
-                raw_packet,
-            } => {
-                debug!(
-                    interface_id,
-                    len = raw_packet.len(),
-                    "sending tunnel synthesis packet"
-                );
-                // The driver queues the synthesis just before it reports online.
-                self.send_to_interface_unchecked(interface_id, &raw_packet);
+            TransportMessage::SynthesizeTunnel { interface_id } => {
+                if let Some(entry) = self.interfaces.get_mut(&interface_id) {
+                    entry.tunnel.reconnect();
+                }
+                self.synthesize_tunnel(interface_id, false);
+            }
+            TransportMessage::SetTunnelIdentity { identity } => {
+                self.tunnel_identity = Some(identity);
+            }
+            TransportMessage::SetInterfaceControl { tx } => {
+                self.interface_control = Some(tx);
             }
             TransportMessage::RegisterInterface { id, entry } => {
                 if !entry.owner.is_current() {
@@ -1794,6 +1801,7 @@ impl TransportActor {
             online.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         self.void_tunnel_interface(id);
+        self.detaching.remove(&id);
         let dropped = self.path_table.drop_all_via(id);
         if dropped > 0 {
             debug!(id, dropped, "dropped paths via deregistered interface");
@@ -1822,8 +1830,9 @@ impl TransportActor {
 
     /// Transport.py: a Link that was never established expires
     /// the path on a non-transport instance and, unless this is a
-    /// shared-instance client, queues a throttled rediscovery request.
-    /// Unlike upstream, a route newer than the one the request used is kept.
+    /// shared-instance client, queues a throttled rediscovery request. A
+    /// 0-hop path is left alone. Unlike upstream, a route newer than the one
+    /// the request used is kept.
     fn rediscover_after_failed_link(
         &mut self,
         destination: [u8; 16],
@@ -1833,7 +1842,7 @@ impl TransportActor {
             return;
         }
         if let Some(path) = self.path_table.get(&destination)
-            && Some(path_recovery::RouteVersion::from_path(path)) != route
+            && (path.hops == 0 || Some(path_recovery::RouteVersion::from_path(path)) != route)
         {
             return;
         }
@@ -2297,8 +2306,14 @@ impl TransportActor {
     /// non-local Internal egress and hop-0 announces send at once, uncapped.
     /// Otherwise an announce sends at once when the queue is empty, the cap
     /// window is open and the bitrate is known; else it is queued, replacing a
-    /// queued copy only when newer, and refused when the queue is full.
-    fn broadcast_announce_on_interfaces(&mut self, raw: &[u8], except: Option<InterfaceId>) {
+    /// queued copy only when newer, and refused when the queue is full. The
+    /// `skip` interfaces are Python's `blocked_interfaces`.
+    fn broadcast_announce_skipping(
+        &mut self,
+        raw: &[u8],
+        except: Option<InterfaceId>,
+        skip: &[InterfaceId],
+    ) {
         let destination_hash = rns_wire::header::PacketHeader::unpack(raw)
             .ok()
             .map(|(h, _)| h.destination_hash)
@@ -2315,7 +2330,9 @@ impl TransportActor {
             .interfaces
             .keys()
             .copied()
-            .filter(|id| self.interface_allows_announce(*id, &destination_hash, except))
+            .filter(|id| {
+                !skip.contains(id) && self.interface_allows_announce(*id, &destination_hash, except)
+            })
             .collect();
 
         for id in ids {
@@ -2376,6 +2393,11 @@ impl TransportActor {
             let allowed_at = entry.announce_allowed_at;
             self.wake_for_announce_at(allowed_at);
         }
+    }
+
+    #[cfg(test)]
+    fn broadcast_announce_on_interfaces(&mut self, raw: &[u8], except: Option<InterfaceId>) {
+        self.broadcast_announce_skipping(raw, except, &[]);
     }
 
     /// Python `Transport.transmit` then `sent_announce`: the announce counts
@@ -2448,12 +2470,12 @@ impl TransportActor {
         Some(raw)
     }
 
-    /// Whether a non-expired path is cached. This does not probe reachability.
+    /// Whether an unexpired or 0-hop path is cached. This does not probe reachability.
     pub fn has_path(&self, dest_hash: &[u8; 16]) -> bool {
         self.path_table.has_path(dest_hash)
     }
 
-    /// Return hops for a non-expired cached path, or None if absent/expired.
+    /// Return hops for a cached path `has_path` would report, else None.
     pub fn hops_to(&self, dest_hash: &[u8; 16]) -> Option<u8> {
         self.path_table.hops_to(dest_hash)
     }
@@ -2472,9 +2494,10 @@ impl TransportActor {
                     e.source_interface,
                     e.attached_interface,
                     e.block_rebroadcast,
+                    e.dedup_interfaces.clone(),
                 )
             });
-            if let Some((raw, _source_iface, Some(attached_interface), true)) = send_info {
+            if let Some((raw, _source_iface, Some(attached_interface), true, _)) = send_info {
                 self.send_to_interface(attached_interface, &raw);
                 self.announce_table.remove(&hash);
                 if let Some(held_entry) = self.held_announces.remove(hash.as_bytes()) {
@@ -2486,8 +2509,8 @@ impl TransportActor {
                 entry.retries += 1;
                 entry.retransmit_timeout = far_future + PATHFINDER_G + rand_window();
             }
-            if let Some((raw, source_iface, _, _)) = send_info {
-                self.broadcast_announce_on_interfaces(&raw, source_iface);
+            if let Some((raw, source_iface, _, _, skip)) = send_info {
+                self.broadcast_announce_skipping(&raw, source_iface, &skip);
             }
         }
         self.flush_announce_queues();
@@ -2602,6 +2625,8 @@ fn mode_discovers_unknown_paths(mode: InterfaceMode) -> bool {
 mod tests {
     mod announce_admission;
     mod announce_identity;
+    mod announce_ingress;
+    mod announce_rebroadcast;
     mod bitrate_timing;
     mod discovery_api;
     mod discovery_public_api;
@@ -2612,8 +2637,10 @@ mod tests {
     mod local_client_path_response;
     mod outbound_wrap;
     mod packet_capacity;
+    mod path_request_gate;
     mod path_request_tags;
     mod path_table_lifecycle;
+    mod paths_and_filters;
     mod restored_state;
     mod slow_media_discovery;
     mod transport_api_defaults;
@@ -2897,47 +2924,14 @@ mod tests {
 
     fn make_test_interface(name: &str) -> (InterfaceEntry, mpsc::Receiver<Bytes>) {
         let (tx, rx) = mpsc::channel(64);
-        let entry = InterfaceEntry {
-            owner: crate::InterfaceOwner::new(),
-            packet_capacity: crate::InterfacePacketCapacity::base(500),
-            name: name.to_string(),
-            mode: InterfaceMode::Gateway,
-            role: InterfaceRole::Normal,
-            parent_id: None,
-            accepted: false,
-            direction: InterfaceDirection::bidirectional(),
-            bitrate: 115200,
-            mtu: 500,
+        let entry = InterfaceEntry::new(
+            name.to_string(),
+            InterfaceMode::Gateway,
+            InterfaceDirection::bidirectional(),
+            115_200,
+            500,
             tx,
-            ifac_key: None,
-            ifac_size: 0,
-            ifac_netname: None,
-            ifac_signed: None,
-            autoconnect_source: None,
-            announce_cap: ANNOUNCE_CAP,
-            announce_allowed_at: 0.0,
-            announce_rate_target: None,
-            announce_rate_grace: None,
-            announce_rate_penalty: None,
-            online: None,
-            rxb: None,
-            txb: None,
-            inspection: None,
-            tx_drops: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            tx_dropped_bytes: 0,
-            protocol_violations: 0,
-            ifac_violations: 0,
-            packet_filter_hits: 0,
-            multipoint: false,
-            recursive_prs: false,
-            announces_from_internal: true,
-            announces_to_internal: None,
-            gravity: 0,
-            destination_cost: None,
-            pr_cost: None,
-            ingress: crate::ingress::IngressController::new(),
-            announce_queue: Vec::new(),
-        };
+        );
         (entry, rx)
     }
 
@@ -2995,8 +2989,8 @@ mod tests {
         assert!(actor.local_destinations.contains(&hash));
     }
 
-    #[test]
-    fn shared_instance_registration_requests_path_response_announce() {
+    #[tokio::test(start_paused = true)]
+    async fn shared_instance_registration_requests_path_response_announce() {
         let (mut actor, _tx) = TransportActor::new();
         actor.is_shared_instance = true;
         let hash = [0xAB; 16];
@@ -3008,8 +3002,14 @@ mod tests {
             delivery_tx: Some(delivery_tx),
         });
 
+        // The application's own announce gets REGISTRATION_ANNOUNCE_DELAY to leave first.
+        tokio::time::sleep(REGISTRATION_ANNOUNCE_DELAY - Duration::from_millis(1)).await;
+        assert!(delivery_rx.try_recv().is_err());
         let crate::link_messages::DestinationEvent::AnnounceRequested(request) =
-            delivery_rx.try_recv().unwrap()
+            tokio::time::timeout(Duration::from_millis(2), delivery_rx.recv())
+                .await
+                .expect("announce request after the delay")
+                .unwrap()
         else {
             panic!("expected announce request");
         };
@@ -3372,20 +3372,6 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_synthesis_is_queued_before_the_interface_reports_online() {
-        let (mut actor, _tx) = TransportActor::new();
-        let (mut entry, mut rx) = make_test_interface("TCPClient");
-        entry.online = Some(Arc::new(AtomicBool::new(false)));
-        actor.interfaces.insert(45, entry);
-
-        actor.handle_message(TransportMessage::SynthesizeTunnel {
-            interface_id: 45,
-            raw_packet: Bytes::from_static(&[0x08, 0x00]),
-        });
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(&[0x08, 0x00]));
-    }
-
-    #[test]
     fn test_register_local_client_does_not_replay_cached_announces() {
         let (mut actor, _tx) = TransportActor::new();
 
@@ -3457,6 +3443,8 @@ mod tests {
                 block_rebroadcast: false,
                 attached_interface: None,
                 source_interface: None,
+                packet_hash: [0; 32],
+                dedup_interfaces: Vec::new(),
             },
         );
 
@@ -4207,6 +4195,7 @@ mod tests {
             receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
             requested_mode: 1,
             accepted_mtu_ceiling: 500,
+            traffic: 0,
 
             timestamp: now_f64(),
             next_hop: Some([0xBB; 16]),
@@ -4279,6 +4268,7 @@ mod tests {
                 receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -4332,6 +4322,7 @@ mod tests {
                 receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -4387,6 +4378,7 @@ mod tests {
                 receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -4438,6 +4430,7 @@ mod tests {
                     receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                     requested_mode: 1,
                     accepted_mtu_ceiling: 500,
+                    traffic: 0,
 
                     timestamp: now_f64(),
                     next_hop: None,
@@ -4485,6 +4478,7 @@ mod tests {
                 receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -4541,6 +4535,7 @@ mod tests {
                 receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -4606,6 +4601,7 @@ mod tests {
                 receiving_owner: relay.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -4664,6 +4660,7 @@ mod tests {
                     .map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: Some([0xDD; 16]),
@@ -4700,6 +4697,7 @@ mod tests {
                     .map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: Some([0xCC; 16]),
@@ -5955,6 +5953,8 @@ mod tests {
             block_rebroadcast: false,
             attached_interface: None,
             source_interface: None,
+            packet_hash: [0; 32],
+            dedup_interfaces: Vec::new(),
         };
         actor.announce_table.insert(dest_hash, announce_entry);
 
@@ -6533,6 +6533,8 @@ mod tests {
         assert!(path.has_random_blob(&higher_new_blob));
     }
 
+    /// Python 1.6.1 prefilters an older emission even for an expired path
+    /// (Transport.py `announce_prefilter`); only an awaited path takes it.
     #[test]
     fn test_older_higher_hop_announce_waits_for_expiry_or_unresponsive_path() {
         let (mut actor, _tx) = TransportActor::new();
@@ -6569,6 +6571,17 @@ mod tests {
         assert!(!path.has_random_blob(&older_blob));
 
         actor.path_table.get_mut(&dest_hash).unwrap().expires = 0.0;
+        actor.on_inbound(InboundPacket {
+            raw: raw_older.clone(),
+            interface_id: 2,
+            rssi: None,
+            snr: None,
+            q: None,
+        });
+        assert_eq!(actor.path_table.get(&dest_hash).unwrap().hops, 2);
+        assert_eq!(actor.interfaces[&2].ingress.announces_filtered(), 2);
+
+        actor.path_requests.insert(dest_hash, now_f64());
         actor.on_inbound(InboundPacket {
             raw: raw_older,
             interface_id: 2,
@@ -7921,7 +7934,7 @@ mod tests {
         let hash = [0xCC; 16];
         table.insert(
             hash,
-            crate::path_table::PathEntry::new(None, 0, 1, InterfaceMode::Gateway),
+            crate::path_table::PathEntry::new(None, 1, 1, InterfaceMode::Gateway),
         );
         assert!(table.has_path(&hash));
 
@@ -8083,6 +8096,8 @@ mod tests {
             InterfaceInspectionSnapshot {
                 active_clients: Some(7),
                 blocked_ips: Some(2),
+                last_connect_error: Some("refused"),
+                connect_failures: 3,
                 ..Default::default()
             }
         }));
@@ -8096,6 +8111,8 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(stats[0].clients, Some(7));
         assert_eq!(stats[0].blocked_ips, Some(2));
+        assert_eq!(stats[0].last_connect_error.as_deref(), Some("refused"));
+        assert_eq!(stats[0].connect_failures, 3);
     }
 
     #[test]
@@ -8989,6 +9006,7 @@ mod tests {
                 receiving_owner: actor.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -9030,6 +9048,7 @@ mod tests {
                 receiving_owner: actor.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -9081,6 +9100,7 @@ mod tests {
                 receiving_owner: actor.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -9125,6 +9145,7 @@ mod tests {
                 receiving_owner: actor.interfaces.get(&(1)).map(|entry| entry.owner.clone()),
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
+                traffic: 0,
 
                 timestamp: now_f64(),
                 next_hop: None,
@@ -11167,6 +11188,16 @@ mod tests {
         }
     }
 
+    /// Answer the path requests a burst deferred, as the actor loop does.
+    fn drain_ingress_limited(actor: &mut TransportActor) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        while let std::task::Poll::Ready((_, item)) =
+            actor.inbound_rx.poll_recv(&mut cx, &actor.inbound_queues)
+        {
+            actor.handle_inbound_event(item);
+        }
+    }
+
     fn enable_and_prime_egress_pr_limit(actor: &mut TransportActor, interface_id: InterfaceId) {
         let ingress = &mut actor
             .interfaces
@@ -11220,6 +11251,7 @@ mod tests {
     #[test]
     fn on_path_request_broadcasts_python_sized_leaf_payload() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         let (gateway, mut gateway_rx) = make_test_interface("gateway");
         actor.interfaces.insert(1, gateway);
 
@@ -11254,6 +11286,7 @@ mod tests {
     #[test]
     fn path_request_options_attach_interface_tag_and_recursive_gate() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         let (first, mut first_rx) = make_test_interface("first");
         let (second, mut second_rx) = make_test_interface("second");
         actor.interfaces.insert(1, first);
@@ -11281,6 +11314,7 @@ mod tests {
     #[test]
     fn explicit_path_request_sends_even_when_path_is_known() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         let (gateway, mut gateway_rx) = make_test_interface("gateway");
         actor.interfaces.insert(1, gateway);
 
@@ -11302,6 +11336,7 @@ mod tests {
     #[test]
     fn await_path_requests_unknown_path_before_waiting() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         let (gateway, mut gateway_rx) = make_test_interface("gateway");
         actor.interfaces.insert(1, gateway);
 
@@ -11323,6 +11358,7 @@ mod tests {
     #[test]
     fn transport_path_request_includes_identity_and_sixteen_byte_tag() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         actor.is_transport_enabled = true;
         actor.transport_identity_hash = Some([0x44; 16]);
         let (gateway, mut gateway_rx) = make_test_interface("gateway");
@@ -11535,6 +11571,7 @@ mod tests {
 
         let requested = [0xE0; 16];
         actor.handle_inbound_path_request(&make_path_request_payload(requested, None), 1);
+        drain_ingress_limited(&mut actor);
 
         assert!(
             boundary_rx.try_recv().is_err(),
@@ -11563,6 +11600,7 @@ mod tests {
         actor.destination_channels.insert(dest, event_tx);
 
         actor.handle_inbound_path_request(&make_path_request_payload_with_tag(dest, None, tag), 1);
+        drain_ingress_limited(&mut actor);
 
         let event = event_rx
             .try_recv()
@@ -11623,6 +11661,7 @@ mod tests {
         );
 
         actor.handle_inbound_path_request(&make_path_request_payload(dest, None), 1);
+        drain_ingress_limited(&mut actor);
 
         let queued = actor
             .announce_table
@@ -11637,6 +11676,7 @@ mod tests {
     #[test]
     fn pr_ingress_burst_does_not_block_local_client_forwarding() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
 
         let (mut local_client, _local_rx) = make_test_interface("SharedInstanceServer/client_6");
         local_client.role = InterfaceRole::LocalClient;
@@ -11647,6 +11687,7 @@ mod tests {
 
         let requested = [0xE3; 16];
         actor.handle_inbound_path_request(&make_path_request_payload(requested, None), 1);
+        drain_ingress_limited(&mut actor);
 
         gateway_rx
             .try_recv()
@@ -11750,6 +11791,7 @@ mod tests {
     #[test]
     fn outgoing_path_request_frequency_counts_direct_forwarded_and_recursive_sends() {
         let (mut direct, _tx) = TransportActor::new();
+        direct.stamp_policy.stamp_prs = false;
         let (direct_iface, mut direct_rx) = make_test_interface("direct");
         direct.interfaces.insert(1, direct_iface);
         direct.on_path_request([0x10; 16]);
@@ -11767,6 +11809,7 @@ mod tests {
         );
 
         let (mut forwarded, _tx) = TransportActor::new();
+        forwarded.stamp_policy.stamp_prs = false;
         let (mut local_client, _local_rx) = make_test_interface("SharedInstanceServer/client_7");
         local_client.role = InterfaceRole::LocalClient;
         forwarded.interfaces.insert(1, local_client);
@@ -11787,6 +11830,7 @@ mod tests {
         );
 
         let (mut recursive, _tx) = TransportActor::new();
+        recursive.stamp_policy.stamp_prs = false;
         recursive.is_transport_enabled = true;
         let (mut requestor, _requestor_rx) = make_test_interface("requestor");
         requestor.mode = InterfaceMode::Gateway;
@@ -11816,6 +11860,7 @@ mod tests {
     #[test]
     fn recursive_path_request_rewrites_requestor_transport_id() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         actor.is_transport_enabled = true;
         actor.transport_identity_hash = Some([0x44; 16]);
 
@@ -12014,6 +12059,7 @@ mod tests {
     #[test]
     fn queued_discovery_prs_emit_at_throttle_cadence() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         let (iface, mut rx) = make_test_interface("gateway");
         actor.interfaces.insert(1, iface);
         let now = now_f64();
@@ -12043,6 +12089,7 @@ mod tests {
     #[test]
     fn queued_discovery_pr_skips_blocked_interface() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         let (iface_a, mut rx_a) = make_test_interface("a");
         actor.interfaces.insert(1, iface_a);
         let (iface_b, mut rx_b) = make_test_interface("b");
@@ -12306,6 +12353,177 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A known path whose announce cannot be read is answered by ignoring the
+    /// request (Transport.path_request): no search, nothing left in flight, so
+    /// the next request reads the cache again.
+    #[test]
+    fn uncached_known_path_is_ignored_without_holding_the_in_flight_gate() {
+        for mode in [InterfaceMode::Gateway, InterfaceMode::Full] {
+            let dir = std::env::temp_dir().join(format!("rns_path_request_cache_miss_{mode:?}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut actor, _tx) = TransportActor::new();
+            actor.is_transport_enabled = true;
+            actor.transport_identity_hash = Some([0x44; 16]);
+            actor.storage_dir = Some(dir.clone());
+            actor.kd.attach_storage(&dir);
+
+            let (mut requestor, _requestor_rx) = make_test_interface("requestor");
+            requestor.mode = mode;
+            requestor.ingress = crate::ingress::IngressController::disabled();
+            actor.interfaces.insert(1, requestor);
+            let (mut boundary, mut boundary_rx) = make_test_interface("boundary");
+            boundary.mode = InterfaceMode::Boundary;
+            actor.interfaces.insert(2, boundary);
+
+            let (raw, dest) = make_valid_announce("test.path.request.cache_miss", 1);
+            let ph = rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+            let mut path_entry =
+                crate::path_table::PathEntry::new(Some([0xAB; 16]), 2, 2, InterfaceMode::Full);
+            path_entry.packet_hash = Some(ph);
+            actor.path_table.insert(dest, path_entry);
+            let request =
+                |tag: u8| make_path_request_payload_with_tag(dest, Some([0xCD; 16]), [tag; 16]);
+
+            for tag in [0xA1, 0xB2] {
+                actor.handle_inbound_path_request(&request(tag), 1);
+                assert!(boundary_rx.try_recv().is_err(), "{mode:?}");
+                assert!(actor.announce_table.get(&dest).is_none(), "{mode:?}");
+                assert!(
+                    !actor.discovery_path_requests.contains_key(&dest),
+                    "{mode:?}"
+                );
+                assert!(
+                    !actor.inflight_path_requests.contains_key(&dest),
+                    "{mode:?}"
+                );
+            }
+
+            crate::store::seed_cached_announce(&dir, &ph, &raw, None).unwrap();
+            actor.handle_inbound_path_request(&request(0xC3), 1);
+            let entry = actor
+                .announce_table
+                .get(&dest)
+                .expect("answered once readable");
+            assert_eq!(entry.retries, PATHFINDER_R, "{mode:?}");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Transport.py queues a path response with `PATHFINDER_R` retries, so
+    /// hearing other nodes answer first cancels it.
+    #[test]
+    fn overheard_answers_cancel_a_queued_path_response() {
+        for (copies, raw_hops) in [(2u8, 2u8), (1, 3)] {
+            let dir =
+                std::env::temp_dir().join(format!("rns_path_response_cancel_{copies}_{raw_hops}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut actor, _tx) = TransportActor::new();
+            actor.is_transport_enabled = true;
+            actor.transport_identity_hash = Some([0x44; 16]);
+            actor.storage_dir = Some(dir.clone());
+            actor.kd.attach_storage(&dir);
+            let (requestor, _requestor_rx) = make_test_interface("requestor");
+            actor.interfaces.insert(1, requestor);
+            let (next_hop_iface, _rx2) = make_test_interface("next_hop_iface");
+            actor.interfaces.insert(2, next_hop_iface);
+
+            let (raw, dest) = make_valid_announce("test.path.response.cancel", 1);
+            let ph = rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+            crate::store::seed_cached_announce(&dir, &ph, &raw, None).unwrap();
+            let mut path_entry =
+                crate::path_table::PathEntry::new(Some([0xAB; 16]), 2, 2, InterfaceMode::Gateway);
+            path_entry.packet_hash = Some(ph);
+            // The path came from this announce, so the copies heard below are replays.
+            let blob_at = rns_wire::constants::HEADER_MINSIZE + 64 + 10;
+            path_entry.add_random_blob(raw[blob_at..blob_at + 10].try_into().unwrap());
+            actor.path_table.insert(dest, path_entry);
+
+            actor.handle_inbound_path_request(&make_path_request_payload(dest, None), 1);
+            assert!(actor.announce_table.get(&dest).is_some());
+
+            for relay in 0..copies {
+                let mut heard = vec![raw[0] | 0x50, raw_hops];
+                heard.extend_from_slice(&[0x60 + relay; 16]);
+                heard.extend_from_slice(&raw[2..]);
+                actor.on_inbound(InboundPacket {
+                    raw: Bytes::from(heard),
+                    interface_id: 1,
+                    rssi: None,
+                    snr: None,
+                    q: None,
+                });
+            }
+            assert!(
+                actor.announce_table.get(&dest).is_none(),
+                "copies={copies} raw_hops={raw_hops}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A requester repeating faster than the grace still gets an answer: the
+    /// queued answer keeps its time instead of restarting the grace.
+    #[test]
+    fn repeated_path_requests_do_not_postpone_the_answer() {
+        let dir = std::env::temp_dir().join("rns_path_response_repeat");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (mut actor, _tx) = TransportActor::new();
+        actor.is_transport_enabled = true;
+        actor.transport_identity_hash = Some([0x44; 16]);
+        actor.storage_dir = Some(dir.clone());
+        actor.kd.attach_storage(&dir);
+        let (mut requestor, mut requestor_rx) = make_test_interface("requestor");
+        requestor.ingress = crate::ingress::IngressController::disabled();
+        actor.interfaces.insert(1, requestor);
+        let (next_hop_iface, _rx2) = make_test_interface("next_hop_iface");
+        actor.interfaces.insert(2, next_hop_iface);
+
+        let (raw, dest) = make_valid_announce("test.path.response.repeat", 1);
+        let ph = rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+        crate::store::seed_cached_announce(&dir, &ph, &raw, None).unwrap();
+        let mut path_entry =
+            crate::path_table::PathEntry::new(Some([0xAB; 16]), 2, 2, InterfaceMode::Gateway);
+        path_entry.packet_hash = Some(ph);
+        actor.path_table.insert(dest, path_entry);
+
+        // Requests every 0.5 s, ticks every 0.25 s: no tick falls inside a
+        // restarted 0.4 s grace.
+        let start = now_f64();
+        let clock = crate::test_clock::Clock::at(start);
+        actor.last_announces_check = start;
+        let mut answered = false;
+        for step in 0..=80u8 {
+            clock.set(start + f64::from(step) * 0.05);
+            if step % 10 == 0 {
+                let tag = [step.wrapping_add(1); 16];
+                actor.handle_inbound_path_request(
+                    &make_path_request_payload_with_tag(dest, None, tag),
+                    1,
+                );
+            }
+            if step % 5 == 0 {
+                actor.on_tick();
+            }
+            while let Ok(sent) = requestor_rx.try_recv() {
+                let (header, _) = rns_wire::header::PacketHeader::unpack(&sent).unwrap();
+                answered |= header.destination_hash == dest
+                    && header.context == rns_wire::context::PacketContext::PathResponse;
+            }
+            if answered {
+                break;
+            }
+        }
+        assert!(answered, "a path response reaches the requester");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn known_path_response_restores_displaced_announce() {
         let dir = std::env::temp_dir().join("rns_path_request_held");
@@ -12365,6 +12583,8 @@ mod tests {
                 block_rebroadcast: false,
                 attached_interface: None,
                 source_interface: Some(2),
+                packet_hash: [0; 32],
+                dedup_interfaces: Vec::new(),
             },
         );
 
@@ -12526,6 +12746,7 @@ mod tests {
     #[test]
     fn local_client_path_request_forwards_without_transport_mode() {
         let (mut actor, _tx) = TransportActor::new();
+        actor.stamp_policy.stamp_prs = false;
         let (mut local_client, _local_rx) = make_test_interface("SharedInstanceServer/client_4");
         local_client.role = InterfaceRole::LocalClient;
         actor.interfaces.insert(1, local_client);
@@ -12622,10 +12843,13 @@ mod tests {
         actor.on_tick();
         let response = external_rx
             .try_recv()
-            .expect("the announce table rebroadcasts the local-client path response");
+            .expect("the announce table answers the requester");
         let (header, _) = rns_wire::header::PacketHeader::unpack(&response).unwrap();
         assert_eq!(header.destination_hash, dest);
-        assert_eq!(header.context, rns_wire::context::PacketContext::None);
+        assert_eq!(
+            header.context,
+            rns_wire::context::PacketContext::PathResponse
+        );
         assert_eq!(
             header.flags.header_type,
             rns_wire::flags::HeaderType::Header2
@@ -13006,6 +13230,7 @@ mod tests {
             rns_wire::context::PacketContext::PathResponse,
         );
         let expected_hash = rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+        let expected_emitted = announce_emitted_from_raw(&raw).unwrap();
         actor.on_inbound(crate::messages::InboundPacket {
             raw,
             interface_id: 1,
@@ -13024,6 +13249,43 @@ mod tests {
         assert_eq!(event.destination_hash, dest_hash);
         assert_eq!(event.announce_packet_hash, expected_hash);
         assert!(event.is_path_response);
+        assert_eq!(event.emitted, expected_emitted);
+    }
+
+    #[test]
+    fn handler_event_carries_the_stamped_emission_time() {
+        let (mut actor, _tx) = TransportActor::new();
+        let (entry, _rx) = make_test_interface("test_iface");
+        actor.interfaces.insert(1, entry);
+
+        let (htx, mut hrx) = mpsc::channel(8);
+        actor.announce_handlers.push(AnnounceHandlerRegistration {
+            id: crate::messages::AnnounceHandlerId(0),
+            ownership: AnnounceHandlerOwnership::Subscription,
+            aspect_filter: None,
+            receive_path_responses: false,
+            tx: htx,
+            dropped_events: Arc::new(AtomicU64::new(0)),
+            paused: Arc::new(AtomicBool::new(false)),
+        });
+
+        let emitted = 1_700_000_000;
+        let identity = rns_identity::identity::Identity::new();
+        let (raw, _) = make_announce_for_with_random_blob(
+            &identity,
+            "test.emitted",
+            1,
+            random_blob(0x33, emitted),
+        );
+        actor.on_inbound(crate::messages::InboundPacket {
+            raw,
+            interface_id: 1,
+            rssi: None,
+            snr: None,
+            q: None,
+        });
+
+        assert_eq!(hrx.try_recv().unwrap().emitted, emitted);
     }
 
     #[test]

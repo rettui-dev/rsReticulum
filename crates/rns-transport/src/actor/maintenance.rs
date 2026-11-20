@@ -93,9 +93,10 @@ impl TransportActor {
                         e.source_interface,
                         e.attached_interface,
                         e.block_rebroadcast,
+                        e.dedup_interfaces.clone(),
                     )
                 });
-                if let Some((raw, _source_iface, Some(attached_interface), true)) = send_info {
+                if let Some((raw, _source_iface, Some(attached_interface), true, _)) = send_info {
                     let timestamp = self.announce_table.get(&hash).unwrap().timestamp;
                     self.admit_cached_response(
                         *hash.as_bytes(),
@@ -112,8 +113,8 @@ impl TransportActor {
                 // The helper excludes an exact shared IPC peer and applies
                 // mode policy. A broadcast radio may need same-interface
                 // retransmission to reach a different physical neighbor.
-                if let Some((raw, source_iface, _, _)) = send_info {
-                    self.broadcast_announce_on_interfaces(&raw, source_iface);
+                if let Some((raw, source_iface, _, _, skip)) = send_info {
+                    self.broadcast_announce_skipping(&raw, source_iface, &skip);
                 }
             }
             self.announce_table.cull_exhausted(PATHFINDER_R);
@@ -250,15 +251,17 @@ impl TransportActor {
         };
         let check_unused = now > self.path_pool_last_checked + PATH_POOL_CHECK_INTERVAL;
         let interfaces = &self.interfaces;
-        let (removed, unused) = self.path_table.cull(now, linger, check_unused, |id| {
-            interfaces.get(&id).map(|entry| entry.bitrate)
-        });
-        if let Some(unused) = unused {
+        let (removed, unused) =
+            self.path_table
+                .cull(now, linger, check_unused, self.hop_limiter, |id| {
+                    interfaces.get(&id).map(|entry| entry.bitrate)
+                });
+        if let Some((unused, target)) = unused {
             self.path_pool_last_checked = now;
-            if unused > PATH_POOL_UNUSED_TARGET {
+            if unused > target {
                 debug!(
-                    culled = unused - PATH_POOL_UNUSED_TARGET,
-                    "culled never-used paths to reach the pool size target"
+                    culled = unused - target,
+                    target, "culled never-used paths to reach the pool size target"
                 );
             }
         }
@@ -360,7 +363,8 @@ impl TransportActor {
             should_request = true;
         } else if !path_request_throttle {
             if expired_link.taken_hops == 0 {
-                should_request = true;
+                // Transport.py: a local client's Link to a 0-hop destination asks nothing.
+                should_request = self.path_table.hops_to(&destination_hash) != Some(0);
             } else if self.path_table.hops_to(&destination_hash) == Some(1)
                 || expired_link.taken_hops == 1
             {
@@ -557,15 +561,29 @@ impl TransportActor {
     }
 
     /// Python's interface job (Transport.py): re-evaluate both burst
-    /// limiters, then release at most one held announce per interface.
+    /// limiters, then, when a release is due, cull the held announces that
+    /// can no longer update a path and release at most one per interface.
     fn process_held_announces(&mut self, _now: f64) {
         let iface_ids: Vec<InterfaceId> = self.interfaces.keys().copied().collect();
         for iface_id in iface_ids {
-            let released = self.interfaces.get_mut(&iface_id).and_then(|iface| {
+            let due = self.interfaces.get_mut(&iface_id).is_some_and(|iface| {
                 iface.ingress.should_ingress_limit();
                 iface.ingress.should_ingress_limit_pr();
-                iface.ingress.try_release_held()
+                iface.ingress.release_due()
             });
+            if !due {
+                continue;
+            }
+            let culled: Vec<[u8; 16]> = self.interfaces[&iface_id]
+                .ingress
+                .held_announces()
+                .filter(|held| !self.held_announce_is_useful(held))
+                .map(|held| held.destination_hash)
+                .collect();
+            let released = self
+                .interfaces
+                .get_mut(&iface_id)
+                .and_then(|iface| iface.ingress.cull_and_release(&culled));
 
             if let Some(announce) = released {
                 pathing!(
@@ -844,6 +862,34 @@ mod cleanup_tests {
         assert!(!actor.queue_discovery_path_request([0x31; 16], Some(2), 2.0));
         assert!(actor.queue_discovery_path_request([0x32; 16], None, 3.0));
         assert_eq!(actor.pending_discovery_prs.len(), 2);
+    }
+
+    /// Transport.py 1.6.1 (5bd93ad9): a local client's unproven Link to a
+    /// 0-hop destination neither asks for a path nor expires it.
+    #[test]
+    fn local_client_link_to_a_local_destination_asks_nothing() {
+        let now = now_f64();
+        for (hops, asks) in [(0, false), (2, true)] {
+            let (mut actor, _tx) = TransportActor::new();
+            let dest = [0x33; 16];
+            actor
+                .path_table
+                .insert(dest, PathEntry::new(None, hops, 1, InterfaceMode::Full));
+            actor.handle_expired_unvalidated_link(
+                crate::link_table::ExpiredLink {
+                    next_hop: None,
+                    interface_id: 1,
+                    remaining_hops: hops,
+                    destination_hash: dest,
+                    receiving_interface: 2,
+                    taken_hops: 0,
+                },
+                now,
+            );
+            assert_eq!(!actor.pending_discovery_prs.is_empty(), asks, "hops {hops}");
+            // A leaf drops the path it asks for.
+            assert_eq!(actor.path_table.has_path(&dest), !asks, "hops {hops}");
+        }
     }
 
     /// Transport.py: one cull pass removes every

@@ -13,11 +13,13 @@ impl TransportActor {
                     .path_table
                     .iter_live()
                     .map(|(hash, entry)| {
-                        let iface_name = self
-                            .interfaces
-                            .get(&entry.interface_id)
+                        let iface = self.interfaces.get(&entry.interface_id);
+                        let iface_name = iface
                             .map(|e| e.name.clone())
                             .unwrap_or_else(|| format!("interface_{}", entry.interface_id));
+                        let interface_hash = crate::persistence::interface_hash_from_name(
+                            iface.map_or(iface_name.as_str(), |e| e.upstream_name()),
+                        );
                         let hash = hash.into_bytes();
                         let known = self.recent_announces.get(&hash);
                         PathTableRpcEntry {
@@ -30,6 +32,8 @@ impl TransportActor {
                             used: entry.used,
                             lr_cost: known.and_then(|k| k.lr_cost),
                             interface: iface_name,
+                            interface_hash,
+                            state: self.path_table.get_state(&hash),
                             interface_id: entry.interface_id,
                             interface_mode: self
                                 .interfaces
@@ -59,11 +63,7 @@ impl TransportActor {
                             .as_ref()
                             .map(|o| o.load(std::sync::atomic::Ordering::Relaxed))
                             .unwrap_or(true);
-                        let rx_bytes = entry
-                            .rxb
-                            .as_ref()
-                            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                            .unwrap_or(0);
+                        let rx_bytes = entry.received.accepted;
                         let tx_bytes = entry
                             .txb
                             .as_ref()
@@ -93,6 +93,7 @@ impl TransportActor {
                             .get(&iface_id)
                             .copied()
                             .unwrap_or_default();
+                        let speeds = self.traffic_count.speeds.get(&iface_id).copied();
                         // Python publishes IFAC only for an interface that has it.
                         let ifac_signature = entry.ifac_signature();
                         let has_ifac = entry.ifac_key.is_some();
@@ -101,6 +102,8 @@ impl TransportActor {
                             name: entry.name.clone(),
                             rx_bytes,
                             tx_bytes,
+                            filtered_rx_bytes: entry.received.filtered,
+                            filtered_tx_bytes: 0,
                             rx_rate: 0,
                             tx_rate: 0,
                             online,
@@ -145,6 +148,7 @@ impl TransportActor {
                             announces_sent: entry.ingress.announces_sent(),
                             path_requests_received: entry.ingress.path_requests_received(),
                             path_requests_sent: entry.ingress.path_requests_sent(),
+                            announces_filtered: entry.ingress.announces_filtered(),
                             protocol_violations: entry.protocol_violations,
                             ifac_violations: entry.ifac_violations,
                             packet_filter_hits: entry.packet_filter_hits,
@@ -157,7 +161,8 @@ impl TransportActor {
                                 .inspection
                                 .as_ref()
                                 .and_then(|source| source.identity().cloned()),
-                            speeds: self.traffic_count.speeds.get(&iface_id).copied(),
+                            speeds: speeds.map(|s| [s[0], s[1], s[2], s[3], s[4], s[5]]),
+                            filtered_speeds: speeds.map(|s| [s[6], s[7]]),
                             announce_rx_bytes: arxb,
                             announce_tx_bytes: atxb,
                             path_request_rx_bytes: prxb,
@@ -174,6 +179,14 @@ impl TransportActor {
                             tx_stalled: inspection.tx_stalled,
                             tx_buffered: inspection.tx_buffered,
                             radio: inspection.radio,
+                            last_connect_error: inspection.last_connect_error.map(str::to_string),
+                            connect_failures: inspection.connect_failures,
+                            tunnel_id: self
+                                .tunnel_table
+                                .interface_tunnel(iface_id)
+                                .or(entry.tunnel.local_tunnel_id),
+                            remote_transport_id: entry.tunnel.remote_transport,
+                            remote_transport: entry.tunnel.remote_info.clone(),
                         })
                     })
                     .collect();
@@ -183,6 +196,9 @@ impl TransportActor {
             }
             TransportQuery::GetTrafficTotals => {
                 TransportQueryResponse::TrafficTotals(self.traffic_totals())
+            }
+            TransportQuery::GetLinkDistribution => {
+                TransportQueryResponse::LinkDistribution(self.link_distribution())
             }
             TransportQuery::GetRateTable => {
                 let entries: Vec<RateTableRpcEntry> = self
@@ -450,6 +466,7 @@ impl TransportActor {
                 for dest in dropped {
                     self.path_table.remove(&dest);
                 }
+                self.detach_blackholed_tunnel_peers();
                 self.state_dirty = true;
                 self.publish_blackhole_snapshot();
                 TransportQueryResponse::OptBoolResult(Some(true))
@@ -510,11 +527,7 @@ impl TransportActor {
                             .as_ref()
                             .map(|o| o.load(std::sync::atomic::Ordering::Relaxed))
                             .unwrap_or(true);
-                        let rx = entry
-                            .rxb
-                            .as_ref()
-                            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                            .unwrap_or(0);
+                        let rx = entry.received.accepted;
                         let tx = entry
                             .txb
                             .as_ref()
@@ -681,6 +694,22 @@ impl TransportActor {
                 self.cleanup_known_destinations(crate::actor::now_f64());
                 TransportQueryResponse::IntResult(self.recent_announces.len() as i64)
             }
+            TransportQuery::GetKnownDestinations => {
+                let mut rows: Vec<_> = self
+                    .recent_announces
+                    .values()
+                    .filter_map(super::store_worker::known_destination_row)
+                    .collect();
+                rows.sort_by_key(|row| row.destination_hash);
+                TransportQueryResponse::KnownDestinations(rows)
+            }
+            TransportQuery::KnownDestinationsLoaded => {
+                TransportQueryResponse::BoolResult(self.kd.loaded)
+            }
+            TransportQuery::LoadKnownDestinations { rows } => {
+                self.merge_known_destinations(rows);
+                TransportQueryResponse::Ok
+            }
             TransportQuery::ResolveIdentityHash { input } => {
                 // First treat input as a destination hash.
                 if let Some(entry) = self.recent_announces.get(&input)
@@ -808,10 +837,14 @@ pub(super) enum InterfaceEvent {
     SentPathRequest,
 }
 
+/// Byte counters the traffic count samples: Python's `rxb`, `txb`, `arxb`,
+/// `atxb`, `prxb`, `ptxb`, `frxb` and `ftxb`.
+const SAMPLED: usize = 8;
+
 #[derive(Debug, Clone, Copy)]
 struct TrafficSample {
     at: std::time::Instant,
-    bytes: [u64; 6],
+    bytes: [u64; SAMPLED],
 }
 
 /// Python `Transport.count_traffic_loop` state and the packet counters it
@@ -821,10 +854,12 @@ pub(super) struct TrafficCount {
     started: std::time::Instant,
     totals: TrafficTotalsRpcEntry,
     samples: HashMap<InterfaceId, TrafficSample>,
-    speeds: HashMap<InterfaceId, [f64; 6]>,
+    speeds: HashMap<InterfaceId, [f64; SAMPLED]>,
     /// Python `r_stat_rssi`, `r_stat_snr` and `r_stat_q` per interface.
     signal: HashMap<InterfaceId, PacketMetrics>,
     last_pps: Option<(std::time::Instant, u64, u64)>,
+    /// `link_rxb` and `link_txb` at `last_pps`.
+    last_link_bytes: (u64, u64),
     last_count: f64,
 }
 
@@ -837,6 +872,7 @@ impl Default for TrafficCount {
             speeds: HashMap::new(),
             signal: HashMap::new(),
             last_pps: None,
+            last_link_bytes: (0, 0),
             last_count: 0.0,
         }
     }
@@ -869,20 +905,91 @@ impl TransportActor {
         else {
             return;
         };
-        match event {
-            InterfaceEvent::ReceivedAnnounce => parent.ingress.spawned_received_announce(size),
-            InterfaceEvent::SentAnnounce => parent.ingress.spawned_sent_announce(size),
-            InterfaceEvent::ReceivedPathRequest => {
+        // AutoInterface keeps the base Interface counters, so its peers' events
+        // count on it too (AutoInterface.py, Interface.py).
+        let counts_children = parent
+            .upstream_identity()
+            .is_some_and(|identity| identity.class_name == "AutoInterface");
+        match (event, counts_children) {
+            (InterfaceEvent::ReceivedAnnounce, true) => {
+                parent.ingress.received_announce_bytes(size)
+            }
+            (InterfaceEvent::SentAnnounce, true) => parent.ingress.sent_announce_bytes(size),
+            (InterfaceEvent::ReceivedPathRequest, true) => {
+                parent.ingress.received_path_request_bytes(size)
+            }
+            (InterfaceEvent::SentPathRequest, true) => parent.ingress.sent_path_request_bytes(size),
+            (InterfaceEvent::ReceivedAnnounce, false) => {
+                parent.ingress.spawned_received_announce(size)
+            }
+            (InterfaceEvent::SentAnnounce, false) => parent.ingress.spawned_sent_announce(size),
+            (InterfaceEvent::ReceivedPathRequest, false) => {
                 parent.ingress.spawned_received_path_request(size)
             }
-            InterfaceEvent::SentPathRequest => parent.ingress.spawned_sent_path_request(size),
+            (InterfaceEvent::SentPathRequest, false) => {
+                parent.ingress.spawned_sent_path_request(size)
+            }
         }
     }
 
-    /// Python `Transport.rx_packets += 1` once a packet passes the packet
-    /// filter (Transport.py).
+    /// Python `Interface.filtered_announce`: the interface, its parent and the
+    /// transport total (Interface.py).
+    pub(super) fn filtered_announce(&mut self, id: InterfaceId) {
+        let Some(entry) = self.interfaces.get_mut(&id) else {
+            return;
+        };
+        entry.ingress.filtered_announce();
+        let parent_id = entry.parent_id;
+        self.traffic_count.totals.announce_filtered_packets += 1;
+        if let Some(parent) = parent_id.and_then(|parent| self.interfaces.get_mut(&parent)) {
+            parent.ingress.filtered_announce();
+        }
+    }
+
+    /// Python 1.6.1 `Transport.rx_packets += 1` once a packet passes
+    /// preprocessing (Transport.py:2266).
     pub(super) fn count_rx_packet(&mut self) {
         self.traffic_count.totals.rx_packets += 1;
+    }
+
+    /// Python 1.6.1 `link_rxb` and `link_txb` (Transport.py, Link.py, Packet.py).
+    pub(super) fn count_link_bytes(&mut self, rx: usize, tx: usize) {
+        let totals = &mut self.traffic_count.totals;
+        totals.lrxb = totals.lrxb.saturating_add(rx as u64);
+        totals.ltxb = totals.ltxb.saturating_add(tx as u64);
+    }
+
+    /// Python `Transport.link_distribution()`: every link table entry is a
+    /// relayed Link (Transport.py:3786-3814).
+    fn link_distribution(&self) -> Vec<crate::messages::LinkDistributionRpcEntry> {
+        let mut by_destination: HashMap<[u8; 16], crate::messages::LinkDistributionRpcEntry> =
+            HashMap::new();
+        for (_, link) in self.link_table.iter() {
+            let entry = by_destination
+                .entry(link.destination_hash)
+                .or_insert_with(|| crate::messages::LinkDistributionRpcEntry {
+                    destination_hash: link.destination_hash,
+                    ..Default::default()
+                });
+            entry.traffic = entry.traffic.saturating_add(link.traffic);
+            if link.validated {
+                entry.active += 1;
+            } else {
+                entry.pending += 1;
+            }
+            if let Some(interface) = self.interfaces.get(&link.receiving_interface) {
+                let hash = rns_crypto::sha::sha256(interface.upstream_name().as_bytes());
+                if !entry.from_interfaces.contains(&hash) {
+                    entry.from_interfaces.push(hash);
+                }
+            }
+        }
+        let mut entries: Vec<_> = by_destination.into_values().collect();
+        for entry in &mut entries {
+            entry.from_interfaces.sort_unstable();
+        }
+        entries.sort_unstable_by_key(|entry| entry.destination_hash);
+        entries
     }
 
     /// Python `Transport.tx_packets += 1` per `Transport.transmit` (Transport.py).
@@ -933,8 +1040,8 @@ impl TransportActor {
         count
             .signal
             .retain(|id, _| self.interfaces.contains_key(id));
-        let mut deltas = [0u64; 6];
-        let mut speeds = [0f64; 6];
+        let mut deltas = [0u64; SAMPLED];
+        let mut speeds = [0f64; SAMPLED];
         let mut freqs = [0f64; 4];
         let mut measured = false;
         for (&id, entry) in &mut self.interfaces {
@@ -942,7 +1049,16 @@ impl TransportActor {
                 continue;
             }
             let (arxb, atxb, prxb, ptxb) = entry.ingress.announce_and_path_request_bytes();
-            let bytes = [load(&entry.rxb), load(&entry.txb), arxb, atxb, prxb, ptxb];
+            let bytes = [
+                entry.received.accepted,
+                load(&entry.txb),
+                arxb,
+                atxb,
+                prxb,
+                ptxb,
+                entry.received.filtered,
+                0,
+            ];
             let Some(previous) = count.samples.insert(id, TrafficSample { at, bytes }) else {
                 continue;
             };
@@ -950,8 +1066,8 @@ impl TransportActor {
             if elapsed <= 0.0 {
                 continue;
             }
-            let mut interface_speeds = [0f64; 6];
-            for i in 0..6 {
+            let mut interface_speeds = [0f64; SAMPLED];
+            for i in 0..SAMPLED {
                 let delta = bytes[i].saturating_sub(previous.bytes[i]);
                 deltas[i] += delta;
                 interface_speeds[i] = (delta as f64 * 8.0) / elapsed;
@@ -972,8 +1088,12 @@ impl TransportActor {
                 ((totals.rx_packets.saturating_sub(rxp)) as f64 / elapsed).round() as u64;
             totals.txpps =
                 ((totals.tx_packets.saturating_sub(txp)) as f64 / elapsed).round() as u64;
+            let (lrxb, ltxb) = count.last_link_bytes;
+            totals.lrxs = totals.lrxb.saturating_sub(lrxb) as f64 * 8.0 / elapsed;
+            totals.ltxs = totals.ltxb.saturating_sub(ltxb) as f64 * 8.0 / elapsed;
         }
         count.last_pps = Some((at, totals.rx_packets, totals.tx_packets));
+        count.last_link_bytes = (totals.lrxb, totals.ltxb);
         totals.measured = measured;
         totals.rxb += deltas[0];
         totals.txb += deltas[1];
@@ -981,6 +1101,8 @@ impl TransportActor {
         totals.atxb += deltas[3];
         totals.prxb += deltas[4];
         totals.ptxb += deltas[5];
+        totals.frxb += deltas[6];
+        totals.ftxb += deltas[7];
         [
             totals.rxs,
             totals.txs,
@@ -988,6 +1110,8 @@ impl TransportActor {
             totals.atxs,
             totals.prxs,
             totals.ptxs,
+            totals.frxs,
+            totals.ftxs,
         ] = speeds;
         [totals.arxf, totals.atxf, totals.prxf, totals.ptxf] = freqs;
     }
@@ -1141,6 +1265,7 @@ mod tests {
             receiving_owner: None,
             requested_mode: 1,
             accepted_mtu_ceiling: 500,
+            traffic: 0,
         }
     }
 

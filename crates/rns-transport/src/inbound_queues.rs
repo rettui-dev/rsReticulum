@@ -85,6 +85,18 @@ pub(crate) enum Queued {
     Message(Box<TransportMessage>),
     /// A held announce the interface released (Interface.py).
     ReleasedAnnounce(crate::ingress::HeldAnnounce),
+    /// A path request classified during its interface's burst, gates passed.
+    PathRequest(Box<PendingPathRequest>),
+}
+
+/// A path request past the inbound gates, as `Transport.path_request` takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingPathRequest {
+    pub(crate) interface_id: crate::messages::InterfaceId,
+    pub(crate) destination: [u8; 16],
+    pub(crate) requestor: Option<[u8; 16]>,
+    pub(crate) tag: [u8; 16],
+    pub(crate) ext: Option<[u8; 16]>,
 }
 
 pub(crate) struct InboundReceivers {
@@ -121,14 +133,15 @@ impl InboundReceivers {
     }
 
     /// Queue an item as ingress limited, dropping and counting it when that
-    /// queue is full (Transport.py).
-    pub(crate) fn push_ingress_limited(&mut self, queues: &InboundQueues, event: Queued) {
+    /// queue is full (Transport.py); false when it was dropped.
+    pub(crate) fn push_ingress_limited(&mut self, queues: &InboundQueues, event: Queued) -> bool {
         if self.ingress_limited.len() >= queues.lengths.il {
             queues.count_drop(TrafficClass::IngressLimited);
-        } else {
-            self.ingress_limited.push_back(event);
-            queues.set_ingress_limited_height(self.ingress_limited.len());
+            return false;
         }
+        self.ingress_limited.push_back(event);
+        queues.set_ingress_limited_height(self.ingress_limited.len());
+        true
     }
 }
 

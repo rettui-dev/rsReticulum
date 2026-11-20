@@ -13,6 +13,19 @@ enum InboundOrigin {
     CachedPacket,
 }
 
+/// Python 1.6.1's verdict on one inbound frame (`Transport.inbound`): filtered
+/// unless preprocessing admits it.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(super) enum InboundVerdict {
+    #[default]
+    Filtered,
+    /// Admitted, and counted in `rx_packets`.
+    Accepted,
+    /// Admitted without reaching `rx_packets`: a path request batched into one
+    /// already in flight (Transport.py:2256).
+    Batched,
+}
+
 /// A transit link proof's verdict; only a bad signature is a protocol
 /// violation (Transport.py).
 #[derive(PartialEq, Eq)]
@@ -43,13 +56,13 @@ impl TransportActor {
         fields(interface_id = packet.interface_id, raw_len = packet.raw.len()),
     )]
     pub(super) fn on_inbound(&mut self, packet: crate::messages::InboundPacket) {
-        self.on_inbound_inner(packet, InboundOrigin::Wire);
+        self.on_inbound_counted(packet, InboundOrigin::Wire);
     }
 
     /// An announce the ingress controller held, released for processing; it
-    /// can be held again (Interface.py).
+    /// can be held again, and counts again (Interface.py).
     pub(super) fn on_released_announce(&mut self, announce: crate::ingress::HeldAnnounce) {
-        self.on_inbound_inner(
+        self.on_inbound_counted(
             crate::messages::InboundPacket {
                 raw: announce.raw,
                 interface_id: announce.receiving_interface_id,
@@ -69,8 +82,8 @@ impl TransportActor {
         }
     }
 
-    /// Upstream drops stamp and blackhole rejections silently; anything else
-    /// is a protocol violation (Transport.py).
+    /// Upstream counts stamp and blackhole rejections as filtered; anything
+    /// else is a protocol violation (Transport.py).
     fn reject_announce(
         &mut self,
         header: &rns_wire::header::PacketHeader,
@@ -89,6 +102,8 @@ impl TransportActor {
         );
         if reason == InvalidAnnounce::Invalid {
             self.protocol_violation(interface_id);
+        } else {
+            self.filtered_announce(interface_id);
         }
     }
 
@@ -128,7 +143,7 @@ impl TransportActor {
         if raw.len() > 500 {
             return;
         }
-        self.on_inbound_inner(
+        self.on_inbound_counted(
             crate::messages::InboundPacket {
                 raw,
                 interface_id: 0,
@@ -138,6 +153,42 @@ impl TransportActor {
             },
             InboundOrigin::CachedPacket,
         );
+    }
+
+    /// Python `Transport.inbound`: each frame counts once, on its interface and
+    /// parent, as accepted or filtered bytes; cache replays are not counted.
+    fn on_inbound_counted(
+        &mut self,
+        packet: crate::messages::InboundPacket,
+        origin: InboundOrigin,
+    ) {
+        let (interface_id, len) = (packet.interface_id, packet.raw.len() as u64);
+        if self.is_detaching(interface_id) {
+            return;
+        }
+        let outer = std::mem::take(&mut self.inbound_verdict);
+        self.on_inbound_inner(packet, origin);
+        let verdict = std::mem::replace(&mut self.inbound_verdict, outer);
+        if origin == InboundOrigin::CachedPacket {
+            return;
+        }
+        if verdict == InboundVerdict::Accepted {
+            self.count_rx_packet();
+        }
+        let accepted = verdict != InboundVerdict::Filtered;
+        let Some(entry) = self.interfaces.get_mut(&interface_id) else {
+            return;
+        };
+        let parent = entry.parent_id;
+        entry.received.count(len, accepted);
+        if let Some(parent) = parent.and_then(|id| self.interfaces.get_mut(&id)) {
+            parent.received.count(len, accepted);
+        }
+    }
+
+    /// Python's `preprocess_inbound` verdict on the frame being processed.
+    pub(super) fn set_inbound_verdict(&mut self, verdict: InboundVerdict) {
+        self.inbound_verdict = verdict;
     }
 
     fn on_inbound_inner(&mut self, packet: crate::messages::InboundPacket, origin: InboundOrigin) {
@@ -249,8 +300,15 @@ impl TransportActor {
             return;
         }
 
-        // Transport.HOP_LIMITER, on wire hops (Transport.py).
-        if parsed.hops >= self.hop_limiter {
+        // Interface.hop_limiter, then Transport.HOP_LIMITER, on wire hops (Transport.py).
+        let interface_limit = self
+            .interfaces
+            .get(&packet.interface_id)
+            .and_then(|entry| entry.hop_limiter)
+            .filter(|limit| *limit > 0);
+        if interface_limit.is_some_and(|limit| parsed.hops >= limit)
+            || parsed.hops >= self.hop_limiter
+        {
             trace!(
                 hops = parsed.hops,
                 interface_id = packet.interface_id,
@@ -378,22 +436,19 @@ impl TransportActor {
             }
         }
 
-        if origin != InboundOrigin::CachedPacket {
-            self.count_rx_packet();
+        // Python 1.6.1 admits announces and path requests at the end of their
+        // own gates, everything else here (Transport.py:2266).
+        let path_request = parsed.flags.packet_type != rns_wire::flags::PacketType::Announce
+            && parsed.destination_hash == Self::path_request_dest_hash();
+        if parsed.flags.packet_type != rns_wire::flags::PacketType::Announce && !path_request {
+            self.set_inbound_verdict(InboundVerdict::Accepted);
         }
 
-        // Destination-type filtering runs after the packet filter and before
-        // the hash is remembered (Transport.py).
+        // Announce gates run after the packet filter and before the hash is
+        // remembered (Transport.py).
         if parsed.flags.packet_type == rns_wire::flags::PacketType::Announce
-            && !self.admit_announce_type(&raw[data_offset..], parsed.hops, packet.interface_id)
+            && !self.admit_announce_ingress(&raw, &parsed, data_offset, packet.interface_id)
         {
-            return;
-        }
-        // Transport.py: announce frames above the base MTU.
-        if parsed.flags.packet_type == rns_wire::flags::PacketType::Announce
-            && raw.len() > rns_wire::constants::MTU
-        {
-            self.protocol_violation(packet.interface_id);
             return;
         }
 
@@ -430,28 +485,46 @@ impl TransportActor {
         }
     }
 
-    /// Python's announce ingress filter: a short name hash is a protocol
-    /// violation, blocked and unrequired types are dropped silently.
-    fn admit_announce_type(
+    /// Python's announce ingress in `preprocess_inbound`, in its order: the
+    /// frame and payload sizes (protocol violations), a blocked type (silent),
+    /// an unrequired type (filtered), then the prefilter (Transport.py).
+    fn admit_announce_ingress(
         &mut self,
-        payload: &[u8],
-        wire_hops: u8,
+        raw: &[u8],
+        header: &rns_wire::header::PacketHeader,
+        data_offset: usize,
         interface_id: InterfaceId,
     ) -> bool {
         use crate::destination_filter::{AnnounceSource, NAME_HASH_LEN, NameHash};
-        const KEYSIZE: usize = 64;
-        let Some(name_hash) = payload
-            .get(KEYSIZE..KEYSIZE + NAME_HASH_LEN)
-            .and_then(|bytes| NameHash::try_from(bytes).ok())
-        else {
+        use rns_wire::constants::{KEYSIZE, MTU, TRUNCATED_HASHLENGTH};
+        const KEY_LEN: usize = KEYSIZE / 8;
+        const RANDOM_BLOB_LEN: usize = 10;
+        let payload = &raw[data_offset..];
+        // A HEADER_1 announce must leave room for a relay's transport id.
+        let oversize = raw.len() > MTU
+            || (header.flags.header_type == rns_wire::flags::HeaderType::Header1
+                && raw.len() > MTU - TRUNCATED_HASHLENGTH / 8);
+        if oversize || payload.len() < KEY_LEN + NAME_HASH_LEN + RANDOM_BLOB_LEN {
             debug!(
                 interface_id,
-                size = payload.len(),
-                "malformed announce packet"
+                frame = raw.len(),
+                payload = payload.len(),
+                "announce size violation"
             );
             self.protocol_violation(interface_id);
             return false;
-        };
+        }
+        let name_hash: NameHash = payload[KEY_LEN..KEY_LEN + NAME_HASH_LEN]
+            .try_into()
+            .expect("payload length checked");
+        if self.destination_filter.is_blocked(&name_hash) {
+            trace!(
+                interface_id,
+                destination_type = self.destination_filter.type_name(&name_hash),
+                "announce dropped by destination type filter"
+            );
+            return false;
+        }
         let source = if self.is_local_client_interface(interface_id) {
             AnnounceSource::LocalClient
         } else if self.is_shared_instance_peer_interface(interface_id) {
@@ -459,17 +532,102 @@ impl TransportActor {
         } else {
             AnnounceSource::Other
         };
-        let admitted = self
+        if !self
             .destination_filter
-            .admits(&name_hash, source, wire_hops);
-        if !admitted {
+            .admits(&name_hash, source, header.hops)
+        {
             trace!(
                 interface_id,
-                destination_type = self.destination_filter.type_name(&name_hash),
-                "announce dropped by destination type filter"
+                destination_type = self.destination_filter.pretty_name(&name_hash),
+                "announce filtered as not required"
             );
+            self.filtered_announce(interface_id);
+            return false;
         }
-        admitted
+        let blob_at = KEY_LEN + NAME_HASH_LEN;
+        let random_blob: [u8; RANDOM_BLOB_LEN] = payload[blob_at..blob_at + RANDOM_BLOB_LEN]
+            .try_into()
+            .expect("payload length checked");
+        if !self.prefilter_admits(header, &random_blob, interface_id) {
+            trace!(
+                interface_id,
+                dest = hex::encode(header.destination_hash),
+                "announce prefiltered"
+            );
+            self.record_interface_event(interface_id, InterfaceEvent::ReceivedAnnounce, 0);
+            self.filtered_announce(interface_id);
+            return false;
+        }
+        true
+    }
+
+    /// Python's prefilter conditions: an announce for a known path that is no
+    /// path response, answers no path request and has no queued rebroadcast
+    /// must pass `announce_prefilter` (Transport.py). Reads the raw path table,
+    /// as upstream does, so an expired path not yet culled counts.
+    fn prefilter_admits(
+        &self,
+        header: &rns_wire::header::PacketHeader,
+        random_blob: &[u8; 10],
+        interface_id: InterfaceId,
+    ) -> bool {
+        let destination = &header.destination_hash;
+        let Some(path) = self.path_table.get(destination) else {
+            return true;
+        };
+        header.context == rns_wire::context::PacketContext::PathResponse
+            || self.path_requests.contains_key(destination)
+            || self.discovery_path_requests.contains_key(destination)
+            || self.announce_table.get(destination).is_some()
+            || self.announce_prefilter(destination, path, random_blob, interface_id)
+    }
+
+    /// Python `Transport.announce_prefilter`: whether an announce could still
+    /// update this path (Transport.py). A path whose interface is gone keeps
+    /// it, as upstream's `None` interface does.
+    fn announce_prefilter(
+        &self,
+        destination: &[u8; 16],
+        path: &crate::path_table::PathEntry,
+        random_blob: &[u8; 10],
+        receiving_interface: InterfaceId,
+    ) -> bool {
+        let Some(path_interface) = self.interfaces.get(&path.interface_id) else {
+            return true;
+        };
+        let emitted = announce_timebase(random_blob);
+        match emitted.cmp(&path_timebase_from_random_blobs(path.random_blobs.iter())) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
+                self.interfaces
+                    .get(&receiving_interface)
+                    .is_some_and(|entry| entry.gravity > path_interface.gravity)
+                    || self.path_table.get_state(destination)
+                        == crate::constants::PathState::Unresponsive
+            }
+        }
+    }
+
+    /// Interface.py culls a held announce for a destination now known when
+    /// `announce_prefilter` rejects it, with none of the ingress exemptions.
+    pub(super) fn held_announce_is_useful(&self, held: &crate::ingress::HeldAnnounce) -> bool {
+        let Some(path) = self.path_table.get(&held.destination_hash) else {
+            return true;
+        };
+        let Some(random_blob) = rns_wire::header::PacketHeader::unpack(&held.raw)
+            .ok()
+            .and_then(|(_, offset)| held.raw.get(offset + 74..offset + 84))
+            .and_then(|blob| <[u8; 10]>::try_from(blob).ok())
+        else {
+            return true;
+        };
+        self.announce_prefilter(
+            &held.destination_hash,
+            path,
+            &random_blob,
+            held.receiving_interface_id,
+        )
     }
 
     fn process_announce(
@@ -612,27 +770,35 @@ impl TransportActor {
                 .discovery_path_requests
                 .get(&header.destination_hash)
                 .is_some_and(|request| now_f64() < request.timeout);
-        self.record_interface_event(interface_id, InterfaceEvent::ReceivedAnnounce, raw.len());
-        self.count_transport_event(InterfaceEvent::ReceivedAnnounce);
+        // A held announce samples the frequency after the limiter decision,
+        // with no bytes and no transport count (Transport.py).
         if let Some(entry) = self.interfaces.get_mut(&interface_id)
             && !is_from_local_client
             && !announced_destination_known
             && !answers_path_request
             && entry.ingress.should_ingress_limit()
         {
-            entry.ingress.hold_announce(crate::ingress::HeldAnnounce {
+            let outcome = entry.ingress.hold_announce(crate::ingress::HeldAnnounce {
                 raw: bytes::Bytes::copy_from_slice(raw),
                 destination_hash: header.destination_hash,
                 hops: header.hops,
                 receiving_interface_id: interface_id,
             });
+            if outcome.is_filtered() {
+                self.filtered_announce(interface_id);
+            }
+            self.record_interface_event(interface_id, InterfaceEvent::ReceivedAnnounce, 0);
             debug!(
                 dest = hex::encode(header.destination_hash),
                 interface = interface_id,
+                ?outcome,
                 "announce held by ingress controller (burst active)"
             );
             return;
         }
+        self.record_interface_event(interface_id, InterfaceEvent::ReceivedAnnounce, raw.len());
+        self.count_transport_event(InterfaceEvent::ReceivedAnnounce);
+        self.set_inbound_verdict(InboundVerdict::Accepted);
 
         if let Some(validated_identity) = validated_identity.as_ref() {
             let known_public_key = self
@@ -795,6 +961,9 @@ impl TransportActor {
             .unwrap_or_default();
         let suppressed =
             self.is_path_interface_suppressed(header.destination_hash, interface_id, now_f64());
+        // Transport.py: an unresponsive path takes the same emission with more
+        // hops, but the announce is not rebroadcast.
+        let mut table_insertion_only = false;
         let should_add = if suppressed {
             false
         } else if let Some(existing) = self.path_table.get(&header.destination_hash) {
@@ -817,8 +986,9 @@ impl TransportActor {
             } else if existing.is_expired() || announce_emitted > path_timebase {
                 !random_seen
             } else if announce_emitted == path_timebase {
-                self.path_table.get_state(&header.destination_hash)
-                    == crate::constants::PathState::Unresponsive
+                table_insertion_only = self.path_table.get_state(&header.destination_hash)
+                    == crate::constants::PathState::Unresponsive;
+                table_insertion_only
             } else {
                 false
             }
@@ -861,6 +1031,7 @@ impl TransportActor {
             // check above compares against our own queued copy. Non-transport
             // nodes never queue (would amplify the announce per hub).
             if !rate_blocked
+                && !table_insertion_only
                 && (self.is_transport_enabled || is_from_local_client)
                 && header.context != rns_wire::context::PacketContext::PathResponse
                 && header.hops < PATHFINDER_M
@@ -890,6 +1061,8 @@ impl TransportActor {
                     block_rebroadcast: false,
                     attached_interface: None,
                     source_interface: Some(interface_id),
+                    packet_hash: announce_packet_hash,
+                    dedup_interfaces: Vec::new(),
                 };
                 self.announce_table
                     .insert(header.destination_hash, announce_entry);
@@ -952,6 +1125,10 @@ impl TransportActor {
                     tunnel.expires = now_f64() + TUNNEL_TIMEOUT as f64;
                 }
             }
+            // Transport.py: a local client's announce or path response proves it live.
+            if is_from_local_client {
+                self.mark_path_responsive(&header.destination_hash);
+            }
             self.state_dirty = true;
             if self.path_requests.contains_key(&header.destination_hash) {
                 self.use_destination(&header.destination_hash);
@@ -985,6 +1162,18 @@ impl TransportActor {
                 "path learned from announce"
             );
         } else {
+            // Transport.py: a copy of the queued announce from an interface
+            // off a shared medium needs no rebroadcast back onto it.
+            if self
+                .interfaces
+                .get(&interface_id)
+                .is_some_and(|entry| !entry.shared_medium)
+                && let Some(queued) = self.announce_table.get_mut(&header.destination_hash)
+                && queued.packet_hash == announce_packet_hash
+                && !queued.dedup_interfaces.contains(&interface_id)
+            {
+                queued.dedup_interfaces.push(interface_id);
+            }
             debug!(
                 dest = hex::encode(header.destination_hash),
                 hops = header.hops,
@@ -1012,21 +1201,20 @@ impl TransportActor {
         }
         let app_data_for_handlers = announce_app_data;
 
-        // The desiring interface is unused: the response rebroadcasts once
-        // everywhere through the announce table (Transport.py).
+        // Transport.py: a local client's answer to an external request goes
+        // once, as a path response, to the interface that asked.
         if is_from_local_client
             && header.context == rns_wire::context::PacketContext::PathResponse
-            && self
+            && let Some(desiring) = self
                 .pending_local_path_requests
                 .remove(&header.destination_hash)
-                .is_some()
         {
             let now = now_f64();
-            let rebroadcast_raw = self.transport_announce_from_raw(
+            let response_raw = self.transport_announce_from_raw(
                 raw,
                 header.destination_hash,
                 header.hops,
-                rns_wire::context::PacketContext::None,
+                rns_wire::context::PacketContext::PathResponse,
             );
             self.announce_table.insert(
                 header.destination_hash,
@@ -1035,11 +1223,13 @@ impl TransportActor {
                     retransmit_timeout: now,
                     retries: PATHFINDER_R,
                     hops: header.hops,
-                    packet_raw: rebroadcast_raw,
+                    packet_raw: response_raw,
                     local_rebroadcasts: 0,
-                    block_rebroadcast: false,
-                    attached_interface: None,
+                    block_rebroadcast: true,
+                    attached_interface: Some(desiring),
                     source_interface: Some(interface_id),
+                    packet_hash: announce_packet_hash,
+                    dedup_interfaces: Vec::new(),
                 },
             );
         }
@@ -1090,6 +1280,7 @@ impl TransportActor {
                         announce_packet_hash,
                         is_path_response,
                         hops: header.hops,
+                        emitted: announce_emitted,
                         app_data: handler_app_data.clone(),
                         public_key: announce_public_key,
                         ratchet: announce_ratchet,
@@ -1175,31 +1366,9 @@ impl TransportActor {
             return;
         }
 
-        // Tunnel synthesis: install the tunnel, and replay its cached paths,
-        // once the signature verifies (Transport.py).
         if header.destination_hash == tunnel_synth_dest {
             if let Some(payload_start) = self.data_payload_offset(raw, header) {
-                match crate::tunnel::TunnelSynthesisData::unpack(&raw[payload_start..])
-                    .filter(crate::tunnel::TunnelSynthesisData::is_signed)
-                {
-                    Some(synthesis) => {
-                        let tunnel_id = synthesis.tunnel_id();
-                        debug!(
-                            tunnel_id = hex::encode(&tunnel_id[..16]),
-                            interface_id, "tunnel synthesis request validated"
-                        );
-                        crate::tunnel::handle_tunnel(
-                            &mut self.tunnel_table,
-                            tunnel_id,
-                            interface_id,
-                        );
-                        self.state_dirty = true;
-                        self.restore_tunnel_paths(&tunnel_id, interface_id);
-                    }
-                    // Wrong length or a bad signature is a silent drop
-                    // (Transport.py).
-                    None => debug!(interface_id, "invalid tunnel synthesis"),
-                }
+                self.tunnel_synthesize_handler(&raw[payload_start..], interface_id);
             }
             return;
         }
@@ -1230,8 +1399,8 @@ impl TransportActor {
                     .remove(&rns_wire::hash::packet_hash(raw, header.flags.header_type));
                 return;
             }
-            if let Some(tx) = self.destination_channels.get(&header.destination_hash)
-                && let Err(e) = tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
+            if let Some(tx) = self.destination_channels.get(&header.destination_hash) {
+                match tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
                     interface_owner: self
                         .interfaces
                         .get(&interface_id)
@@ -1239,11 +1408,21 @@ impl TransportActor {
                     raw: raw.clone(),
                     interface_id,
                     metrics,
-                })
-            {
-                self.channel_drops += 1;
-                warn!(dest = hex::encode(header.destination_hash), drops = self.channel_drops, err = %e,
-                        "failed to deliver InboundPacket to local destination (channel full)");
+                }) {
+                    // Python's `Link.receive` (Link.py:1034).
+                    Ok(())
+                        if header.flags.destination_type
+                            == rns_wire::flags::DestinationType::Link =>
+                    {
+                        self.count_link_bytes(raw.len(), 0);
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        self.channel_drops += 1;
+                        warn!(dest = hex::encode(header.destination_hash), drops = self.channel_drops, err = %e,
+                            "failed to deliver InboundPacket to local destination (channel full)");
+                    }
+                }
             }
             return;
         }
@@ -1413,6 +1592,7 @@ impl TransportActor {
                 receiving_owner,
                 requested_mode,
                 accepted_mtu_ceiling,
+                traffic: 0,
             };
             self.link_table.insert(link_id, link_entry);
 
@@ -1894,8 +2074,8 @@ impl TransportActor {
             }
         }
 
-        if let Some(tx) = self.destination_channels.get(&header.destination_hash)
-            && let Err(e) = tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
+        if let Some(tx) = self.destination_channels.get(&header.destination_hash) {
+            match tx.try_send(crate::link_messages::DestinationEvent::InboundPacket {
                 interface_owner: self
                     .interfaces
                     .get(&_interface_id)
@@ -1903,11 +2083,18 @@ impl TransportActor {
                 raw: raw.clone(),
                 interface_id: _interface_id,
                 metrics,
-            })
-        {
-            self.channel_drops += 1;
-            error!(dest = hex::encode(header.destination_hash), drops = self.channel_drops, err = %e,
-                    "failed to deliver link proof to local link");
+            }) {
+                // Python hands only resource proofs to `Link.receive`.
+                Ok(()) if header.context == rns_wire::context::PacketContext::ResourcePrf => {
+                    self.count_link_bytes(raw.len(), 0);
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    self.channel_drops += 1;
+                    error!(dest = hex::encode(header.destination_hash), drops = self.channel_drops, err = %e,
+                        "failed to deliver link proof to local link");
+                }
+            }
         }
     }
 
@@ -1948,6 +2135,29 @@ impl TransportActor {
             );
             self.protocol_violation(interface_id);
             return true;
+        }
+        let skip_hashlist = matches!(
+            header.context,
+            rns_wire::context::PacketContext::Keepalive
+                | rns_wire::context::PacketContext::Resource
+                | rns_wire::context::PacketContext::ResourceReq
+                | rns_wire::context::PacketContext::ResourcePrf
+                | rns_wire::context::PacketContext::CacheRequest
+                | rns_wire::context::PacketContext::Channel
+        );
+        let pkt_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
+        // The hashlist check deferred from ingress: Python's packet filter.
+        if !skip_hashlist && self.packet_hashlist.contains(&pkt_hash) {
+            trace!(
+                link_id = hex::encode(header.destination_hash),
+                packet_kind, "duplicate link-table packet dropped"
+            );
+            self.packet_filter_hit(interface_id);
+            self.set_inbound_verdict(InboundVerdict::Filtered);
+            return true;
+        }
+        if !from_local_client {
+            self.count_link_bytes(raw.len(), 0);
         }
         if !self.link_registration_is_current(&entry)
             || raw.len() > entry.accepted_mtu_ceiling as usize
@@ -2014,29 +2224,17 @@ impl TransportActor {
                     self.local_hops_delta
                 };
         }
-        let skip_hashlist = matches!(
-            header.context,
-            rns_wire::context::PacketContext::Keepalive
-                | rns_wire::context::PacketContext::Resource
-                | rns_wire::context::PacketContext::ResourceReq
-                | rns_wire::context::PacketContext::ResourcePrf
-                | rns_wire::context::PacketContext::CacheRequest
-                | rns_wire::context::PacketContext::Channel
-        );
         if !skip_hashlist {
-            let pkt_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
-            if !self.packet_hashlist.insert(pkt_hash) {
-                trace!(
-                    link_id = hex::encode(header.destination_hash),
-                    packet_kind, "duplicate link-table packet dropped after claim"
-                );
-                return true;
-            }
+            self.packet_hashlist.insert(pkt_hash);
         }
         if let Some(entry) = self.link_table.get_mut(&header.destination_hash) {
             entry.timestamp = now_f64();
+            entry.traffic = entry.traffic.saturating_add(forwarded.len() as u64);
         }
         self.send_to_interface(target_interface, &forwarded);
+        if !self.is_local_client_interface(target_interface) {
+            self.count_link_bytes(0, forwarded.len());
+        }
         // Transport.py
         if let Some(path) = self.path_table.get_mut(&entry.destination_hash) {
             path.mark_used();

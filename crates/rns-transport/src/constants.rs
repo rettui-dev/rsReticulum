@@ -42,8 +42,14 @@ pub const UNUSED_PATH_LINGER: f64 = 60.0 * 60.0 * 1.75;
 /// Never-used path linger on a leaf or shared-instance client (Transport.py).
 pub const UNUSED_PATH_LINGER_LEAF: f64 = 60.0 * 12.0;
 
-/// Never-used paths kept by the pool cull (Transport.py).
-pub const PATH_POOL_UNUSED_TARGET: usize = 2048;
+/// Never-used paths the pool cull keeps at most (Transport.py).
+pub const PATH_POOL_UNUSED_MAX: usize = 1536;
+
+/// Never-used paths the pool cull keeps however many paths are used.
+pub const PATH_POOL_UNUSED_MIN: usize = 512;
+
+/// Used paths beyond this shrink the never-used pool target one for one.
+pub const PATH_POOL_USED_TARGET: usize = 2048;
 
 /// Interfaces below this bitrate linger never-used paths longer (Transport.py).
 pub const PATH_SLOW_BITRATE: u64 = 25_000;
@@ -52,8 +58,8 @@ pub const PATH_SLOW_LINGER_FACTOR: f64 = 10.0;
 /// Interval between never-used pool checks (Transport.py).
 pub(crate) const PATH_POOL_CHECK_INTERVAL: f64 = 5.0 * 60.0;
 
-/// Reverse table entry timeout (8 minutes).
-pub const REVERSE_TIMEOUT: u64 = 480;
+/// Reverse table entry timeout (3 minutes, Transport.py).
+pub const REVERSE_TIMEOUT: u64 = 180;
 
 /// Receipt-count ceiling applied during periodic maintenance. Registration can
 /// temporarily exceed it; maintenance culls the oldest receipts.
@@ -192,8 +198,8 @@ pub const BLACKHOLE_CHECK_INTERVAL: f64 = 60.0;
 /// (0.02 means 2%). Supply a fraction, not a percentage, to transport APIs.
 pub const ANNOUNCE_CAP: f64 = 0.02;
 
-/// Maximum ingress-limited announces to hold per interface.
-pub const MAX_HELD_ANNOUNCES: usize = 256;
+/// Maximum ingress-limited announces to hold per interface (Interface.py).
+pub const MAX_HELD_ANNOUNCES: usize = 64;
 
 /// Held announce release interval (seconds).
 pub const IC_HELD_RELEASE_INTERVAL: f64 = 5.0;
@@ -260,6 +266,10 @@ pub const TUNNEL_TIMEOUT: u64 = 28_800;
 
 /// Tunnel path timeout (8 hours, in seconds).
 pub const TUNNEL_PATH_TIMEOUT: u64 = 28_800;
+
+/// How long an unbound tunnel awaits its interface's return (10 minutes, in
+/// seconds; Python `TUNNEL_RECONNECT_WINDOW`).
+pub const TUNNEL_RECONNECT_WINDOW: u64 = 600;
 
 /// Exported announce-queue interval, in seconds. The current actor processes
 /// interface announce queues on its maintenance tick instead.

@@ -315,6 +315,9 @@ pub struct BackboneInterfaceConfig {
     /// Listener-only block duration. The configuration file uses minutes;
     /// the runtime field is a `Duration`. Parser default: 720 minutes.
     pub fast_flapping_block_time: Duration,
+    /// Listener-only `client_limit`: absent or 0 means 500, and a negative
+    /// value refuses every client, as Python's `len(spawned) >= limit` does.
+    pub client_limit: u64,
     /// Bitrate the hardware MTU is optimised for. Parser default: the Backbone guess.
     pub bitrate: u64,
     /// IFAC size in bytes a frame may add to the hardware MTU.
@@ -396,7 +399,6 @@ fn parse_uint_strict(
 }
 
 /// Python `int(c[field])`: a non-integer is a config error (Python raises).
-#[cfg(feature = "serial")]
 fn parse_int_strict(
     name: &str,
     field: &str,
@@ -1944,6 +1946,10 @@ fn synthesize_backbone(
         60.0,
         rns_interface::backbone::FAST_FLAPPING_BLOCK_TIME,
     )?;
+    let client_limit = match parse_int_strict(name, "client_limit", section, 0)? {
+        0 => rns_interface::backbone::CLIENT_LIMIT,
+        limit => u64::try_from(limit).unwrap_or(0),
+    };
     let post_init = InterfacePostInit::try_from_section(section)?.with_default_ifac_size(16);
     let (bitrate, ifac_size) =
         receive_sizing(section, &post_init, rns_interface::backbone::BITRATE_GUESS);
@@ -1963,6 +1969,7 @@ fn synthesize_backbone(
         fast_flapping_threshold,
         fast_flapping_grace,
         fast_flapping_block_time,
+        client_limit,
         bitrate,
         ifac_size,
     }))
@@ -2009,6 +2016,9 @@ pub struct InterfacePostInit {
     /// Serial, KISS, AX.25 KISS, RNode and RNodeMulti interfaces never hold
     /// announces in Python; they override `should_ingress_limit`.
     pub announce_ingress_exempt: bool,
+    /// The interface classes Python marks `shared_medium`: Serial, KISS,
+    /// AX.25 KISS, RNode (every port), RNodeMulti, UDP and Pipe.
+    pub shared_medium: bool,
     /// Per-interface ingress/egress overrides parsed from `ic_*`, `ec_pr_freq`
     /// and `egress_control` settings.
     pub ingress_overrides: rns_transport::ingress::IngressOverrides,
@@ -2024,6 +2034,12 @@ pub struct InterfacePostInit {
     pub announces_to_internal: Option<bool>,
     /// Configured `gravity`; `None` takes `[reticulum] default_gravity`.
     pub gravity: Option<i64>,
+    /// Configured `hop_limiter`, clamped to `0..=PATHFINDER_M`; 0 is `None`, off.
+    pub hop_limiter: Option<u8>,
+    /// Whether connections this interface accepts copy `hop_limiter`: TCP
+    /// server, Backbone and I2P listeners do, AutoInterface peers do not
+    /// (TCPInterface.py, BackboneInterface.py, I2PInterface.py).
+    pub spawned_hop_limiter: bool,
     /// Required announce stamp value on this interface, clamped to the stamp
     /// cost cap. `None` follows the global `[stamps] destination_cost`.
     pub destination_cost: Option<f64>,
@@ -2112,11 +2128,30 @@ impl InterfacePostInit {
                         | "RNodeMultiInterface"
                 )
             ),
+            shared_medium: matches!(
+                section.get("type"),
+                Some(
+                    "SerialInterface"
+                        | "KISSInterface"
+                        | "AX25KISSInterface"
+                        | "RNodeInterface"
+                        | "RNodeMultiInterface"
+                        | "UDPInterface"
+                        | "PipeInterface"
+                )
+            ),
             ingress_overrides,
             recursive_prs,
             announces_from_internal,
             announces_to_internal: config_bool(section, "announces_to_internal")?,
             gravity: config_int(section, "gravity")?,
+            hop_limiter: config_int(section, "hop_limiter")?
+                .map(rns_transport::destination_filter::FilterPolicy::clamp_hop_limiter)
+                .filter(|limit| *limit > 0),
+            spawned_hop_limiter: matches!(
+                section.get("type"),
+                Some("TCPServerInterface" | "BackboneInterface" | "I2PInterface")
+            ),
             destination_cost: section
                 .get_float("destination_cost")
                 .map(rns_transport::stamps::StampPolicy::clamp_cost),
@@ -2169,6 +2204,33 @@ pub fn default_ifac_size_for(config: &InterfaceConfig) -> usize {
 
 #[cfg(test)]
 mod tests {
+
+    /// The classes that set `shared_medium = True` in Python 1.6.1
+    /// (`RNS/Interfaces/*.py`); the base class leaves it false.
+    #[test]
+    fn shared_medium_follows_the_python_interface_class() {
+        for (kind, shared) in [
+            ("SerialInterface", true),
+            ("KISSInterface", true),
+            ("AX25KISSInterface", true),
+            ("RNodeInterface", true),
+            ("RNodeMultiInterface", true),
+            ("UDPInterface", true),
+            ("PipeInterface", true),
+            ("TCPClientInterface", false),
+            ("TCPServerInterface", false),
+            ("BackboneInterface", false),
+            ("BackboneClientInterface", false),
+            ("AutoInterface", false),
+            ("LocalInterface", false),
+            ("I2PInterface", false),
+        ] {
+            let mut section = ConfigSection::new();
+            section.set("type", kind);
+            let post_init = InterfacePostInit::try_from_section(&section).unwrap();
+            assert_eq!(post_init.shared_medium, shared, "{kind}");
+        }
+    }
 
     #[cfg(feature = "serial")]
     #[test]
@@ -3700,8 +3762,38 @@ mod tests {
                 assert_eq!(c.fast_flapping_threshold, Duration::from_secs(20));
                 assert_eq!(c.fast_flapping_grace, 5);
                 assert_eq!(c.fast_flapping_block_time, Duration::from_secs(720 * 60));
+                assert_eq!(c.client_limit, 500);
             }
             _ => panic!("expected Backbone"),
+        }
+    }
+
+    /// Python `int(c["client_limit"]) or CLIENT_LIMIT` (BackboneInterface.py:140,
+    /// :160): 0 is the default, and a negative limit refuses every client.
+    #[test]
+    fn test_synthesize_backbone_client_limit() {
+        for (value, expected) in [
+            ("0", Some(500)),
+            ("12", Some(12)),
+            (" 7 ", Some(7)),
+            ("-3", Some(0)),
+            ("1.5", None),
+            ("many", None),
+        ] {
+            let mut section = enabled_section();
+            section.set("type", "BackboneInterface");
+            section.set("listen_on", "0.0.0.0");
+            section.set("port", "4242");
+            section.set("client_limit", value);
+            match (synthesize_interface("backbone_limit", &section), expected) {
+                (Ok(InterfaceConfig::Backbone(c)), Some(limit)) => {
+                    assert_eq!(c.client_limit, limit, "{value}")
+                }
+                (Err(InterfaceFactoryError::InvalidValue { field, .. }), None) => {
+                    assert_eq!(field, "backbone_limit.client_limit")
+                }
+                (other, _) => panic!("client_limit={value}: {other:?}"),
+            }
         }
     }
 
@@ -4128,14 +4220,15 @@ mod tests {
         crate::lifecycle::ShutdownSignal,
     ) {
         let shutdown = crate::lifecycle::ShutdownSignal::new();
-        let handle = crate::reticulum::init(
-            Some(dir.path().to_str().unwrap()),
-            Some(dir.path().join("sockets")),
-            shutdown.clone(),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        )
-        .await
-        .unwrap();
+        let handle =
+            crate::destination_stamper::test_settings::around_init(crate::reticulum::init(
+                Some(dir.path().to_str().unwrap()),
+                Some(dir.path().join("sockets")),
+                shutdown.clone(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ))
+            .await
+            .unwrap();
         (handle, shutdown)
     }
 

@@ -5,10 +5,10 @@
 //! encoded frame; this is not a bound on total connection memory.
 
 use rns_transport::messages::InterfaceTransportSender;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::hdlc;
 use crate::socket_tuning::{set_keepalive_tuned, set_socket_buffers};
+use crate::tcp::{ConnectDiagnostics, ConnectError};
 use crate::traits::{
     ByteCounter, InterfaceDirection, InterfaceHandle, InterfaceId, InterfaceMode, TunnelIdentity,
     handoff_accepted_interface, open_client_connection, python_address_name, python_host,
@@ -48,6 +49,8 @@ pub const BLOCK_FAST_FLAPPING: bool = true;
 pub const FAST_FLAPPING_THRESHOLD: Duration = Duration::from_secs(20);
 pub const FAST_FLAPPING_GRACE: u64 = 5;
 pub const FAST_FLAPPING_BLOCK_TIME: Duration = Duration::from_secs(12 * 60 * 60);
+/// Python `BackboneInterface.CLIENT_LIMIT`: accepted clients a listener keeps.
+pub const CLIENT_LIMIT: u64 = 500;
 
 const TX_CHANNEL_DEPTH: usize = 1024;
 
@@ -72,6 +75,30 @@ pub const DP_IC_RCVBUF: usize = 32768;
 /// safeguard itself into an unbounded allocation.
 const MAX_TRACKED_FAST_FLAP_IPS: usize = 4096;
 
+/// The flap count Python gives an address from `blocked_ips` (Reticulum.py).
+const BLOCKED_IP_FLAPS: u64 = 0xFFFF;
+
+type BlockedIps = Arc<RwLock<HashSet<IpAddr>>>;
+
+fn process_blocked_ips() -> &'static BlockedIps {
+    static BLOCKED: OnceLock<BlockedIps> = OnceLock::new();
+    BLOCKED.get_or_init(BlockedIps::default)
+}
+
+/// Replace the process-wide addresses from the config directory's
+/// `blocked_ips` file (Reticulum.py). Listeners with `block_fast_flapping`
+/// refuse them for good, unless `fast_flapping_grace` reaches 65535.
+/// Addresses compare canonically, so an IPv4 entry also blocks its
+/// IPv4-mapped IPv6 form. Returns the number of distinct addresses.
+pub fn set_blocked_ips(ips: impl IntoIterator<Item = IpAddr>) -> usize {
+    let ips: HashSet<IpAddr> = ips.into_iter().map(|ip| ip.to_canonical()).collect();
+    let count = ips.len();
+    *process_blocked_ips()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = ips;
+    count
+}
+
 #[derive(Debug, Clone)]
 pub struct BackboneServerConfig {
     pub name: String,
@@ -93,6 +120,9 @@ pub struct BackboneServerConfig {
     pub fast_flapping_grace: u64,
     /// Time since the latest short connection before its state expires.
     pub fast_flapping_block_time: Duration,
+    /// A new connection is closed while this many clients are connected;
+    /// zero refuses every client.
+    pub client_limit: u64,
     /// Bitrate the hardware MTU is optimised for; accepted peers inherit it.
     pub bitrate: u64,
     /// IFAC size in bytes; accepted peers inherit it.
@@ -112,6 +142,7 @@ impl BackboneServerConfig {
             fast_flapping_threshold: FAST_FLAPPING_THRESHOLD,
             fast_flapping_grace: FAST_FLAPPING_GRACE,
             fast_flapping_block_time: FAST_FLAPPING_BLOCK_TIME,
+            client_limit: CLIENT_LIMIT,
             bitrate: BITRATE_GUESS,
             ifac_size: crate::tcp::DEFAULT_IFAC_SIZE,
         }
@@ -130,8 +161,8 @@ pub struct BackboneClientConfig {
     /// Retries allowed within one outage; `None` retries forever.
     pub max_reconnect_tries: Option<usize>,
     pub mode: InterfaceMode,
-    /// Identity used to request a signed tunnel synthesis for each connection.
-    /// `None`, or an identity without signing material, sends no synthesis.
+    /// Set when each connection asks transport for a tunnel synthesis;
+    /// transport signs it with its own wire identity.
     pub tunnel_identity: Option<TunnelIdentity>,
     /// Bitrate the hardware MTU is optimised for.
     pub bitrate: u64,
@@ -227,6 +258,7 @@ impl FastFlapTable {
 struct FastFlapRuntime {
     clock: Arc<dyn MonotonicClock>,
     table: Arc<Mutex<FastFlapTable>>,
+    blocked: BlockedIps,
 }
 
 impl FastFlapRuntime {
@@ -237,7 +269,17 @@ impl FastFlapRuntime {
             table: Arc::clone(TABLE.get_or_init(|| {
                 Arc::new(Mutex::new(FastFlapTable::new(MAX_TRACKED_FAST_FLAP_IPS)))
             })),
+            blocked: Arc::clone(process_blocked_ips()),
         }
+    }
+
+    /// Addresses from `blocked_ips`, when this listener's policy refuses them.
+    fn blocked_ips(
+        &self,
+        policy: FastFlapPolicy,
+    ) -> Option<std::sync::RwLockReadGuard<'_, HashSet<IpAddr>>> {
+        (policy.enabled && policy.grace < BLOCKED_IP_FLAPS)
+            .then(|| self.blocked.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn admit(&self, remote_ip: IpAddr, policy: FastFlapPolicy) -> FastFlapAdmission {
@@ -251,6 +293,14 @@ impl FastFlapRuntime {
             });
         }
 
+        if self
+            .blocked_ips(policy)
+            .is_some_and(|blocked| blocked.contains(&remote_ip.to_canonical()))
+        {
+            return FastFlapAdmission::Rejected {
+                flaps: BLOCKED_IP_FLAPS,
+            };
+        }
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = table.entries.get(&remote_ip).copied() {
             if started_at.saturating_sub(entry.last_flap) > policy.block_time {
@@ -313,14 +363,22 @@ impl FastFlapRuntime {
         active_clients: &AtomicU64,
     ) -> InterfaceInspectionSnapshot {
         let blocked_ips = if policy.enabled {
+            let listed = self.blocked_ips(policy);
+            let listed_count = listed.as_ref().map_or(0, |listed| listed.len());
             let now = self.clock.now();
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
             table.prune_expired(now, policy.block_time);
-            table
+            let flapping = table
                 .entries
-                .values()
-                .filter(|entry| entry.flaps > policy.grace)
-                .count() as u64
+                .iter()
+                .filter(|(ip, entry)| {
+                    entry.flaps > policy.grace
+                        && !listed
+                            .as_ref()
+                            .is_some_and(|listed| listed.contains(&ip.to_canonical()))
+                })
+                .count();
+            (listed_count + flapping) as u64
         } else {
             0
         };
@@ -411,7 +469,7 @@ async fn backbone_read_loop(
     online: Arc<AtomicBool>,
     rxb: ByteCounter,
     (bitrate, ifac_size): (u64, usize),
-) {
+) -> ConnectError {
     // ReceiveBuffer(HW_MTU, HEADER_MINSIZE, HW_MTU + ifac_size) (BackboneInterface.py).
     let hw_mtu = crate::tcp::hardware_mtu(bitrate, None) as usize;
     let mut deframer = hdlc::HdlcDeframer::with_limits(
@@ -421,6 +479,7 @@ async fn backbone_read_loop(
     );
     // Large buffer to amortise syscalls.
     let mut buf = vec![0u8; 65536];
+    let mut ended = ConnectError::ClosedByPeer;
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => {
@@ -443,17 +502,19 @@ async fn backbone_read_loop(
                     if transport_tx.send(msg).await.is_err() {
                         tracing::warn!(interface_id, "transport channel closed");
                         online.store(false, Ordering::SeqCst);
-                        return;
+                        return ConnectError::Other;
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!(interface_id, error = %e, "backbone read error");
+                ended = ConnectError::from_io(&e);
                 break;
             }
         }
     }
     online.store(false, Ordering::SeqCst);
+    ended
 }
 
 /// Per-connection dataplane egress control state (Python `_dp_ec_*`).
@@ -543,12 +604,16 @@ struct EgressState {
 }
 
 impl EgressState {
-    fn inspection(state: Arc<Self>) -> InterfaceInspectionSource {
-        InterfaceInspectionSource::new(move || InterfaceInspectionSnapshot {
-            tx_stalled: state.stalled.load(Ordering::Relaxed),
-            tx_buffered: state.buffered.load(Ordering::Relaxed),
+    fn snapshot(&self) -> InterfaceInspectionSnapshot {
+        InterfaceInspectionSnapshot {
+            tx_stalled: self.stalled.load(Ordering::Relaxed),
+            tx_buffered: self.buffered.load(Ordering::Relaxed),
             ..InterfaceInspectionSnapshot::default()
-        })
+        }
+    }
+
+    fn inspection(state: Arc<Self>) -> InterfaceInspectionSource {
+        InterfaceInspectionSource::new(move || state.snapshot())
     }
 }
 
@@ -560,7 +625,7 @@ async fn backbone_write_loop(
     txb: &ByteCounter,
     name: &str,
     state: &EgressState,
-) {
+) -> ConnectError {
     let started = tokio::time::Instant::now();
     let mut control = EgressControl::new(0.0);
     let mut tick = tokio::time::interval_at(started + DP_EC_INTERVAL, DP_EC_INTERVAL);
@@ -583,12 +648,12 @@ async fn backbone_write_loop(
                         DP_EC_DEAD_TIME,
                         name,
                     );
-                    return;
+                    return ConnectError::Other;
                 }
             }
             result = async { writer.write(chunk.as_deref().unwrap_or_default()).await }, if chunk.is_some() => {
                 match result {
-                    Ok(0) => return,
+                    Ok(0) => return ConnectError::ClosedByPeer,
                     Ok(n) => {
                         let written = n as u64;
                         sent += written;
@@ -605,12 +670,12 @@ async fn backbone_write_loop(
                     }
                     Err(e) => {
                         tracing::warn!(name = %name, error = %e, "backbone write error");
-                        return;
+                        return ConnectError::from_io(&e);
                     }
                 }
             }
             item = rx.recv() => {
-                let Some(data) = item else { return };
+                let Some(data) = item else { return ConnectError::Other };
                 let frame = Bytes::from(hdlc::frame(&data));
                 let len = frame.len() as u64;
                 if control.stalled() || buffered + len > TX_HWM {
@@ -633,6 +698,7 @@ async fn backbone_write_loop(
 
 /// Run one connection: the reader and the egress-controlled writer share a
 /// task, so either side ending (or the task being aborted) closes the socket.
+/// Returns how the connection ended.
 #[allow(clippy::too_many_arguments)]
 async fn backbone_connection(
     stream: TcpStream,
@@ -645,14 +711,17 @@ async fn backbone_connection(
     name: &str,
     state: &EgressState,
     sizing: (u64, usize),
-) {
+) -> ConnectError {
     let (reader, mut writer) = stream.into_split();
-    tokio::select! {
-        _ = backbone_read_loop(reader, interface_id, transport_tx, online.clone(), rxb, sizing) => {}
-        _ = backbone_write_loop(&mut writer, rx, &txb, name, state) => {}
-    }
+    let ended = tokio::select! {
+        ended = backbone_read_loop(reader, interface_id, transport_tx, online.clone(), rxb, sizing) => ended,
+        ended = backbone_write_loop(&mut writer, rx, &txb, name, state) => ended,
+    };
+    // Python's `_dp_ec_reset` before a reconnect (BackboneInterface.py).
     state.buffered.store(0, Ordering::Relaxed);
+    state.stalled.store(false, Ordering::Relaxed);
     online.store(false, Ordering::SeqCst);
+    ended
 }
 
 /// Resolve `host:port` preferring the configured address family.
@@ -729,6 +798,7 @@ fn spawn_backbone_server_on_listener(
     let name = config.name.clone();
     let mode = config.mode;
     let fast_flap_policy = FastFlapPolicy::from(&config);
+    let client_limit = config.client_limit;
     let sizing = (config.bitrate, config.ifac_size);
     let active_clients = Arc::new(AtomicU64::new(0));
     let inspection_runtime = fast_flap_runtime.clone();
@@ -773,6 +843,16 @@ fn spawn_backbone_server_on_listener(
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
+                    // Checked before fast flapping, so a refusal is no flap
+                    // (BackboneInterface.py).
+                    if task_active_clients.load(Ordering::Relaxed) >= client_limit {
+                        tracing::debug!(target: "rns::pathing",
+                            remote_ip = %peer.ip(),
+                            client_limit,
+                            "backbone: client limit reached, closing connection",
+                        );
+                        continue;
+                    }
                     let fast_flap_connection =
                         match fast_flap_runtime.admit(peer.ip(), fast_flap_policy) {
                             FastFlapAdmission::Allowed(connection) => connection,
@@ -916,20 +996,35 @@ fn spawn_backbone_server_on_listener(
     })
 }
 
-/// Resolve and connect, each step bounded by `timeout`.
+/// Resolve and connect, each step bounded by `timeout`, naming the failure.
 async fn connect_backbone_target(
     config: &BackboneClientConfig,
     timeout: Duration,
-) -> std::io::Result<TcpStream> {
-    let target = tokio::time::timeout(
+) -> Result<TcpStream, (ConnectError, std::io::Error)> {
+    use std::io::{Error, ErrorKind};
+    let target = match tokio::time::timeout(
         timeout,
         resolve_target(&config.target_host, config.target_port, config.prefer_ipv6),
     )
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "resolve timed out"))??;
-    tokio::time::timeout(timeout, TcpStream::connect(target))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))?
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(e)) => return Err((ConnectError::Dns, e)),
+        Err(_) => {
+            return Err((
+                ConnectError::Dns,
+                Error::new(ErrorKind::TimedOut, "resolve timed out"),
+            ));
+        }
+    };
+    match tokio::time::timeout(timeout, TcpStream::connect(target)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err((ConnectError::from_io(&e), e)),
+        Err(_) => Err((
+            ConnectError::TimedOut,
+            Error::new(ErrorKind::TimedOut, "connect timed out"),
+        )),
+    }
 }
 
 pub async fn spawn_backbone_client(
@@ -967,6 +1062,8 @@ pub async fn spawn_backbone_client_observed(
     let identity = InterfaceIdentity::new(&python_name, &config.name, "BackboneClientInterface");
     let egress = Arc::new(EgressState::default());
     let task_egress = egress.clone();
+    let diagnostics = Arc::new(ConnectDiagnostics::default());
+    let task_diagnostics = diagnostics.clone();
     let (teardown_tx, teardown) = crate::tcp::ClientTeardown::channel();
     // Python connects once, synchronously, before the interface is handed to
     // transport (BackboneInterface.py).
@@ -977,7 +1074,7 @@ pub async fn spawn_backbone_client_observed(
             connect_backbone_target(&config, initial_timeout),
         )
         .await
-        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+        .unwrap_or_else(|_| Err((ConnectError::TimedOut, std::io::ErrorKind::TimedOut.into()))),
     );
     if matches!(initial_attempt, Some(Ok(_))) {
         online.store(true, Ordering::SeqCst);
@@ -1006,23 +1103,22 @@ pub async fn spawn_backbone_client_observed(
             };
             let stream = match attempt {
                 Ok(s) => s,
-                Err(e) => {
+                Err((error, e)) => {
                     tracing::warn!(name = %config.name, error = %e, "backbone connect failed");
+                    task_diagnostics.failed(error);
                     continue;
                 }
             };
 
             tune_stream(&stream);
             attempts = 0;
+            task_diagnostics.connected();
             // Python synthesizes on every connection (BackboneInterface.py,
             // :1019).
-            let synthesis = config
-                .tunnel_identity
-                .as_ref()
-                .and_then(|identity| identity.synthesis(&python_name));
-            open_client_connection(&rx, &transport_tx, synthesis, &online2).await;
+            let synthesize = config.tunnel_identity.is_some();
+            open_client_connection(&rx, &transport_tx, synthesize, &online2).await;
 
-            {
+            let ended = {
                 let mut outbound = rx.lock().await;
                 backbone_connection(
                     stream,
@@ -1036,9 +1132,10 @@ pub async fn spawn_backbone_client_observed(
                     &task_egress,
                     sizing,
                 )
-                .await;
-            }
+                .await
+            };
             online2.store(false, Ordering::SeqCst);
+            task_diagnostics.disconnected(ended);
 
             tracing::info!(
                 name = %config.name,
@@ -1068,7 +1165,10 @@ pub async fn spawn_backbone_client_observed(
             online,
             rxb: Some(shared_rxb),
             txb: Some(shared_txb),
-            inspection: Some(EgressState::inspection(egress).with_identity(identity)),
+            inspection: Some(
+                InterfaceInspectionSource::new(move || diagnostics.snapshot(egress.snapshot()))
+                    .with_identity(identity),
+            ),
             tx,
             read_task,
         },
@@ -1328,6 +1428,7 @@ mod tests {
             FastFlapRuntime {
                 clock: Arc::new(clock.clone()),
                 table: Arc::new(Mutex::new(FastFlapTable::new(capacity))),
+                blocked: BlockedIps::default(),
             },
             clock,
         )
@@ -1391,6 +1492,66 @@ mod tests {
             .snapshot()
     }
 
+    /// What a client of an upstream hub sees once the hub blocks its IP:
+    /// accepted, then closed at once.
+    #[tokio::test]
+    async fn client_stats_report_a_hub_that_closes_at_once() {
+        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                drop(listener.accept().await.unwrap());
+            }
+        });
+
+        let config = BackboneClientConfig::new("bb-closed", "127.0.0.1", port);
+        let handle = spawn_backbone_client(config, 81, transport_tx)
+            .await
+            .unwrap();
+        handle.owner.mark_registered();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let snapshot = loop {
+            let snapshot = inspection_snapshot(&handle);
+            if snapshot.last_connect_error == Some("closed_by_peer") {
+                break snapshot;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{snapshot:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(snapshot.connect_failures >= 1);
+        assert!(!snapshot.tx_stalled);
+        handle.read_task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_stats_report_a_refused_connect() {
+        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let config = BackboneClientConfig::new("bb-refused", "127.0.0.1", port);
+        let handle = spawn_backbone_client(config, 82, transport_tx)
+            .await
+            .unwrap();
+        handle.owner.mark_registered();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let snapshot = inspection_snapshot(&handle);
+            if snapshot.last_connect_error == Some("refused") {
+                assert_eq!(snapshot.connect_failures, 1);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{snapshot:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.read_task.abort();
+    }
+
     #[test]
     fn test_backbone_server_config() {
         let cfg = BackboneServerConfig::new("backbone0", "0.0.0.0", 4243);
@@ -1404,6 +1565,7 @@ mod tests {
             cfg.fast_flapping_block_time,
             Duration::from_secs(12 * 60 * 60)
         );
+        assert_eq!(cfg.client_limit, 500);
     }
 
     #[test]
@@ -1622,6 +1784,49 @@ mod tests {
         other.disconnected();
     }
 
+    /// Reticulum.py 1.6.1 (5f2dbc16): a `blocked_ips` address stands at
+    /// 0xFFFF flaps, never expires, is counted, and binds only listeners that
+    /// block fast flapping.
+    #[test]
+    fn listed_ips_are_refused_for_good_and_counted() {
+        let (runtime, clock) = test_runtime(1);
+        let listed = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        runtime.blocked.write().unwrap().insert(listed);
+        let policy = default_policy();
+        let active = AtomicU64::new(0);
+
+        assert_rejected(&runtime, listed, policy);
+        let mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 7).to_ipv6_mapped());
+        assert_rejected(&runtime, mapped, policy);
+        assert_eq!(
+            runtime.inspection_snapshot(policy, &active).blocked_ips,
+            Some(1)
+        );
+
+        // A full table and a long wait change nothing.
+        let mut flapping = policy;
+        flapping.grace = 0;
+        let other = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+        record_short_connection(&runtime, &clock, other, flapping);
+        clock.advance(policy.block_time * 4);
+        assert_rejected(&runtime, listed, policy);
+        assert_eq!(
+            runtime.inspection_snapshot(flapping, &active).blocked_ips,
+            Some(1)
+        );
+
+        let mut off = policy;
+        off.enabled = false;
+        allow_connection(&runtime, listed, off).disconnected();
+        assert_eq!(
+            runtime.inspection_snapshot(off, &active).blocked_ips,
+            Some(0)
+        );
+        let mut lenient = policy;
+        lenient.grace = BLOCKED_IP_FLAPS;
+        allow_connection(&runtime, listed, lenient).disconnected();
+    }
+
     #[test]
     fn listeners_share_one_process_global_ip_keyspace() {
         let clock = TestClock::new();
@@ -1629,10 +1834,12 @@ mod tests {
         let first_listener = FastFlapRuntime {
             clock: Arc::new(clock.clone()),
             table: Arc::clone(&table),
+            blocked: BlockedIps::default(),
         };
         let second_listener = FastFlapRuntime {
             clock: Arc::new(clock.clone()),
             table,
+            blocked: BlockedIps::default(),
         };
         let policy = default_policy();
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
@@ -1759,6 +1966,95 @@ mod tests {
         assert_eq!(inspection_snapshot(&parent).blocked_ips, Some(1));
 
         parent.read_task.abort();
+    }
+
+    /// Python 1.6.1 closes a connection once `client_limit` clients are
+    /// spawned, before any fast-flap accounting (BackboneInterface.py:696).
+    #[tokio::test]
+    async fn a_listener_closes_connections_past_its_client_limit() {
+        let (runtime, _clock) = test_runtime(16);
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let mut config = BackboneServerConfig::new("limit-test", "127.0.0.1", listen_addr.port());
+        config.client_limit = 2;
+        let (transport_tx, _transport_rx) = mpsc::channel(8);
+        let (handle_tx, mut handle_rx) = mpsc::channel(8);
+        let parent = spawn_backbone_server_on_listener(
+            config,
+            1,
+            Arc::new(AtomicU64::new(100)),
+            transport_tx,
+            handle_tx,
+            runtime.clone(),
+            listener,
+        )
+        .unwrap();
+        parent.owner.mark_registered();
+
+        async fn accept(handles: &mut mpsc::Receiver<InterfaceHandle>) -> InterfaceHandle {
+            tokio::time::timeout(Duration::from_secs(1), handles.recv())
+                .await
+                .expect("accepted child handle timed out")
+                .expect("child handle channel closed")
+        }
+        let _first = TcpStream::connect(listen_addr).await.unwrap();
+        let first = accept(&mut handle_rx).await;
+        let _second = TcpStream::connect(listen_addr).await.unwrap();
+        let _second_child = accept(&mut handle_rx).await;
+        let flaps = tracked_flaps(&runtime, IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let mut third = TcpStream::connect(listen_addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(1), third.read(&mut byte))
+            .await
+            .expect("the connection past the limit was not closed");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        assert!(handle_rx.try_recv().is_err());
+        assert_eq!(
+            tracked_flaps(&runtime, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            flaps,
+            "a refusal is not a flap"
+        );
+
+        first.read_task.abort();
+        let _ = first.read_task.await;
+        let _fourth = TcpStream::connect(listen_addr).await.unwrap();
+        let _fourth_child = accept(&mut handle_rx).await;
+        parent.read_task.abort();
+    }
+
+    /// Python resets egress control before a client reconnects
+    /// (BackboneInterface.py:1032), so `txstalled` cannot outlive a connection.
+    #[tokio::test]
+    async fn an_ended_connection_clears_its_egress_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (transport_tx, _transport_rx) = mpsc::channel(8);
+        let (_tx, mut rx) = mpsc::channel::<Bytes>(8);
+        let state = EgressState::default();
+        state.stalled.store(true, Ordering::Relaxed);
+        state.buffered.store(7, Ordering::Relaxed);
+        drop(peer);
+        backbone_connection(
+            stream,
+            &mut rx,
+            5,
+            InterfaceTransportSender::new(5, transport_tx),
+            Arc::new(AtomicBool::new(true)),
+            ByteCounter::default(),
+            ByteCounter::default(),
+            "ended",
+            &state,
+            (BITRATE_GUESS, crate::tcp::DEFAULT_IFAC_SIZE),
+        )
+        .await;
+        assert!(!state.stalled.load(Ordering::Relaxed));
+        assert_eq!(state.buffered.load(Ordering::Relaxed), 0);
     }
 
     /// Spending the retry budget tears the client down like Python's

@@ -52,7 +52,7 @@ fn settings() -> Settings {
         .unwrap_or_default()
 }
 
-/// The configured process stamp policy, or the 1.6.0 defaults.
+/// The configured process stamp policy, or the defaults.
 pub fn policy() -> StampPolicy {
     settings().policy
 }
@@ -234,6 +234,58 @@ fn stamp_for(job: &Job) -> Option<DestinationStamp> {
     }
     tracing::debug!(%dest, value = generated.1, "generated and persisted destination stamp");
     Some(generated)
+}
+
+/// A destination stamp being made ahead of the destination's first announce.
+/// Dropping it cancels a job that has not finished.
+pub struct PreparedStamp {
+    rx: mpsc::UnboundedReceiver<StampOutcome>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl PreparedStamp {
+    /// The stamp once made and saved; `None` when generation failed or was cancelled.
+    pub async fn ready(mut self) -> Option<DestinationStamp> {
+        self.rx.recv().await.and_then(|outcome| outcome.stamp)
+    }
+}
+
+impl Drop for PreparedStamp {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Make and save `destination`'s stamp on the stamper worker without
+/// announcing, so its first announce loads it instead of waiting. `None` when
+/// the policy does not stamp, the destination already holds a stamp at its
+/// target, or the queue is full.
+pub fn prepare(destination: &Destination, identity: &Identity) -> Option<PreparedStamp> {
+    let Settings {
+        policy,
+        storage_dir,
+    } = settings();
+    if !policy.stamp_destinations {
+        return None;
+    }
+    let target = destination.target_value(policy.destination_value);
+    if destination.destination_stamp_meets(target) {
+        return None;
+    }
+    let (reply, rx) = mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = Job {
+        owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+        destination_hash: destination.hash,
+        material: destination
+            .stamp_material(&identity.get_public_key())
+            .to_vec(),
+        target,
+        storage_dir,
+        cancel: cancel.clone(),
+        reply,
+    };
+    submit(job, Priority::Announce).then_some(PreparedStamp { rx, cancel })
 }
 
 /// What to do with a requested announce.
@@ -438,4 +490,211 @@ pub async fn announce_packet(
             ext.as_ref(),
         )
         .map(Some)
+}
+
+/// Tests share the process stamp settings. Each `init` writes them, so starts
+/// run alongside each other but never alongside a test that holds a guard, and
+/// leave destination stamping off.
+#[cfg(test)]
+pub(crate) mod test_settings {
+    use std::future::Future;
+    use std::path::PathBuf;
+
+    use rns_transport::stamps::StampPolicy;
+    use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static LOCK: RwLock<()> = RwLock::const_new(());
+
+    fn unstamped_policy() -> StampPolicy {
+        StampPolicy {
+            stamp_destinations: false,
+            ..StampPolicy::default()
+        }
+    }
+
+    /// Destination stamping off while held.
+    pub(crate) async fn unstamped() -> RwLockWriteGuard<'static, ()> {
+        let guard = LOCK.write().await;
+        super::configure(unstamped_policy(), None);
+        guard
+    }
+
+    pub(crate) fn blocking_unstamped() -> RwLockWriteGuard<'static, ()> {
+        blocking_exclusive(unstamped_policy(), None)
+    }
+
+    /// These settings while held.
+    pub(crate) fn blocking_exclusive(
+        policy: StampPolicy,
+        storage_dir: Option<PathBuf>,
+    ) -> RwLockWriteGuard<'static, ()> {
+        let guard = LOCK.blocking_write();
+        super::configure(policy, storage_dir);
+        guard
+    }
+
+    /// Held across a start; dropping it leaves destination stamping off.
+    pub(crate) struct Starting {
+        _guard: RwLockReadGuard<'static, ()>,
+    }
+
+    impl Drop for Starting {
+        fn drop(&mut self) {
+            super::configure(unstamped_policy(), None);
+        }
+    }
+
+    pub(crate) async fn starting() -> Starting {
+        Starting {
+            _guard: LOCK.read().await,
+        }
+    }
+
+    pub(crate) async fn around_init<F: Future>(init: F) -> F::Output {
+        let _starting = starting().await;
+        init.await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rns_identity::destination::DestType;
+
+    #[test]
+    fn default_policy_holds_announces_until_a_stamp_meets_the_target() {
+        let _settings = test_settings::blocking_exclusive(StampPolicy::default(), None);
+        let identity = Identity::new();
+        let mut destination = Destination::new(
+            Some(&identity),
+            Direction::In,
+            DestType::Single,
+            "test.default.stamping",
+        )
+        .unwrap();
+        let mut stamps = DestinationStamps::new();
+        assert!(matches!(
+            stamps.admit(&destination, &identity, false, 1u8),
+            Admission::Queued
+        ));
+        drop(stamps);
+
+        destination.set_destination_stamp([7; NETWORK_STAMP_SIZE], 24.5);
+        let mut stamps = DestinationStamps::new();
+        assert!(matches!(
+            stamps.admit(&destination, &identity, false, 2u8),
+            Admission::Queued
+        ));
+        drop(stamps);
+
+        destination.set_destination_stamp([7; NETWORK_STAMP_SIZE], 25.0);
+        let mut stamps = DestinationStamps::new();
+        let Admission::Ready(3u8, Some(ext)) = stamps.admit(&destination, &identity, false, 3u8)
+        else {
+            panic!("a held stamp at the target announces at once");
+        };
+        assert_eq!(ext.stamp, [7; NETWORK_STAMP_SIZE]);
+        assert_eq!(ext.lr_cost, 12.5);
+    }
+
+    fn quick_policy() -> StampPolicy {
+        StampPolicy {
+            destination_cost: 6.0,
+            destination_value: 8.0,
+            ..StampPolicy::default()
+        }
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rns-prepare-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn prepare_saves_a_stamp_the_first_announce_loads_without_waiting() {
+        let dir = scratch_dir("saves");
+        let _settings = test_settings::blocking_exclusive(quick_policy(), Some(dir.clone()));
+        let identity = Identity::new();
+        let app = "test.prepare.saves";
+        let destination =
+            Destination::new(Some(&identity), Direction::In, DestType::Single, app).unwrap();
+        let prepared = prepare(&destination, &identity).expect("a stamp to make");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (_, value) = runtime.block_on(prepared.ready()).expect("made");
+        assert!(value >= 8.0);
+
+        // A destination built after it loads the saved stamp and announces at once.
+        let mut later =
+            Destination::new(Some(&identity), Direction::In, DestType::Single, app).unwrap();
+        load_stored_stamp(&mut later, &identity);
+        assert!(matches!(
+            DestinationStamps::new().admit(&later, &identity, false, ()),
+            Admission::Ready((), Some(_))
+        ));
+        assert!(prepare(&later, &identity).is_none(), "nothing left to make");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stamp_made_before_the_network_starts_is_saved_where_init_loads_it() {
+        let _settings = test_settings::blocking_unstamped();
+        let dir = scratch_dir("early");
+        std::fs::write(
+            dir.join("config"),
+            "[stamps]\n  destination_value = 8\n  destination_cost = 6\n",
+        )
+        .unwrap();
+        let configdir = dir.to_str().unwrap();
+        crate::reticulum::configure_destination_stamper(
+            Some(configdir),
+            &crate::reticulum::InitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(policy().destination_value, 8.0);
+        let identity = Identity::new();
+        let app = "test.prepare.early";
+        let destination =
+            Destination::new(Some(&identity), Direction::In, DestType::Single, app).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(prepare(&destination, &identity).unwrap().ready())
+            .unwrap();
+        let material = destination.stamp_material(&identity.get_public_key());
+        assert!(
+            load_destination_stamp(&dir.join("storage"), &destination.hash, &material, 6.0)
+                .is_some()
+        );
+
+        // Without a config the defaults apply, and none is written.
+        let bare = scratch_dir("bare");
+        crate::reticulum::configure_destination_stamper(
+            bare.to_str(),
+            &crate::reticulum::InitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(policy().destination_value, 25.0);
+        assert!(!bare.join("config").exists());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn prepare_does_nothing_when_destinations_are_not_stamped() {
+        let _settings = test_settings::blocking_unstamped();
+        let identity = Identity::new();
+        let destination = Destination::new(
+            Some(&identity),
+            Direction::In,
+            DestType::Single,
+            "test.prepare.unstamped",
+        )
+        .unwrap();
+        assert!(prepare(&destination, &identity).is_none());
+    }
 }

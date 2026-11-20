@@ -295,7 +295,9 @@ async fn listen(args: &Args, interrupt: &ShutdownSignal) -> ! {
                 tracing::info!(target: rns_tools::NOTICE_TARGET, "Executing command [{}] for {requestor}", command.command);
                 let result = rns_tools::rnx::execute(&command).await;
                 tracing::info!(target: rns_tools::NOTICE_TARGET, "Delivering result of command [{}] to {requestor}", command.command);
-                if let Err(e) = responder.respond(RequestOutcome::ReplyValue(result.to_msgpack())) {
+                // Output over the admitted reply size is cut, not dropped.
+                let packed = result.into_msgpack_within(responder.response_byte_limit());
+                if let Err(e) = responder.respond(RequestOutcome::ReplyValue(packed)) {
                     tracing::warn!("could not deliver result of command [{}]: {e}", command.command);
                 }
             });
@@ -498,7 +500,7 @@ impl Client<'_> {
     async fn ensure_path(&self, timeout: Timeout) -> bool {
         let handle = self.handle;
         let hash = self.destination_hash;
-        if handle.has_path(hash).await.unwrap_or(false) {
+        if rns_tools::has_local_path(handle, hash).await {
             return true;
         }
         let _ = handle
@@ -510,7 +512,7 @@ impl Client<'_> {
         let msg = format!("Path to <{}> requested", hex::encode(hash));
         let found = spin(&msg, async {
             loop {
-                if handle.has_path(hash).await.unwrap_or(false) {
+                if rns_tools::has_local_path(handle, hash).await {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
