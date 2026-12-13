@@ -4,7 +4,7 @@
   "packages": [
     {
       "name": "rns-crypto",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -176,7 +176,7 @@
     },
     {
       "name": "rns-git",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {},
@@ -258,7 +258,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -269,7 +269,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -291,7 +291,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -302,7 +302,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -360,7 +360,7 @@
     },
     {
       "name": "rns-identity",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {},
@@ -426,7 +426,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -439,7 +439,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -545,7 +545,7 @@
     },
     {
       "name": "rns-interface",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -661,7 +661,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -674,7 +674,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -685,7 +685,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -696,7 +696,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -803,10 +803,12 @@
           "rename": null,
           "kind": null,
           "target": "cfg(any(target_os = \"ios\", target_os = \"macos\"))",
-          "requirement": "^0.5",
+          "requirement": "^0.6",
           "optional": false,
           "defaultFeatures": true,
-          "features": [],
+          "features": [
+            "exception"
+          ],
           "sourceKind": "registry"
         },
         {
@@ -814,12 +816,14 @@
           "rename": null,
           "kind": null,
           "target": "cfg(any(target_os = \"ios\", target_os = \"macos\"))",
-          "requirement": "^0.2",
+          "requirement": "^0.3",
           "optional": false,
-          "defaultFeatures": true,
+          "defaultFeatures": false,
           "features": [
             "CBAdvertisementData",
-            "CBCentralManagerConstants"
+            "CBCentralManagerConstants",
+            "CBPeripheralManagerConstants",
+            "std"
           ],
           "sourceKind": "registry"
         },
@@ -828,11 +832,12 @@
           "rename": null,
           "kind": null,
           "target": "cfg(any(target_os = \"ios\", target_os = \"macos\"))",
-          "requirement": "^0.2",
+          "requirement": "^0.3",
           "optional": false,
-          "defaultFeatures": true,
+          "defaultFeatures": false,
           "features": [
-            "NSString"
+            "NSString",
+            "std"
           ],
           "sourceKind": "registry"
         },
@@ -905,7 +910,7 @@
     },
     {
       "name": "rns-link",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -968,7 +973,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [],
@@ -979,7 +984,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -990,7 +995,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [],
@@ -1059,7 +1064,7 @@
     },
     {
       "name": "rns-protocol",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {},
@@ -1125,7 +1130,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1138,7 +1143,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1149,7 +1154,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1209,7 +1214,7 @@
     },
     {
       "name": "rns-ratkey",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -1326,7 +1331,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1339,7 +1344,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1445,7 +1450,7 @@
     },
     {
       "name": "rns-runtime",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -1560,7 +1565,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1573,7 +1578,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1584,7 +1589,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1595,7 +1600,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1606,7 +1611,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1617,7 +1622,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1628,7 +1633,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1734,7 +1739,7 @@
     },
     {
       "name": "rns-tools",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -1851,7 +1856,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -1864,7 +1869,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1875,7 +1880,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [
@@ -1888,7 +1893,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": true,
           "defaultFeatures": true,
           "features": [
@@ -1901,7 +1906,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [
@@ -1914,7 +1919,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -1925,7 +1930,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -2055,7 +2060,7 @@
     },
     {
       "name": "rns-transport",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -2140,7 +2145,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -2153,7 +2158,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": true,
           "features": [],
@@ -2164,7 +2169,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [
@@ -2248,7 +2253,7 @@
     },
     {
       "name": "rns-wire",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "rustVersion": "1.89",
       "edition": "2024",
       "features": {
@@ -2277,7 +2282,7 @@
           "rename": null,
           "kind": null,
           "target": null,
-          "requirement": "~1.5.1",
+          "requirement": "~1.5.2",
           "optional": false,
           "defaultFeatures": false,
           "features": [],

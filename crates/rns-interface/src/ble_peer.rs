@@ -198,21 +198,6 @@ pub fn anti_loop_prune(map: &AntiLoopMap) {
     }
 }
 
-#[derive(Debug, Default)]
-struct BlePeerLinkRegistry {
-    identity_by_address: HashMap<String, String>,
-}
-
-impl BlePeerLinkRegistry {
-    fn set_identity(&mut self, address: String, identity_hash: String) {
-        if !address.is_empty() && !identity_hash.is_empty() {
-            self.identity_by_address.insert(address, identity_hash);
-        }
-    }
-}
-
-type LinkRegistry = Arc<tokio::sync::RwLock<BlePeerLinkRegistry>>;
-
 /// Mobile peers can briefly hold both central and peripheral roles during a
 /// connection race or reconnect. Only the packet-source anti-loop may suppress
 /// the peripheral leg: native central APIs acknowledge local queue insertion,
@@ -398,39 +383,45 @@ fn has_wanted_reconnects(map: &RecentlyDisconnected) -> bool {
     }
 }
 
+/// Whether a scan saw a peer the connect loop would try: a free slot, and a
+/// peer linked neither way and not in reconnect backoff. Pass only addresses
+/// that clear the connect loop's RSSI gate, so the active scan rate is held
+/// only for peers it can act on.
+fn has_connect_candidate<'a>(
+    mut scanned: impl Iterator<Item = &'a str>,
+    connected: &HashMap<String, Arc<AtomicBool>>,
+    linked_to_us: &[String],
+    recently_disc: &RecentlyDisconnected,
+) -> bool {
+    connected.len() < MAX_PEERS
+        && scanned.any(|address| {
+            !connected.contains_key(address)
+                && !linked_to_us.iter().any(|peer| peer == address)
+                && !reconnect_in_backoff(recently_disc, address)
+        })
+}
+
 /// Interval used for background scans with `mobile-throttle`.
 pub const SCAN_BACKGROUND_INTERVAL: Duration = Duration::from_secs(60);
 
-const SCAN_SLEEP_SLICE: Duration = Duration::from_secs(2);
-
-/// Exits early on foreground-resume or `wake` notify.
+/// Exits early on a `wake` notify, which the owner sends after each change
+/// of `foreground`. The wait registers before the foreground check, so a
+/// resume between the scan and this sleep is not lost.
 async fn scan_sleep(
     total: Duration,
     foreground: &Arc<AtomicBool>,
     was_foreground: bool,
     wake: &Arc<tokio::sync::Notify>,
 ) {
-    if was_foreground {
-        tokio::select! {
-            _ = tokio::time::sleep(total) => {}
-            _ = wake.notified() => {}
-        }
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !was_foreground && foreground.load(Ordering::Relaxed) {
         return;
     }
-    let deadline = std::time::Instant::now() + total;
-    loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let remaining = (deadline - now).min(SCAN_SLEEP_SLICE);
-        tokio::select! {
-            _ = tokio::time::sleep(remaining) => {}
-            _ = wake.notified() => return,
-        }
-        if foreground.load(Ordering::Relaxed) {
-            return;
-        }
+    tokio::select! {
+        _ = tokio::time::sleep(total) => {}
+        _ = notified => {}
     }
 }
 
@@ -1510,8 +1501,16 @@ pub(crate) fn try_push_apple_inbound(peer: String, data: Vec<u8>) -> bool {
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod apple_peripheral {
     use super::*;
+    use crate::LockUnpoisoned;
+    use crate::apple_objc::{cbuuid, nsarray, nsdata};
+    use objc2::rc::{Allocated, Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
     use objc2::{msg_send, sel};
+    use objc2_core_bluetooth::{
+        CBPeripheralManagerOptionRestoreIdentifierKey,
+        CBPeripheralManagerRestoredStateAdvertisementDataKey,
+        CBPeripheralManagerRestoredStateServicesKey,
+    };
     use objc2_foundation::NSString;
     use std::sync::OnceLock;
 
@@ -1536,32 +1535,33 @@ mod apple_peripheral {
 
     fn reset_inbound_channel() {
         let (tx, rx) = tokio::sync::mpsc::channel::<InboundFrame>(INBOUND_CAPACITY);
-        if let Ok(mut slot) = inbound_tx_slot().lock() {
+        {
+            let mut slot = inbound_tx_slot().lock_unpoisoned();
             *slot = Some(tx);
         }
-        if let Ok(mut slot) = inbound_rx_slot().lock() {
+        {
+            let mut slot = inbound_rx_slot().lock_unpoisoned();
             *slot = Some(rx);
         }
     }
 
     fn clear_inbound_channel() {
-        if let Ok(mut slot) = inbound_tx_slot().lock() {
+        {
+            let mut slot = inbound_tx_slot().lock_unpoisoned();
             *slot = None;
         }
-        if let Ok(mut slot) = inbound_rx_slot().lock() {
+        {
+            let mut slot = inbound_rx_slot().lock_unpoisoned();
             *slot = None;
         }
     }
 
     fn inbound_sender() -> Option<InboundSender> {
-        inbound_tx_slot()
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned())
+        inbound_tx_slot().lock_unpoisoned().as_ref().cloned()
     }
 
     pub fn take_inbound_rx() -> Option<tokio::sync::mpsc::Receiver<(String, bool, Vec<u8>)>> {
-        inbound_rx_slot().lock().ok().and_then(|mut opt| opt.take())
+        inbound_rx_slot().lock_unpoisoned().take()
     }
 
     pub(super) fn try_push_inbound(peer: String, data: Vec<u8>) -> bool {
@@ -1585,11 +1585,11 @@ mod apple_peripheral {
     /// that was never stopped (an enable without an intervening disable) so it
     /// can't keep advertising after we've replaced it.
     fn set_manager_ptr(mgr_raw: *mut AnyObject) {
-        let mut pending = pending_notify_queue().lock().unwrap();
+        let mut pending = pending_notify_queue().lock_unpoisoned();
         pending.queues.clear();
         pending.schedule.clear();
         pending.accepting = true;
-        let mut guard = manager_ptr_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = manager_ptr_slot().lock_unpoisoned();
         let prev = guard.0;
         *guard = SendPtr(mgr_raw);
         drop(guard);
@@ -1631,15 +1631,6 @@ mod apple_peripheral {
     /// previously-backgrounded GATT subscriptions.
     const PERIPHERAL_RESTORE_ID: &str = "org.ratspeak.ios.peripheral";
 
-    // objc2-core-bluetooth 0.2.2 only exports the central-role keys; link
-    // the peripheral-role NSString constants directly.
-    #[link(name = "CoreBluetooth", kind = "framework")]
-    unsafe extern "C" {
-        static CBPeripheralManagerOptionRestoreIdentifierKey: &'static NSString;
-        static CBPeripheralManagerRestoredStateServicesKey: &'static NSString;
-        static CBPeripheralManagerRestoredStateAdvertisementDataKey: &'static NSString;
-    }
-
     /// Ratspeak primary + Columba compat.
     const EXPECTED_SERVICE_COUNT: usize = 2;
 
@@ -1670,10 +1661,11 @@ mod apple_peripheral {
     /// CB disconnects all centrals on PoweredOff but `didUnsubscribe`
     /// doesn't fire reliably across the transition — drain defensively.
     fn clear_subscribed_centrals_for_recovery() {
-        let mut pending = pending_notify_queue().lock().unwrap();
+        let mut pending = pending_notify_queue().lock_unpoisoned();
         pending.queues.clear();
         pending.schedule.clear();
-        if let Ok(mut map) = subscribed_centrals_map().lock() {
+        {
+            let mut map = subscribed_centrals_map().lock_unpoisoned();
             for (_, ptr) in map.drain() {
                 if !ptr.0.is_null() {
                     unsafe {
@@ -1682,13 +1674,15 @@ mod apple_peripheral {
                 }
             }
         }
-        if let Ok(mut map) = central_subscribed_chars_map().lock() {
+        {
+            let mut map = central_subscribed_chars_map().lock_unpoisoned();
             map.clear();
         }
     }
 
     fn drain_characteristic_registry() {
-        if let Ok(mut map) = characteristic_registry().lock() {
+        {
+            let mut map = characteristic_registry().lock_unpoisoned();
             for (_, ptr) in map.drain() {
                 if !ptr.0.is_null() {
                     unsafe {
@@ -1745,21 +1739,20 @@ mod apple_peripheral {
 
     #[allow(dead_code)]
     pub fn subscribed_central_addresses() -> Vec<String> {
-        match subscribed_centrals_map().lock() {
-            Ok(g) => g.keys().cloned().collect(),
-            Err(_) => Vec::new(),
-        }
+        subscribed_centrals_map()
+            .lock_unpoisoned()
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn subscribed_centrals_for_char(char_uuid: Uuid) -> Vec<String> {
-        match central_subscribed_chars_map().lock() {
-            Ok(g) => g
-                .iter()
-                .filter(|(_, chars)| chars.contains(&char_uuid))
-                .map(|(id, _)| id.clone())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        central_subscribed_chars_map()
+            .lock_unpoisoned()
+            .iter()
+            .filter(|(_, chars)| chars.contains(&char_uuid))
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     #[derive(Default)]
@@ -1775,11 +1768,11 @@ mod apple_peripheral {
     }
 
     fn current_manager(ptr: *mut AnyObject) -> bool {
-        !ptr.is_null() && manager_ptr_slot().lock().is_ok_and(|g| g.0 == ptr)
+        !ptr.is_null() && manager_ptr_slot().lock_unpoisoned().0 == ptr
     }
 
     fn notification_capacity(peer: &str) -> Option<usize> {
-        let map = subscribed_centrals_map().lock().ok()?;
+        let map = subscribed_centrals_map().lock_unpoisoned();
         let central = map.get(peer)?;
         let value: usize = unsafe { msg_send![central.0, maximumUpdateValueLength] };
         Some(value.clamp(20, TARGET_MTU as usize))
@@ -1856,8 +1849,8 @@ mod apple_peripheral {
 
     fn get_delegate_class() -> &'static AnyClass {
         DELEGATE_CLASS.get_or_init(|| {
-            let superclass = AnyClass::get("NSObject").unwrap();
-            let mut builder = ClassBuilder::new("RatspeakBleDelegate", superclass).unwrap();
+            let superclass = AnyClass::get(c"NSObject").unwrap();
+            let mut builder = ClassBuilder::new(c"RatspeakBleDelegate", superclass).unwrap();
 
             extern "C" fn did_update_state(
                 _this: *mut AnyObject,
@@ -1922,15 +1915,7 @@ mod apple_peripheral {
                     5 => {
                         // `take()` empties the slot so a subsequent PoweredOn
                         // takes the recovery branch.
-                        let tx = match powered_on_tx().lock() {
-                            Ok(mut g) => g.take(),
-                            Err(e) => {
-                                tracing::error!(
-                                    "iOS BLE Peripheral: powered_on_tx lock err: {e}"
-                                );
-                                return;
-                            }
-                        };
+                        let tx = powered_on_tx().lock_unpoisoned().take();
                         if let Some(tx) = tx {
                             if let Err(e) = tx.send(()) {
                                 tracing::error!(
@@ -1962,27 +1947,20 @@ mod apple_peripheral {
                             );
                             return;
                         }
-                        let Some(id_hash) = ({
-                            match last_identity_hash().lock() {
-                                Ok(g) => g.clone(),
-                                Err(_) => None,
-                            }
-                        }) else {
+                        let Some(id_hash) = last_identity_hash().lock_unpoisoned().clone() else {
                             tracing::warn!(
                                 "iOS BLE Peripheral: recovery-ready but LAST_IDENTITY_HASH unset"
                             );
                             return;
                         };
                         let mgr_lock = manager_ptr_slot();
-                        let mgr_ptr = match mgr_lock.lock() {
-                            Ok(g) if !g.0.is_null() => g.0,
-                            _ => {
-                                tracing::warn!(
-                                    "iOS BLE Peripheral: recovery-ready but manager is null"
-                                );
-                                return;
-                            }
-                        };
+                        let mgr_ptr = mgr_lock.lock_unpoisoned().0;
+                        if mgr_ptr.is_null() {
+                            tracing::warn!(
+                                "iOS BLE Peripheral: recovery-ready but manager is null"
+                            );
+                            return;
+                        }
                         apply_event(
                             crate::ble_peer_lifecycle::LifecycleEvent::PlatformReady,
                         );
@@ -2003,7 +1981,11 @@ mod apple_peripheral {
                         let mgr_addr = mgr_ptr as usize;
                         std::thread::spawn(move || unsafe {
                             let mgr = mgr_addr as *mut AnyObject;
-                            match register_services_and_advertise(mgr, &id_hash) {
+                            match crate::apple_objc::catch_objc("re-register services", || {
+                                register_services_and_advertise(mgr, &id_hash)
+                            })
+                            .and_then(|done| done)
+                            {
                                 Ok(()) => tracing::info!(
                                     "iOS BLE Peripheral: recovery — re-registered services"
                                 ),
@@ -2144,7 +2126,7 @@ mod apple_peripheral {
                 central: *mut AnyObject,
                 characteristic: *mut AnyObject,
             ) {
-                let mut pending = pending_notify_queue().lock().unwrap();
+                let mut pending = pending_notify_queue().lock_unpoisoned();
                 if !pending.accepting || !current_manager(_peripheral) || central.is_null() {
                     return;
                 }
@@ -2164,7 +2146,7 @@ mod apple_peripheral {
                     // First-ever subscribe per central also takes the +1
                     // retain that pairs with the release in did_unsubscribe.
                     let first_ever_sub_for_central = {
-                        let mut chars_map = central_subscribed_chars_map().lock().unwrap();
+                        let mut chars_map = central_subscribed_chars_map().lock_unpoisoned();
                         let entry = chars_map.entry(id.clone()).or_default();
                         let first = entry.is_empty();
                         if let Some(u) = char_uuid {
@@ -2172,7 +2154,7 @@ mod apple_peripheral {
                         }
                         first
                     };
-                    let mut map = subscribed_centrals_map().lock().unwrap();
+                    let mut map = subscribed_centrals_map().lock_unpoisoned();
                     let already_subscribed = map.contains_key(&id);
                     if !already_subscribed {
                         let _: *mut AnyObject = msg_send![&*central, retain];
@@ -2205,7 +2187,7 @@ mod apple_peripheral {
                 central: *mut AnyObject,
                 characteristic: *mut AnyObject,
             ) {
-                let mut pending = pending_notify_queue().lock().unwrap();
+                let mut pending = pending_notify_queue().lock_unpoisoned();
                 if !current_manager(_peripheral) || central.is_null() {
                     return;
                 }
@@ -2224,7 +2206,7 @@ mod apple_peripheral {
                     pending.queues.remove(&(id.clone(), uuid));
                     pending.schedule.retain(|key| key != &(id.clone(), uuid));
                     let all_gone = {
-                        let mut chars_map = central_subscribed_chars_map().lock().unwrap();
+                        let mut chars_map = central_subscribed_chars_map().lock_unpoisoned();
                         if let Some(u) = char_uuid
                             && let Some(set) = chars_map.get_mut(&id) {
                                 set.remove(&u);
@@ -2237,7 +2219,7 @@ mod apple_peripheral {
                     };
                     tracing::info!(peer = %id, ?char_uuid, all_gone, "Apple BLE: central unsubscribed");
                     if all_gone {
-                        let mut map = subscribed_centrals_map().lock().unwrap();
+                        let mut map = subscribed_centrals_map().lock_unpoisoned();
                         let was_subscribed = map.remove(&id).is_some_and(|ptr| {
                             let _: () = msg_send![ptr.0, release];
                             true
@@ -2259,7 +2241,7 @@ mod apple_peripheral {
                 _sel: Sel,
                 peripheral: *mut AnyObject,
             ) {
-                let mut state = pending_notify_queue().lock().unwrap();
+                let mut state = pending_notify_queue().lock_unpoisoned();
                 if current_manager(peripheral) {
                     drain_notifications(&mut state);
                 }
@@ -2446,7 +2428,7 @@ mod apple_peripheral {
     /// Atomically admit a complete packet for one live subscription. A full
     /// queue refuses this packet without evicting any previously accepted frame.
     pub fn notify_packet(peer: &str, char_uuid: Uuid, data: &[u8], generation: u64) -> bool {
-        let mut state = pending_notify_queue().lock().unwrap();
+        let mut state = pending_notify_queue().lock_unpoisoned();
         if !state.accepting || !generation_is_current(generation) {
             return false;
         }
@@ -2462,11 +2444,9 @@ mod apple_peripheral {
             state.schedule.push_back((peer.to_string(), char_uuid));
         }
         drain_notifications(&mut state);
-        state
-            .queues
-            .get_mut(&(peer.to_string(), char_uuid))
-            .unwrap()
-            .report("apple_peripheral", capacity);
+        if let Some(queue) = state.queues.get_mut(&(peer.to_string(), char_uuid)) {
+            queue.report("apple_peripheral", capacity);
+        }
         admitted
     }
 
@@ -2474,13 +2454,11 @@ mod apple_peripheral {
     /// queue, so it's safe to call from the is-ready-to-update flush loop.
     fn notify_tx_inner(to_peer: Option<&str>, char_uuid: Uuid, data: &[u8]) -> bool {
         let mgr_lock = manager_ptr_slot();
-        let mgr = match mgr_lock.lock() {
-            Ok(g) if !g.0.is_null() => g.0,
-            _ => {
-                tracing::warn!("Apple BLE notify_tx: manager null or poisoned");
-                return false;
-            }
-        };
+        let mgr = mgr_lock.lock_unpoisoned().0;
+        if mgr.is_null() {
+            tracing::warn!("Apple BLE notify_tx: manager null");
+            return false;
+        }
         let char_ptr = match characteristic_for_uuid(char_uuid) {
             Some(p) => p,
             None => {
@@ -2488,40 +2466,27 @@ mod apple_peripheral {
                 return false;
             }
         };
-        unsafe {
-            let arr_cls = match AnyClass::get("NSArray") {
-                Some(c) => c,
-                None => return false,
-            };
-            let data_cls = match AnyClass::get("NSData") {
-                Some(c) => c,
-                None => return false,
-            };
-            let payload: *mut AnyObject = msg_send![data_cls,
-                dataWithBytes: data.as_ptr() as *const std::ffi::c_void,
-                length: data.len()];
-            let centrals: *mut AnyObject = if let Some(peer_id) = to_peer {
-                let map = subscribed_centrals_map().lock().unwrap();
-                let ptr = match map.get(peer_id) {
-                    Some(p) => p.0,
-                    None => {
+        autoreleasepool(|_| unsafe {
+            let payload = nsdata(data);
+            let centrals = match to_peer {
+                Some(peer_id) => {
+                    let map = subscribed_centrals_map().lock_unpoisoned();
+                    let Some(central) = map.get(peer_id) else {
                         tracing::warn!(peer = %peer_id, "Apple BLE notify_tx: peer not in subscribed map");
                         return false;
-                    }
-                };
-                let one = [ptr as *const AnyObject];
-                msg_send![arr_cls, arrayWithObjects: one.as_ptr(), count: 1usize]
-            } else {
-                std::ptr::null_mut()
+                    };
+                    Some(nsarray(&[&*central.0]))
+                }
+                None => None,
             };
             let ok: bool = msg_send![
                 mgr,
-                updateValue: payload,
+                updateValue: &*payload,
                 forCharacteristic: char_ptr,
-                onSubscribedCentrals: centrals,
+                onSubscribedCentrals: centrals.as_deref(),
             ];
             ok
-        }
+        })
     }
 
     // We only need the TX chars from notify_tx, but the registry is keyed
@@ -2534,12 +2499,12 @@ mod apple_peripheral {
     }
 
     fn register_characteristic(uuid: Uuid, ptr: *mut AnyObject) {
-        let mut map = characteristic_registry().lock().unwrap();
+        let mut map = characteristic_registry().lock_unpoisoned();
         map.insert(uuid, SendPtr(ptr));
     }
 
     fn characteristic_for_uuid(uuid: Uuid) -> Option<*mut AnyObject> {
-        let map = characteristic_registry().lock().ok()?;
+        let map = characteristic_registry().lock_unpoisoned();
         map.get(&uuid).map(|p| p.0)
     }
 
@@ -2550,21 +2515,10 @@ mod apple_peripheral {
         if ptr.is_null() {
             return None;
         }
-        let map = characteristic_registry().lock().ok()?;
+        let map = characteristic_registry().lock_unpoisoned();
         map.iter()
             .find(|(_, sp)| sp.0 == ptr)
             .map(|(uuid, _)| *uuid)
-    }
-
-    /// Returns a raw retained pointer.
-    fn cbuuid(uuid: &Uuid) -> *mut AnyObject {
-        let s = NSString::from_str(&uuid.to_string());
-        unsafe {
-            let cls = AnyClass::get("CBUUID").unwrap();
-            let obj: *mut AnyObject = msg_send![cls, UUIDWithString: &*s];
-            let _: *mut AnyObject = msg_send![obj, retain];
-            obj
-        }
     }
 
     pub async fn start_advertising(identity_hash: &[u8]) -> Result<(), String> {
@@ -2575,7 +2529,8 @@ mod apple_peripheral {
         let id_hash = identity_hash.to_vec();
         // Stash for the PoweredOff → PoweredOn recovery path in
         // `did_update_state` (cleared by `stop_advertising`).
-        if let Ok(mut g) = last_identity_hash().lock() {
+        {
+            let mut g = last_identity_hash().lock_unpoisoned();
             *g = Some(id_hash.clone());
         }
         reset_inbound_channel();
@@ -2584,20 +2539,12 @@ mod apple_peripheral {
         // `peripheralManagerDidUpdateState:` fires on the main queue and
         // can race ahead of our worker thread. If either is still None when
         // PoweredOn lands, services never register.
-        match pending_advertise().lock() {
-            Ok(mut g) => {
-                *g = Some(PendingAdvertise {
-                    identity_hash: id_hash.clone(),
-                });
-            }
-            Err(e) => return Err(format!("pending_advertise lock poisoned: {e}")),
-        }
+        *pending_advertise().lock_unpoisoned() = Some(PendingAdvertise {
+            identity_hash: id_hash.clone(),
+        });
 
         let (signal_tx, signal_rx) = std::sync::mpsc::channel::<()>();
-        match powered_on_tx().lock() {
-            Ok(mut g) => *g = Some(signal_tx),
-            Err(e) => return Err(format!("powered_on_tx lock poisoned: {e}")),
-        }
+        *powered_on_tx().lock_unpoisoned() = Some(signal_tx);
 
         // Dedicated thread (detached): sidesteps Send issues with raw ObjC
         // pointers, and keeps register_services_and_advertise off the main
@@ -2608,26 +2555,47 @@ mod apple_peripheral {
             let delegate_raw: *mut AnyObject = msg_send![delegate_cls, alloc];
             let delegate_raw: *mut AnyObject = msg_send![delegate_raw, init];
 
-            let Some(mgr_cls) = AnyClass::get("CBPeripheralManager") else {
+            let Some(mgr_cls) = AnyClass::get(c"CBPeripheralManager") else {
                 tracing::error!("iOS BLE Peripheral: CBPeripheralManager class not found");
                 return;
             };
-            let mgr_raw: *mut AnyObject = msg_send![mgr_cls, alloc];
             // RestoreIdentifierKey lets iOS resurrect this peripheral for a
-            // background BLE event after the process is killed.
-            let opts: *mut AnyObject = {
+            // background BLE event after the process is killed, where the
+            // bundle allows it.
+            let opts: *mut AnyObject = if crate::apple_objc::may_restore("bluetooth-peripheral") {
                 let dict_cls =
-                    AnyClass::get("NSDictionary").expect("NSDictionary must exist at runtime");
+                    AnyClass::get(c"NSDictionary").expect("NSDictionary must exist at runtime");
                 let id = NSString::from_str(PERIPHERAL_RESTORE_ID);
                 msg_send![dict_cls,
                     dictionaryWithObject: &*id,
                     forKey: CBPeripheralManagerOptionRestoreIdentifierKey]
+            } else {
+                std::ptr::null_mut()
             };
-            let mgr_raw: *mut AnyObject = msg_send![mgr_raw,
-                initWithDelegate: delegate_raw,
-                queue: std::ptr::null::<AnyObject>(),
-                options: opts,
-            ];
+            let created = crate::apple_objc::catch_objc("CBPeripheralManager init", || {
+                let mgr_raw: *mut AnyObject = msg_send![mgr_cls, alloc];
+                let mgr_raw: *mut AnyObject = msg_send![mgr_raw,
+                    initWithDelegate: delegate_raw,
+                    queue: std::ptr::null::<AnyObject>(),
+                    options: opts,
+                ];
+                mgr_raw
+            });
+            let mgr_raw = match created {
+                Ok(mgr) if !mgr.is_null() => mgr,
+                failed => {
+                    let reason = failed
+                        .err()
+                        .unwrap_or_else(|| "CBPeripheralManager init returned nil".into());
+                    tracing::error!("iOS BLE Peripheral: {reason}");
+                    {
+                        let mut g = pending_advertise().lock_unpoisoned();
+                        *g = None;
+                    }
+                    apply_event(crate::ble_peer_lifecycle::LifecycleEvent::FatalError { reason });
+                    return;
+                }
+            };
             // `retain` returns `id`; binding as `*mut AnyObject` avoids
             // objc2's debug class-verify tripping on KVO-swizzled subclasses
             // like `NSKVONotifying_CBPeripheralManager`.
@@ -2641,7 +2609,8 @@ mod apple_peripheral {
                 Ok(()) => {}
                 Err(e) => {
                     tracing::error!("iOS BLE Peripheral: timed out waiting for PoweredOn: {e}");
-                    if let Ok(mut g) = pending_advertise().lock() {
+                    {
+                        let mut g = pending_advertise().lock_unpoisoned();
                         *g = None;
                     }
                     return;
@@ -2650,19 +2619,17 @@ mod apple_peripheral {
 
             // On subsequent Bluetooth-cycled PoweredOn firings there will
             // be nothing to do.
-            let pending = match pending_advertise().lock() {
-                Ok(mut g) => g.take(),
-                Err(e) => {
-                    tracing::error!("iOS BLE Peripheral: pending lock err: {e}");
-                    return;
-                }
-            };
+            let pending = pending_advertise().lock_unpoisoned().take();
             let Some(pending) = pending else {
                 tracing::info!("iOS BLE Peripheral: pending was already taken, skipping");
                 return;
             };
 
-            match register_services_and_advertise(mgr_raw, &pending.identity_hash) {
+            match crate::apple_objc::catch_objc("register services and advertise", || {
+                register_services_and_advertise(mgr_raw, &pending.identity_hash)
+            })
+            .and_then(|done| done)
+            {
                 Ok(()) => tracing::info!(
                     "iOS BLE Peripheral: powered on, registering services + advertising"
                 ),
@@ -2682,68 +2649,21 @@ mod apple_peripheral {
         mgr_raw: *mut AnyObject,
         id_hash: &[u8],
     ) -> Result<(), String> {
-        unsafe {
-            let char_cls = AnyClass::get("CBMutableCharacteristic")
-                .ok_or("CBMutableCharacteristic not found")?;
-            let svc_cls = AnyClass::get("CBMutableService").ok_or("CBMutableService not found")?;
-            let arr_cls = AnyClass::get("NSArray").ok_or("NSArray not found")?;
-            let dict_cls = AnyClass::get("NSDictionary").ok_or("NSDictionary not found")?;
-
-            // RX (write + writeNoResponse)
-            let rx_raw: *mut AnyObject = msg_send![char_cls, alloc];
-            let rx_raw: *mut AnyObject = msg_send![rx_raw,
-                initWithType: cbuuid(&RATSPEAK_RX_UUID), properties: 0x0Cu64,
-                value: std::ptr::null::<AnyObject>(), permissions: 0x02u64];
-            // TX (read + notify)
-            let tx_raw: *mut AnyObject = msg_send![char_cls, alloc];
-            let tx_raw: *mut AnyObject = msg_send![tx_raw,
-                initWithType: cbuuid(&RATSPEAK_TX_UUID), properties: 0x12u64,
-                value: std::ptr::null::<AnyObject>(), permissions: 0x01u64];
-            // Keep the registry pointer valid for notify_tx.
-            let _: *mut AnyObject = msg_send![tx_raw, retain];
-            register_characteristic(RATSPEAK_TX_UUID, tx_raw);
-            // No static ID characteristic: it exposed a MAC-rotation-stable
-            // identity read to any connecting scanner (a tracking vector) and
-            // was never read by this stack — identity is learned from signed
-            // announces instead.
-
-            // Ratspeak service (primary)
-            let svc_raw: *mut AnyObject = msg_send![svc_cls, alloc];
-            let svc_raw: *mut AnyObject = msg_send![svc_raw,
-                initWithType: cbuuid(&RATSPEAK_SERVICE_UUID), primary: true];
-            let char_ptrs = [rx_raw as *const AnyObject, tx_raw as *const AnyObject];
-            let chars: *mut AnyObject = msg_send![arr_cls,
-                arrayWithObjects: char_ptrs.as_ptr(), count: 2usize];
-            let _: () = msg_send![svc_raw, setCharacteristics: chars];
-            let _: () = msg_send![mgr_raw, addService: svc_raw];
-
-            // Columba compat (secondary, omitted from advertising payload).
-            let c_rx_raw: *mut AnyObject = msg_send![char_cls, alloc];
-            let c_rx_raw: *mut AnyObject = msg_send![c_rx_raw,
-                initWithType: cbuuid(&COLUMBA_RX_UUID), properties: 0x0Cu64,
-                value: std::ptr::null::<AnyObject>(), permissions: 0x02u64];
-            let c_tx_raw: *mut AnyObject = msg_send![char_cls, alloc];
-            let c_tx_raw: *mut AnyObject = msg_send![c_tx_raw,
-                initWithType: cbuuid(&COLUMBA_TX_UUID), properties: 0x12u64,
-                value: std::ptr::null::<AnyObject>(), permissions: 0x01u64];
-            let _: *mut AnyObject = msg_send![c_tx_raw, retain];
-            register_characteristic(COLUMBA_TX_UUID, c_tx_raw);
-            let c_svc_raw: *mut AnyObject = msg_send![svc_cls, alloc];
-            let c_svc_raw: *mut AnyObject = msg_send![c_svc_raw,
-                initWithType: cbuuid(&COLUMBA_SERVICE_UUID), primary: false];
-            let c_char_ptrs = [c_rx_raw as *const AnyObject, c_tx_raw as *const AnyObject];
-            let c_chars: *mut AnyObject = msg_send![arr_cls,
-                arrayWithObjects: c_char_ptrs.as_ptr(), count: 2usize];
-            let _: () = msg_send![c_svc_raw, setCharacteristics: c_chars];
-            let _: () = msg_send![mgr_raw, addService: c_svc_raw];
+        autoreleasepool(|_| unsafe {
+            let gatt = build_gatt_services()?;
+            let dict_cls = AnyClass::get(c"NSDictionary").ok_or("NSDictionary not found")?;
+            // The registry owns these +1s until it is drained.
+            register_characteristic(RATSPEAK_TX_UUID, Retained::into_raw(gatt.ratspeak_tx));
+            register_characteristic(COLUMBA_TX_UUID, Retained::into_raw(gatt.columba_tx));
+            // The manager retains each service.
+            let _: () = msg_send![mgr_raw, addService: &*gatt.ratspeak];
+            let _: () = msg_send![mgr_raw, addService: &*gatt.columba];
 
             // One 128-bit UUID fits in the 31-byte BLE 4.x adv PDU; two do not.
             let ad_key = NSString::from_str("kCBAdvDataServiceUUIDs");
-            let uuid_ptrs = [cbuuid(&RATSPEAK_SERVICE_UUID) as *const AnyObject];
-            let uuid_arr: *mut AnyObject = msg_send![arr_cls,
-                arrayWithObjects: uuid_ptrs.as_ptr(), count: 1usize];
+            let uuid_arr = nsarray(&[&*cbuuid(&RATSPEAK_SERVICE_UUID)]);
             let ad_dict: *mut AnyObject = msg_send![dict_cls,
-                dictionaryWithObject: uuid_arr, forKey: &*ad_key];
+                dictionaryWithObject: &*uuid_arr, forKey: &*ad_key];
             let _: () = msg_send![mgr_raw, startAdvertising: ad_dict];
 
             tracing::info!(
@@ -2755,7 +2675,53 @@ mod apple_peripheral {
                 "Apple BLE Peripheral: advertising started"
             );
             Ok(())
-        }
+        })
+    }
+
+    struct GattServices {
+        ratspeak: Retained<AnyObject>,
+        columba: Retained<AnyObject>,
+        ratspeak_tx: Retained<AnyObject>,
+        columba_tx: Retained<AnyObject>,
+    }
+
+    /// Call inside `autoreleasepool`: the CBUUIDs autorelease. No static ID
+    /// characteristic: it exposed a MAC-rotation-stable identity read to any
+    /// connecting scanner (a tracking vector) and was never read by this
+    /// stack — identity is learned from signed announces instead.
+    unsafe fn build_gatt_services() -> Result<GattServices, String> {
+        let char_cls =
+            AnyClass::get(c"CBMutableCharacteristic").ok_or("CBMutableCharacteristic not found")?;
+        let svc_cls = AnyClass::get(c"CBMutableService").ok_or("CBMutableService not found")?;
+        // RX: write + writeNoResponse, writeable. TX: read + notify, readable.
+        let characteristic = |uuid: &Uuid, properties: u64, permissions: u64| unsafe {
+            let obj: Allocated<AnyObject> = msg_send![char_cls, alloc];
+            let obj: Retained<AnyObject> = msg_send![obj,
+                initWithType: &*cbuuid(uuid), properties: properties,
+                value: std::ptr::null::<AnyObject>(), permissions: permissions];
+            obj
+        };
+        let service = |uuid: &Uuid, primary: bool, rx: &AnyObject, tx: &AnyObject| unsafe {
+            let obj: Allocated<AnyObject> = msg_send![svc_cls, alloc];
+            let obj: Retained<AnyObject> =
+                msg_send![obj, initWithType: &*cbuuid(uuid), primary: primary];
+            let chars = nsarray(&[rx, tx]);
+            let _: () = msg_send![&*obj, setCharacteristics: &*chars];
+            obj
+        };
+        let rx = characteristic(&RATSPEAK_RX_UUID, 0x0C, 0x02);
+        let ratspeak_tx = characteristic(&RATSPEAK_TX_UUID, 0x12, 0x01);
+        let ratspeak = service(&RATSPEAK_SERVICE_UUID, true, &rx, &ratspeak_tx);
+        // Columba compat: secondary, omitted from the advertising payload.
+        let c_rx = characteristic(&COLUMBA_RX_UUID, 0x0C, 0x02);
+        let columba_tx = characteristic(&COLUMBA_TX_UUID, 0x12, 0x01);
+        let columba = service(&COLUMBA_SERVICE_UUID, false, &c_rx, &columba_tx);
+        Ok(GattServices {
+            ratspeak,
+            columba,
+            ratspeak_tx,
+            columba_tx,
+        })
     }
 
     /// Walks the lifecycle state machine in lockstep with the platform
@@ -2766,7 +2732,7 @@ mod apple_peripheral {
     /// returning leaves CB in a dirty state that breaks subsequent enables.
     pub async fn stop_advertising() -> Result<(), String> {
         {
-            let mut pending = pending_notify_queue().lock().unwrap();
+            let mut pending = pending_notify_queue().lock_unpoisoned();
             pending.accepting = false;
             pending.queues.clear();
             pending.schedule.clear();
@@ -2774,17 +2740,20 @@ mod apple_peripheral {
         apply_event(crate::ble_peer_lifecycle::LifecycleEvent::StopRequested);
         clear_inbound_channel();
 
-        if let Ok(mut g) = pending_advertise().lock() {
+        {
+            let mut g = pending_advertise().lock_unpoisoned();
             *g = None;
         }
         // Dropping the sender wakes the worker thread's recv_timeout with a
         // Disconnected error, which it handles as a cancel.
-        if let Ok(mut g) = powered_on_tx().lock() {
+        {
+            let mut g = powered_on_tx().lock_unpoisoned();
             *g = None;
         }
         // User disabled BLE Mesh, so a later OS-initiated PoweredOn
         // recovery in `did_update_state` must NOT silently re-advertise.
-        if let Ok(mut g) = last_identity_hash().lock() {
+        {
+            let mut g = last_identity_hash().lock_unpoisoned();
             *g = None;
         }
 
@@ -2808,13 +2777,10 @@ mod apple_peripheral {
         // Holding the lock across `await` would deadlock with concurrent
         // notify_tx; take the raw ptr out and drop the guard.
         let mgr_ptr: *mut AnyObject = {
-            let lock = manager_ptr_slot();
-            match lock.lock() {
-                Ok(g) if !g.0.is_null() => g.0,
+            match manager_ptr_slot().lock_unpoisoned().0 {
+                p if !p.is_null() => p,
                 _ => {
-                    tracing::warn!(
-                        "iOS BLE Peripheral: stop requested but manager ptr is null/poisoned"
-                    );
+                    tracing::warn!("iOS BLE Peripheral: stop requested but manager ptr is null");
                     if needs_stop_ad {
                         apply_event(crate::ble_peer_lifecycle::LifecycleEvent::AdvertiseStopped);
                     }
@@ -2829,9 +2795,9 @@ mod apple_peripheral {
         let mgr_send = SendPtr(mgr_ptr);
 
         if needs_stop_ad {
-            unsafe {
+            autoreleasepool(|_| unsafe {
                 let _: () = msg_send![mgr_send.0, stopAdvertising];
-            }
+            });
             // CB has no peripheralManagerDidStopAdvertising delegate — poll
             // `isAdvertising`. Radio flips within ~20ms; 1s budget covers
             // contended radios and bounce loops.
@@ -2855,15 +2821,15 @@ mod apple_peripheral {
             apply_event(crate::ble_peer_lifecycle::LifecycleEvent::AdvertiseStopped);
         }
 
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let _: () = msg_send![mgr_send.0, removeAllServices];
-        }
+        });
         apply_event(crate::ble_peer_lifecycle::LifecycleEvent::ServicesRemoved);
 
-        // Without this, every toggle cycle leaks two CBMutableCharacteristic
-        // pointers and notify_tx can race onto dead characteristics post-teardown.
+        // Releases the registry's TX characteristics, so notify_tx can't race
+        // onto dead characteristics post-teardown.
         {
-            let mut map = characteristic_registry().lock().unwrap();
+            let mut map = characteristic_registry().lock_unpoisoned();
             for (_, ptr) in map.drain() {
                 if !ptr.0.is_null() {
                     unsafe {
@@ -2878,7 +2844,7 @@ mod apple_peripheral {
         // depend on those having landed yet. Each entry holds a +1, so
         // releasing defensively here is safe.
         {
-            let mut map = subscribed_centrals_map().lock().unwrap();
+            let mut map = subscribed_centrals_map().lock_unpoisoned();
             for (_, ptr) in map.drain() {
                 if !ptr.0.is_null() {
                     unsafe {
@@ -2888,7 +2854,7 @@ mod apple_peripheral {
             }
         }
         {
-            let mut map = central_subscribed_chars_map().lock().unwrap();
+            let mut map = central_subscribed_chars_map().lock_unpoisoned();
             map.clear();
         }
 
@@ -2909,14 +2875,15 @@ mod apple_peripheral {
 
         // OnceLock can't be cleared, but the inner Mutex<SendPtr> lets us
         // null the pointer so notify_tx + the next start cycle see no manager.
-        if let Ok(mut guard) = manager_ptr_slot().lock() {
+        {
+            let mut guard = manager_ptr_slot().lock_unpoisoned();
             *guard = SendPtr(std::ptr::null_mut());
         }
 
         // Any queued retries reference characteristics we just released;
         // drop them rather than let a later flush dereference a dead ptr.
         {
-            let mut q = pending_notify_queue().lock().unwrap();
+            let mut q = pending_notify_queue().lock_unpoisoned();
             q.queues.clear();
             q.schedule.clear();
         }
@@ -2929,6 +2896,15 @@ mod apple_peripheral {
     #[cfg(test)]
     mod notify_tests {
         use super::*;
+        #[test]
+        fn gatt_services_hold_no_extra_retains() {
+            assert!(crate::apple_objc::tests::freed_on_drop(|| {
+                autoreleasepool(|_| {
+                    let g = unsafe { build_gatt_services() }.unwrap();
+                    vec![g.ratspeak, g.columba, g.ratspeak_tx, g.columba_tx]
+                })
+            }));
+        }
         #[test]
         fn readiness_keeps_partial_packet_first_across_characteristics() {
             let mut state = NotifyState {
@@ -3026,10 +3002,10 @@ mod android_peripheral {
     }
 
     fn signal_peer_offline(address: &str) {
-        if let Ok(g) = peer_online_map().lock() {
-            if let Some(flag) = g.get(address) {
-                flag.store(false, Ordering::SeqCst);
-            }
+        if let Ok(g) = peer_online_map().lock()
+            && let Some(flag) = g.get(address)
+        {
+            flag.store(false, Ordering::SeqCst);
         }
     }
 
@@ -3274,10 +3250,9 @@ mod android_peripheral {
                 return Err("RatspeakBleAvailability returned null".into());
             }
             let jstr: jni::objects::JString = result.into();
-            Ok(env
-                .get_string(jstr)
+            env.get_string(jstr)
                 .map(|s| s.to_string_lossy().into_owned())
-                .map_err(|e| format!("availability string: {e}"))?)
+                .map_err(|e| format!("availability string: {e}"))
         })
     }
 
@@ -3406,7 +3381,7 @@ mod android_peripheral {
             // Close GATT server
             with_env(|env| {
                 let server_cls = find_app_class(env, "org.ratspeak.android.RatspeakBleServer")
-                    .map_err(|e| format!("{e}"))?;
+                    .map_err(|e| e.to_string())?;
                 env.call_static_method(server_cls, "closeGattServer", "()V", &[])
                     .map_err(|e| format!("closeGattServer: {e}"))?;
                 Ok(())
@@ -5208,7 +5183,6 @@ struct PeerReadLoopCtx {
     peer_writer_lease_id: u64,
     recently_disconnected: RecentlyDisconnected,
     anti_loop: AntiLoopMap,
-    link_registry: LinkRegistry,
 }
 
 #[cfg(all(
@@ -5226,7 +5200,6 @@ async fn peer_read_loop(conn: MeshPeerConnection, ctx: PeerReadLoopCtx) {
         peer_writer_lease_id,
         recently_disconnected,
         anti_loop,
-        link_registry,
     } = ctx;
     let peer_address: String = conn.ble_address.clone();
     use btleplug::api::Peripheral as _;
@@ -5316,10 +5289,6 @@ async fn peer_read_loop(conn: MeshPeerConnection, ctx: PeerReadLoopCtx) {
                     // connection generation; repeated emission is what lets a
                     // reconnect re-verify the same stable BLE address.
                     if let Some(id_hex) = verified_direct_lxmf_announce_destination_hex(&raw) {
-                        link_registry
-                            .write()
-                            .await
-                            .set_identity(conn.ble_address.clone(), id_hex.clone());
                         dispatch_event(BlePeerEvent::IdentityResolved {
                             address: conn.ble_address.clone(),
                             identity_hash: id_hex,
@@ -5502,8 +5471,6 @@ pub async fn spawn_ble_peer_interface(
     // peripheral inbound consumer, the Central read loops, and the fan-out
     // task on every platform.
     let anti_loop = new_anti_loop_map();
-    let link_registry: LinkRegistry =
-        Arc::new(tokio::sync::RwLock::new(BlePeerLinkRegistry::default()));
 
     // TX/RX byte counters. Declared up here so the peripheral inbound
     // reassembly task spawned next can clone shared_rxb into its closure.
@@ -5516,7 +5483,6 @@ pub async fn spawn_ble_peer_interface(
     {
         let transport_periph = transport_tx.clone();
         let anti_loop_p = anti_loop.clone();
-        let link_registry_p = link_registry.clone();
         // Apple (iOS+macOS) and Android peripheral modules expose a per-process
         // inbound channel populated by their delegate / GATT-server callback.
         // All platform peripheral modules surface a `(peer_id, data)`
@@ -5611,10 +5577,6 @@ pub async fn spawn_ble_peer_interface(
                             if let Some(id_hex) =
                                 verified_direct_lxmf_announce_destination_hex(&raw)
                             {
-                                link_registry_p
-                                    .write()
-                                    .await
-                                    .set_identity(peer.clone(), id_hex.clone());
                                 dispatch_event(BlePeerEvent::IdentityResolved {
                                     address: peer.clone(),
                                     identity_hash: id_hex,
@@ -5998,11 +5960,12 @@ pub async fn spawn_ble_peer_interface(
                         // already-connected peers every scan, so gating on "new
                         // peers seen" alone pinned the radio at the active duty
                         // cycle forever.
-                        let have_candidate = connected_addrs.len() < MAX_PEERS
-                            && peers.iter().any(|p| {
-                                !connected_addrs.contains_key(&p.ble_address)
-                                    && !reconnect_in_backoff(&recently_disc, &p.ble_address)
-                            });
+                        let have_candidate = has_connect_candidate(
+                            peers.iter().map(|p| p.ble_address.as_str()),
+                            &connected_addrs,
+                            &[],
+                            &recently_disc,
+                        );
                         let next_interval =
                             if have_candidate || has_wanted_reconnects(&recently_disc) {
                                 SCAN_ACTIVE_INTERVAL
@@ -6128,7 +6091,6 @@ pub async fn spawn_ble_peer_interface(
                                     let writers_r = writers.clone();
                                     let recently_r = recently_disc.clone();
                                     let anti_loop_r = anti_loop.clone();
-                                    let link_registry_r = link_registry.clone();
                                     let proto_evt = conn.protocol;
                                     let addr_evt = peer.ble_address.clone();
                                     track_child_task(
@@ -6146,7 +6108,6 @@ pub async fn spawn_ble_peer_interface(
                                                     peer_writer_lease_id,
                                                     recently_disconnected: recently_r,
                                                     anti_loop: anti_loop_r,
-                                                    link_registry: link_registry_r,
                                                 },
                                             )
                                             .await;
@@ -6282,13 +6243,16 @@ pub async fn spawn_ble_peer_interface(
                         // Connect strongest-RSSI first so a crowded room fills
                         // the MAX_PEERS slots with the nearest peers.
                         peers.sort_by_key(|p| std::cmp::Reverse(p.rssi));
+                        let peripheral_peer_addresses =
+                            apple_peripheral::subscribed_central_addresses();
                         // Idle down when there is no actionable peer — a stable
                         // mesh keeps seeing its connected peers every scan.
-                        let have_candidate = connected_addrs.len() < MAX_PEERS
-                            && peers.iter().any(|p| {
-                                !connected_addrs.contains_key(&p.ble_address)
-                                    && !reconnect_in_backoff(&recently_disc, &p.ble_address)
-                            });
+                        let have_candidate = has_connect_candidate(
+                            peers.iter().map(|p| p.ble_address.as_str()),
+                            &connected_addrs,
+                            &peripheral_peer_addresses,
+                            &recently_disc,
+                        );
                         let next_interval =
                             if have_candidate || has_wanted_reconnects(&recently_disc) {
                                 SCAN_ACTIVE_INTERVAL
@@ -6308,9 +6272,6 @@ pub async fn spawn_ble_peer_interface(
                             );
                         }
                         scan_interval = next_interval;
-
-                        let peripheral_peer_addresses =
-                            apple_peripheral::subscribed_central_addresses();
 
                         for peer in &peers {
                             dispatch_event(BlePeerEvent::Discovered {
@@ -6616,19 +6577,6 @@ pub async fn spawn_ble_peer_interface(
                 // MAX_PEERS slots with the nearest peers.
                 scan_results.sort_by_key(|r| std::cmp::Reverse(r.1));
 
-                // Idle down when there is no actionable peer — a stable mesh
-                // keeps seeing its connected peers every scan.
-                let have_candidate = connected_addrs.len() < MAX_PEERS
-                    && scan_results.iter().any(|(addr, _, _)| {
-                        !connected_addrs.contains_key(addr)
-                            && !reconnect_in_backoff(&recently_disc, addr)
-                    });
-                let scan_interval = if have_candidate || has_wanted_reconnects(&recently_disc) {
-                    SCAN_ACTIVE_INTERVAL
-                } else {
-                    SCAN_IDLE_INTERVAL
-                };
-
                 let peripheral_peer_addresses = if scan_results.is_empty() {
                     Vec::new()
                 } else {
@@ -6637,6 +6585,22 @@ pub async fn spawn_ble_peer_interface(
                     )
                     .await
                     .unwrap_or_default()
+                };
+                // Idle down when there is no actionable peer — a stable mesh
+                // keeps seeing its connected peers every scan.
+                let have_candidate = has_connect_candidate(
+                    scan_results
+                        .iter()
+                        .filter(|(_, rssi, _)| *rssi >= MIN_RSSI)
+                        .map(|(addr, _, _)| addr.as_str()),
+                    &connected_addrs,
+                    &peripheral_peer_addresses,
+                    &recently_disc,
+                );
+                let scan_interval = if have_candidate || has_wanted_reconnects(&recently_disc) {
+                    SCAN_ACTIVE_INTERVAL
+                } else {
+                    SCAN_IDLE_INTERVAL
                 };
 
                 for (addr, rssi, protocol) in &scan_results {
@@ -7577,6 +7541,59 @@ mod tests {
 
         record_reconnect_success(&map, "peer-address");
         assert!(!reconnect_in_backoff(&map, "peer-address"));
+    }
+
+    #[test]
+    fn connect_candidates_match_what_the_connect_loop_would_try() {
+        let recent = new_recently_disconnected();
+        let online = || Arc::new(AtomicBool::new(true));
+        let mut connected = HashMap::from([("central".to_owned(), online())]);
+        let linked_to_us = vec!["subscribed".to_owned()];
+        for _ in 0..RECONNECT_BACKOFF_FAILURES {
+            record_reconnect_failure(&recent, "backoff");
+        }
+        let candidate = |scanned: &[&'static str], connected: &HashMap<_, _>| {
+            has_connect_candidate(scanned.iter().copied(), connected, &linked_to_us, &recent)
+        };
+
+        assert!(!candidate(
+            &["central", "subscribed", "backoff"],
+            &connected
+        ));
+        assert!(candidate(&["central", "new"], &connected));
+        for index in connected.len()..MAX_PEERS {
+            connected.insert(format!("peer-{index}"), online());
+        }
+        assert!(!candidate(&["new"], &connected));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_sleep_wakes_on_a_resume_before_or_during_it() {
+        let foreground = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let started = tokio::time::Instant::now();
+        scan_sleep(SCAN_BACKGROUND_INTERVAL, &foreground, false, &wake).await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "a resume before the sleep"
+        );
+
+        foreground.store(false, Ordering::Relaxed);
+        let sleep = tokio::spawn({
+            let (foreground, wake) = (foreground.clone(), wake.clone());
+            async move { scan_sleep(SCAN_BACKGROUND_INTERVAL, &foreground, false, &wake).await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        wake.notify_waiters();
+        sleep.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO, "a wake during the sleep");
+
+        foreground.store(false, Ordering::Relaxed);
+        scan_sleep(SCAN_BACKGROUND_INTERVAL, &foreground, false, &wake).await;
+        assert_eq!(started.elapsed(), SCAN_BACKGROUND_INTERVAL);
     }
 
     #[test]

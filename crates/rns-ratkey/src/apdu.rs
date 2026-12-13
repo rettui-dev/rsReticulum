@@ -28,6 +28,7 @@ pub const INS_ATTEST: u8 = 0xF9;
 pub const INS_IMPORT_KEY: u8 = 0xFE;
 pub const INS_GET_VERSION: u8 = 0xFD;
 pub const INS_GET_SERIAL: u8 = 0xF8;
+pub const INS_SET_MANAGEMENT_KEY: u8 = 0xFF;
 
 // Algorithm IDs; ALG_ED25519/ALG_X25519 are YubiKey 5.7+ Yubico extensions.
 pub const ALG_ED25519: u8 = 0xE0;
@@ -195,15 +196,25 @@ pub fn verify_pin(pin: &str) -> Vec<u8> {
 
 // CHANGE REFERENCE DATA.
 pub fn change_pin(old_pin: &str, new_pin: &str) -> Vec<u8> {
+    change_reference(0x80, old_pin, new_pin)
+}
+
+/// Build CHANGE REFERENCE DATA for the PUK (key reference 0x81). Each field
+/// is truncated to eight bytes; a wrong old PUK consumes a PUK retry.
+pub fn change_puk(old_puk: &str, new_puk: &str) -> Vec<u8> {
+    change_reference(0x81, old_puk, new_puk)
+}
+
+fn change_reference(reference: u8, old: &str, new: &str) -> Vec<u8> {
     use zeroize::Zeroize;
     let mut data = [0xFFu8; 16];
-    let old_bytes = old_pin.as_bytes();
-    let new_bytes = new_pin.as_bytes();
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
     let old_len = old_bytes.len().min(8);
     let new_len = new_bytes.len().min(8);
     data[..old_len].copy_from_slice(&old_bytes[..old_len]);
     data[8..8 + new_len].copy_from_slice(&new_bytes[..new_len]);
-    let cmd = build_apdu(INS_CHANGE_REFERENCE, 0x00, 0x80, &data);
+    let cmd = build_apdu(INS_CHANGE_REFERENCE, 0x00, reference, &data);
     data.zeroize();
     cmd
 }
@@ -358,6 +369,19 @@ pub fn get_serial() -> Vec<u8> {
 
 pub fn attest_key(slot: u8) -> Vec<u8> {
     build_apdu(INS_ATTEST, slot, 0x00, &[])
+}
+
+/// Yubico SET MANAGEMENT KEY: replace the 9B key with `key` of algorithm `alg`,
+/// no touch required. Needs management-key auth in the same session. The
+/// command carries the new key; wipe it after use.
+pub fn set_management_key(alg: u8, key: &[u8]) -> Vec<u8> {
+    use zeroize::Zeroize;
+    let mut data = Vec::with_capacity(3 + key.len());
+    data.extend_from_slice(&[alg, SLOT_CARD_MANAGEMENT, key.len() as u8]);
+    data.extend_from_slice(key);
+    let cmd = build_apdu(INS_SET_MANAGEMENT_KEY, 0xFF, 0xFF, &data);
+    data.zeroize();
+    cmd
 }
 
 // --- Management-key authentication (slot 9B, witness/challenge mutual auth) ---
@@ -848,6 +872,14 @@ mod tests {
     }
 
     #[test]
+    fn test_change_puk() {
+        let apdu = change_puk("12345678", "87654321");
+        assert_eq!(&apdu[..5], &[0x00, 0x24, 0x00, 0x81, 0x10]);
+        assert_eq!(&apdu[5..13], b"12345678");
+        assert_eq!(&apdu[13..21], b"87654321");
+    }
+
+    #[test]
     fn test_reset_retry() {
         let apdu = reset_retry("12345678", "654321");
         assert_eq!(apdu[0], 0x00); // CLA
@@ -868,6 +900,14 @@ mod tests {
     #[test]
     fn test_reset_piv() {
         assert_eq!(reset_piv(), vec![0x00, 0xFB, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn test_set_management_key() {
+        let key = [0x11u8; 24];
+        let mut expected = vec![0x00, 0xFF, 0xFF, 0xFF, 27, MGMT_ALG_AES192, 0x9B, 24];
+        expected.extend_from_slice(&key);
+        assert_eq!(set_management_key(MGMT_ALG_AES192, &key), expected);
     }
 
     #[test]

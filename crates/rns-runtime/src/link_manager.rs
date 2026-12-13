@@ -319,8 +319,15 @@ impl ResponderBindReceiver {
     }
 }
 
+/// Answers a send without a receipt once transport has admitted it.
+pub(crate) type AdmissionReply =
+    oneshot::Sender<Result<crate::link_session::PacketAdmission, LinkSendError>>;
+
 struct PendingPacketDispatch {
     receipt: LinkPacketSendReceipt,
+    /// False for a send without a receipt: no proof accounting.
+    receipted: bool,
+    admission: Option<AdmissionReply>,
     generation: Option<u64>,
     started_at: std::time::Instant,
     cancellation: LinkEndpointDispatchCancellation,
@@ -602,6 +609,12 @@ pub enum LinkManagerCommand {
         link_id: [u8; 16],
         result_tx: oneshot::Sender<Option<f64>>,
     },
+    /// The interface an established Link is attached to ([`LinkManager::link_interface`]),
+    /// `None` for an unknown Link.
+    LinkInterface {
+        link_id: [u8; 16],
+        result_tx: oneshot::Sender<Option<InterfaceId>>,
+    },
     /// Channel readiness and the Python Buffer close wait, `link.rtt * len(tx_ring)`.
     ChannelCloseWait {
         link_id: [u8; 16],
@@ -611,6 +624,13 @@ pub enum LinkManagerCommand {
         link_id: [u8; 16],
         payload: Vec<u8>,
         result_tx: Option<oneshot::Sender<Result<LinkPacketSendReceipt, LinkSendError>>>,
+    },
+    /// Python's `create_receipt=False`: no proof is awaited. `result_tx`
+    /// gets the admission once transport has handled the packet.
+    SendLinkPacketWithoutReceipt {
+        link_id: [u8; 16],
+        payload: Vec<u8>,
+        result_tx: Option<AdmissionReply>,
     },
     SendLinkResource {
         link_id: [u8; 16],
@@ -1827,9 +1847,12 @@ impl LinkManager {
                     Some(Ok(LinkEndpointDispatchOutcome::Expired)) => {
                         Some(LinkPacketReceiptOutcome::Expired)
                     }
-                    Some(Ok(LinkEndpointDispatchOutcome::Cancelled)) => {
-                        Some(LinkPacketReceiptOutcome::Dropped)
-                    }
+                    Some(Ok(
+                        LinkEndpointDispatchOutcome::Cancelled
+                        | LinkEndpointDispatchOutcome::Rejected(
+                            LinkEndpointSendResult::DroppedBackpressure,
+                        ),
+                    )) => Some(LinkPacketReceiptOutcome::Dropped),
                     Some(_) => Some(LinkPacketReceiptOutcome::Unavailable),
                     None if std::time::Instant::now() >= pending.deadline => {
                         Some(LinkPacketReceiptOutcome::Expired)
@@ -1989,7 +2012,27 @@ impl LinkManager {
             let Some(active) = self.active_links.get(&link_id) else {
                 continue;
             };
-            let window = match pending.result_rx.try_recv() {
+            let outcome = pending.result_rx.try_recv();
+            if !matches!(outcome, Err(oneshot::error::TryRecvError::Empty))
+                && let Some(reply) = pending.admission.take()
+            {
+                let _ = reply.send(match &outcome {
+                    Ok(LinkEndpointDispatchOutcome::Sent { packet_hash, .. })
+                        if *packet_hash == pending.receipt.packet_hash =>
+                    {
+                        Ok(crate::link_session::PacketAdmission::Sent)
+                    }
+                    Ok(
+                        LinkEndpointDispatchOutcome::Expired
+                        | LinkEndpointDispatchOutcome::Cancelled
+                        | LinkEndpointDispatchOutcome::Rejected(
+                            LinkEndpointSendResult::DroppedBackpressure,
+                        ),
+                    ) => Ok(crate::link_session::PacketAdmission::Dropped),
+                    _ => Err(LinkSendError::TransportUnavailable),
+                });
+            }
+            let window = match outcome {
                 Ok(LinkEndpointDispatchOutcome::Sent {
                     packet_hash,
                     dispatched_at,
@@ -2001,9 +2044,13 @@ impl LinkManager {
                     LINK_ENDPOINT_ADMISSION_TIMEOUT_MAX,
                     true,
                 )),
-                Ok(LinkEndpointDispatchOutcome::Cancelled) => {
-                    Some((pending.started_at, std::time::Duration::ZERO, true))
-                }
+                // A full Link FIFO drops the packet and keeps the Link.
+                Ok(
+                    LinkEndpointDispatchOutcome::Cancelled
+                    | LinkEndpointDispatchOutcome::Rejected(
+                        LinkEndpointSendResult::DroppedBackpressure,
+                    ),
+                ) => Some((pending.started_at, std::time::Duration::ZERO, true)),
                 Err(oneshot::error::TryRecvError::Empty) => {
                     waiting.push(pending);
                     continue;
@@ -2015,6 +2062,7 @@ impl LinkManager {
             };
             progressed = true;
             if let Some((started_at, timeout, awaiting_admission)) = window
+                && pending.receipted
                 && let Some(tx) = &self.accounting_event_tx
             {
                 let _ = tx.send(LinkManagerAccountingEvent::OutboundPacketWait {
@@ -2226,9 +2274,27 @@ impl LinkManager {
         let mut failed_sends = Vec::new();
         for (index, pending) in self.pending_endpoint_sends.iter_mut().enumerate() {
             match pending.result_rx.try_recv() {
+                // A dropped packet is sent as far as the Link knows (Python's
+                // `Packet.send`); its proof wait times out. Only a Link's final
+                // packet is admitted past a full FIFO, so it is never dropped.
                 Ok(
-                    result @ (LinkEndpointSendResult::Sent | LinkEndpointSendResult::Queued { .. }),
-                ) => {
+                    result @ (LinkEndpointSendResult::Sent
+                    | LinkEndpointSendResult::Queued { .. }
+                    | LinkEndpointSendResult::DroppedBackpressure),
+                ) if !(pending.final_unbind
+                    && result == LinkEndpointSendResult::DroppedBackpressure) =>
+                {
+                    if let Some(reply) = pending.admission.take() {
+                        let _ = reply.send(Ok(match result {
+                            LinkEndpointSendResult::Queued { depth } => {
+                                crate::link_session::PacketAdmission::Queued { depth }
+                            }
+                            LinkEndpointSendResult::DroppedBackpressure => {
+                                crate::link_session::PacketAdmission::Dropped
+                            }
+                            _ => crate::link_session::PacketAdmission::Sent,
+                        }));
+                    }
                     if let Some(packet_hash) = pending.packet_proof_hash
                         && let Some(active) = self.active_links.get(&pending.link_id)
                         && let Some(tx) = &self.accounting_event_tx
@@ -2260,6 +2326,9 @@ impl LinkManager {
                     progressed = true;
                 }
                 Ok(result) => {
+                    if let Some(reply) = pending.admission.take() {
+                        let _ = reply.send(Err(LinkSendError::TransportUnavailable));
+                    }
                     failed_sends.push((
                         pending.link_id,
                         pending.role,
@@ -2270,6 +2339,9 @@ impl LinkManager {
                     progressed = true;
                 }
                 Err(oneshot::error::TryRecvError::Closed) => {
+                    if let Some(reply) = pending.admission.take() {
+                        let _ = reply.send(Err(LinkSendError::TransportUnavailable));
+                    }
                     failed_sends.push((
                         pending.link_id,
                         pending.role,
@@ -2508,6 +2580,10 @@ impl LinkManager {
                 let _ = result_tx.send(rtt);
                 true
             }
+            LinkManagerCommand::LinkInterface { link_id, result_tx } => {
+                let _ = result_tx.send(self.link_interface(&link_id));
+                true
+            }
             LinkManagerCommand::ChannelCloseWait { link_id, result_tx } => {
                 let status = self.active_links.get(&link_id).and_then(|active| {
                     let channel = active.channel.as_ref()?;
@@ -2530,6 +2606,21 @@ impl LinkManager {
                     && let Err(Ok(receipt)) = tx.send(result)
                 {
                     self.cancel_unadmitted_packet(&receipt);
+                }
+                true
+            }
+            LinkManagerCommand::SendLinkPacketWithoutReceipt {
+                link_id,
+                payload,
+                result_tx,
+            } => {
+                if result_tx.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                    return true;
+                }
+                if let Err((error, Some(tx))) =
+                    self.stage_link_packet_without_receipt(&link_id, &payload, result_tx)
+                {
+                    let _ = tx.send(Err(error));
                 }
                 true
             }
@@ -3189,10 +3280,16 @@ impl LinkManager {
 
     fn retire_endpoint_tombstones(&mut self) -> bool {
         let before = self.endpoint_tombstones.len();
-        self.endpoint_tombstones.retain(|_, tombstone| {
-            !tombstone.barrier_acknowledged
-                || (tombstone.lifecycle_required && !tombstone.lifecycle_seen)
-        });
+        if self.transport_tx.is_closed() {
+            // Barriers and lifecycle events can no longer arrive, and there is
+            // no transport left to order a reused Link id against.
+            self.endpoint_tombstones.clear();
+        } else {
+            self.endpoint_tombstones.retain(|_, tombstone| {
+                !tombstone.barrier_acknowledged
+                    || (tombstone.lifecycle_required && !tombstone.lifecycle_seen)
+            });
+        }
         self.endpoint_tombstones.len() != before
     }
 
@@ -3806,18 +3903,21 @@ impl LinkManager {
             }
             rns_wire::context::PacketContext::Keepalive => {
                 if let Some(active) = self.active_links.get_mut(&link_id) {
+                    // Keepalives are NOT encrypted (Packet.py).
+                    let request = data.first() == Some(&rns_link::constants::KEEPALIVE_REQUEST);
+                    // Link.py's initiator drops a request unseen: it is no sign of the peer.
+                    if request && active.link.is_initiator {
+                        tracing::trace!(
+                            link_id = hex::encode(link_id),
+                            "ignoring keepalive request on initiator side"
+                        );
+                        return;
+                    }
                     active.link.record_inbound();
                     active.link.record_rx(data.len());
 
-                    // Keepalives are NOT encrypted (Packet.py).
-                    if data.first() == Some(&rns_link::constants::KEEPALIVE_REQUEST) {
-                        // Only the responder replies.
-                        if active.link.is_initiator {
-                            tracing::trace!(
-                                link_id = hex::encode(link_id),
-                                "ignoring keepalive request on initiator side"
-                            );
-                        } else if active.link.should_respond_to_keepalive() {
+                    if request {
+                        if active.link.should_respond_to_keepalive() {
                             let resp_header = rns_wire::header::PacketHeader {
                                 flags: rns_wire::flags::PacketFlags {
                                     header_type: rns_wire::flags::HeaderType::Header1,
@@ -4517,7 +4617,7 @@ impl LinkManager {
                         for (rh, transfer) in &mut active.inbound_resources {
                             let progress_before = transfer.progress();
                             let action = transfer.receive_part(plaintext.clone());
-                            tracing::info!(
+                            tracing::trace!(
                                 link_id = hex::encode(link_id),
                                 resource = hex::encode(&rh[..8]),
                                 action = ?action,
@@ -4743,7 +4843,7 @@ impl LinkManager {
                                                 if coordinator.is_complete() {
                                                     let total_segments = coordinator.total_segments;
                                                     coordinator
-                                                        .reassemble()
+                                                        .take_reassembled()
                                                         .map(|blob| {
                                                             Some((
                                                                 blob,
@@ -7991,6 +8091,8 @@ impl LinkManager {
             cancellation = Some(cancel.clone());
             self.pending_packet_dispatches.push(PendingPacketDispatch {
                 receipt: receipt.clone(),
+                receipted: true,
+                admission: None,
                 generation: self.active_endpoint_generations.get(link_id).copied(),
                 started_at,
                 cancellation: cancel,
@@ -8021,6 +8123,87 @@ impl LinkManager {
             });
         }
         Ok(receipt)
+    }
+
+    /// Send Link data without a delivery receipt (Python's
+    /// `create_receipt=False`): no proof is awaited or accounted. The returned
+    /// receiver answers with the endpoint's admission once transport has
+    /// handled the packet; a full Link FIFO answers `Dropped` and keeps the
+    /// Link.
+    pub fn send_link_packet_without_receipt(
+        &mut self,
+        link_id: &[u8; 16],
+        payload: &[u8],
+    ) -> Result<
+        oneshot::Receiver<Result<crate::link_session::PacketAdmission, LinkSendError>>,
+        LinkSendError,
+    > {
+        let (reply, admission) = oneshot::channel();
+        self.stage_link_packet_without_receipt(link_id, payload, Some(reply))
+            .map_err(|(error, _)| error)?;
+        Ok(admission)
+    }
+
+    fn stage_link_packet_without_receipt(
+        &mut self,
+        link_id: &[u8; 16],
+        payload: &[u8],
+        reply: Option<AdmissionReply>,
+    ) -> Result<(), (LinkSendError, Option<AdmissionReply>)> {
+        let Some(active) = self.active_links.get(link_id) else {
+            return Err((LinkSendError::LinkNotFound, reply));
+        };
+        if !matches!(active.link.state, LinkState::Active | LinkState::Stale) {
+            return Err((LinkSendError::LinkNotActive, reply));
+        }
+        let role = Self::endpoint_role(active.link.role());
+        let Ok(encrypted) = active.link.encrypt(payload) else {
+            return Err((LinkSendError::NoSessionKeys, reply));
+        };
+        let raw = Self::build_link_data_packet(
+            *link_id,
+            rns_wire::context::PacketContext::None,
+            &encrypted,
+        );
+        if let Some(token) = self.endpoint_dispatch_tokens.get(link_id) {
+            let packet_hash =
+                rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+            let started_at = std::time::Instant::now();
+            let Ok((result_rx, cancellation)) = token.try_send_cancellable(
+                OutboundRequest {
+                    raw: Bytes::from(raw),
+                    destination_hash: *link_id,
+                },
+                started_at + LINK_ENDPOINT_ADMISSION_TIMEOUT_MAX,
+            ) else {
+                return Err((LinkSendError::TransportUnavailable, reply));
+            };
+            self.pending_packet_dispatches.push(PendingPacketDispatch {
+                receipt: LinkPacketSendReceipt {
+                    link_id: *link_id,
+                    packet_hash,
+                },
+                receipted: false,
+                admission: reply,
+                generation: self.active_endpoint_generations.get(link_id).copied(),
+                started_at,
+                cancellation,
+                result_rx,
+            });
+        } else {
+            let Ok(permit) = self.transport_tx.try_reserve() else {
+                return Err((LinkSendError::TransportUnavailable, reply));
+            };
+            let (message, mut pending) =
+                crate::link_endpoint::send_message(*link_id, role, Bytes::from(raw));
+            pending.admission = reply;
+            self.pending_endpoint_sends.push(pending);
+            permit.send(message);
+        }
+        if let Some(active) = self.active_links.get_mut(link_id) {
+            active.link.record_tx(encrypted.len());
+        }
+        Ok(())
     }
 
     fn cancel_unadmitted_packet(&mut self, receipt: &LinkPacketSendReceipt) {
@@ -9250,6 +9433,69 @@ mod tests {
         ));
 
         let _ = identity_key;
+    }
+
+    /// Link.py's initiator drops an inbound keepalive request before it counts
+    /// as inbound; only a response is evidence of the peer.
+    #[test]
+    fn initiator_keepalive_request_is_no_sign_of_the_peer() {
+        let dest_hash = [0xD3; 16];
+        let identity_key = Ed25519PrivateKey::generate();
+        let identity_pub = identity_key.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(dest_hash, 1);
+        let (_responder, proof_data) =
+            Link::new_responder(&request_data, &identity_key, dest_hash, 1).unwrap();
+        initiator
+            .validate_proof(&proof_data, &identity_pub, &identity_pub.to_bytes())
+            .unwrap();
+        let link_id = initiator.link_id;
+
+        let (transport_tx, mut transport_rx) = mpsc::channel(64);
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let mut lm = LinkManager::new(transport_tx, event_rx, dest_hash, None);
+        lm.active_links
+            .insert(link_id, active_link_entry_at(initiator, 1));
+        own_test_endpoint(&mut lm, link_id);
+
+        let keepalive = |body: u8| {
+            let mut raw = rns_wire::header::PacketHeader {
+                flags: rns_wire::flags::PacketFlags {
+                    header_type: rns_wire::flags::HeaderType::Header1,
+                    context_flag: false,
+                    transport_type: rns_wire::flags::TransportType::Broadcast,
+                    destination_type: rns_wire::flags::DestinationType::Link,
+                    packet_type: rns_wire::flags::PacketType::Data,
+                },
+                hops: 0,
+                transport_id: None,
+                destination_hash: link_id,
+                context: rns_wire::context::PacketContext::Keepalive,
+            }
+            .pack();
+            raw.push(body);
+            raw
+        };
+        let silent = std::time::Duration::from_secs(60);
+        let link = &mut lm.active_links.get_mut(&link_id).unwrap().link;
+        link.keepalive.last_inbound = ago_or_skip!(silent);
+        let rx_before = link.rx_count;
+
+        lm.handle_inbound_packet(&keepalive(rns_link::constants::KEEPALIVE_REQUEST), 1);
+        let link = &lm.active_links[&link_id].link;
+        assert!(
+            link.keepalive.since_inbound() >= silent,
+            "a request refreshed the initiator"
+        );
+        assert_eq!(link.rx_count, rx_before);
+        while let Ok(message) = transport_rx.try_recv() {
+            assert!(
+                !matches!(message, TransportMessage::SendLinkEndpoint { .. }),
+                "the initiator answered a keepalive request"
+            );
+        }
+
+        lm.handle_inbound_packet(&keepalive(rns_link::constants::KEEPALIVE_RESPONSE), 1);
+        assert!(lm.active_links[&link_id].link.keepalive.since_inbound() < silent);
     }
 
     #[test]
@@ -10703,6 +10949,45 @@ mod tests {
     }
 
     #[test]
+    fn link_interface_command_answers_an_inbound_links_interface() {
+        let identity = Identity::new();
+        let destination_hash =
+            Destination::hash_from_name_and_identity("endpoint.binding", Some(&identity.hash));
+        let (transport_tx, mut transport_rx) = mpsc::channel(16);
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let mut manager = LinkManager::with_destination(
+            transport_tx,
+            event_rx,
+            &identity,
+            "endpoint.binding",
+            identity.get_signing_key(),
+        );
+        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 41);
+        let Ok(TransportMessage::BindLinkEndpoint {
+            lifecycle_tx,
+            result_tx,
+            ..
+        }) = transport_rx.try_recv()
+        else {
+            panic!("responder must bind its endpoint first");
+        };
+        let _ = result_tx.send(LinkEndpointBindResult::Bound);
+        std::mem::forget(lifecycle_tx);
+        assert!(manager.poll_link_endpoints());
+
+        let ask = |manager: &mut LinkManager, link_id: [u8; 16]| {
+            let (result_tx, mut result_rx) = oneshot::channel();
+            assert!(
+                manager.handle_command(LinkManagerCommand::LinkInterface { link_id, result_tx })
+            );
+            result_rx.try_recv().expect("answered at once")
+        };
+        assert_eq!(ask(&mut manager, initiator.link_id), Some(41));
+        assert_eq!(ask(&mut manager, [0x5a; 16]), None);
+    }
+
+    #[test]
     fn responder_counts_lrproof_as_link_outbound() {
         // Link.py prove() sends LRPROOF as Link traffic, so a keepalive before
         // LRRTT finds recent outbound and the 360 s default interval: no echo.
@@ -11290,6 +11575,216 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn responder_send_dropped_by_a_full_link_fifo_keeps_the_link() {
+        let (_initiator, responder) = handshaken_link_pair();
+        let link_id = responder.link_id;
+        let (transport_tx, mut transport_rx) = mpsc::channel(8);
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let mut manager = LinkManager::new(transport_tx, event_rx, [0x77; 16], None);
+        manager
+            .active_links
+            .insert(link_id, active_link_entry_at(responder, 10));
+        own_test_endpoint(&mut manager, link_id);
+
+        for result in [
+            LinkEndpointSendResult::DroppedBackpressure,
+            LinkEndpointSendResult::Sent,
+        ] {
+            manager.send_link_packet(&link_id, b"datagram").unwrap();
+            let TransportMessage::SendLinkEndpoint { result_tx, .. } =
+                transport_rx.try_recv().expect("typed endpoint send")
+            else {
+                panic!("established traffic must use the typed endpoint");
+            };
+            let _ = result_tx.send(result);
+            manager.poll_link_endpoints();
+            assert_eq!(
+                manager.active_link_count(),
+                1,
+                "{result:?} must keep the Link"
+            );
+            assert!(manager.pending_endpoint_sends.is_empty());
+            assert!(
+                transport_rx.try_recv().is_err(),
+                "{result:?} must not release the endpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn responder_packet_without_receipt_reports_admission_and_accounts_nothing() {
+        use crate::link_session::PacketAdmission;
+        let (_initiator, responder) = handshaken_link_pair();
+        let link_id = responder.link_id;
+        let (transport_tx, mut transport_rx) = mpsc::channel(8);
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let mut manager = LinkManager::new(transport_tx, event_rx, [0x77; 16], None);
+        let (accounting_tx, mut accounting_rx) = mpsc::unbounded_channel();
+        manager.set_accounting_event_channel(accounting_tx);
+        manager
+            .active_links
+            .insert(link_id, active_link_entry_at(responder, 10));
+        own_test_endpoint(&mut manager, link_id);
+
+        for (answer, expected) in [
+            (LinkEndpointSendResult::Sent, PacketAdmission::Sent),
+            (
+                LinkEndpointSendResult::Queued { depth: 2 },
+                PacketAdmission::Queued { depth: 2 },
+            ),
+            (
+                LinkEndpointSendResult::DroppedBackpressure,
+                PacketAdmission::Dropped,
+            ),
+        ] {
+            let mut admission = manager
+                .send_link_packet_without_receipt(&link_id, b"datagram")
+                .unwrap();
+            let TransportMessage::SendLinkEndpoint { result_tx, .. } =
+                transport_rx.try_recv().expect("typed endpoint send")
+            else {
+                panic!("established traffic must use the typed endpoint");
+            };
+            let _ = result_tx.send(answer);
+            manager.poll_link_endpoints();
+            assert_eq!(admission.try_recv().unwrap().unwrap(), expected);
+            assert_eq!(manager.active_link_count(), 1);
+        }
+        assert!(
+            accounting_rx.try_recv().is_err(),
+            "no receipt, no proof wait"
+        );
+
+        // The command the bridge server sends answers the same way.
+        let (reply, mut admission) = oneshot::channel();
+        assert!(
+            manager.handle_command(LinkManagerCommand::SendLinkPacketWithoutReceipt {
+                link_id,
+                payload: b"datagram".to_vec(),
+                result_tx: Some(reply),
+            })
+        );
+        let TransportMessage::SendLinkEndpoint { result_tx, .. } = transport_rx.try_recv().unwrap()
+        else {
+            panic!("typed endpoint send");
+        };
+        let _ = result_tx.send(LinkEndpointSendResult::Sent);
+        manager.poll_link_endpoints();
+        assert_eq!(
+            admission.try_recv().unwrap().unwrap(),
+            PacketAdmission::Sent
+        );
+        let (reply, mut refused) = oneshot::channel();
+        manager.handle_command(LinkManagerCommand::SendLinkPacketWithoutReceipt {
+            link_id: [0xEE; 16],
+            payload: b"datagram".to_vec(),
+            result_tx: Some(reply),
+        });
+        assert!(matches!(
+            refused.try_recv().unwrap(),
+            Err(LinkSendError::LinkNotFound)
+        ));
+
+        // A terminated endpoint still ends the Link, as for any send.
+        let mut admission = manager
+            .send_link_packet_without_receipt(&link_id, b"datagram")
+            .unwrap();
+        let TransportMessage::SendLinkEndpoint { result_tx, .. } = transport_rx.try_recv().unwrap()
+        else {
+            panic!("typed endpoint send");
+        };
+        let _ = result_tx.send(LinkEndpointSendResult::NotBound);
+        manager.poll_link_endpoints();
+        assert!(matches!(
+            admission.try_recv().unwrap(),
+            Err(LinkSendError::TransportUnavailable)
+        ));
+        assert_eq!(manager.active_link_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dispatched_packet_without_receipt_reports_sent_and_accounts_nothing() {
+        use crate::link_session::PacketAdmission;
+        use rns_transport::actor::TransportActor;
+        use rns_transport::constants::{InterfaceDirection, InterfaceMode};
+        use rns_transport::messages::{InterfaceEntry, TimerTick};
+        use std::time::Duration;
+
+        let (_initiator, mut responder) = handshaken_link_pair();
+        responder.rtt = Some(Duration::from_millis(1));
+        let link_id = responder.link_id;
+        let (actor, transport_tx) = TransportActor::new();
+        let (driver_tx, mut driver_rx) = mpsc::channel(1);
+        driver_tx.try_send(Bytes::from_static(b"occupied")).unwrap();
+        let entry = InterfaceEntry::new(
+            "bounded runtime test driver".to_string(),
+            InterfaceMode::Full,
+            InterfaceDirection::bidirectional(),
+            3_515,
+            500,
+            driver_tx,
+        );
+        let interface_owner = entry.owner.id();
+        transport_tx
+            .try_send(TransportMessage::RegisterInterface { id: 7, entry })
+            .unwrap();
+        let dispatch = actor.link_endpoint_dispatch_handle();
+        let actor_task = tokio::spawn(actor.run());
+        actor_settled(&transport_tx).await;
+        let (_, event_rx) = mpsc::channel(16);
+        let mut manager = LinkManager::new(transport_tx.clone(), event_rx, [0xCA; 16], None);
+        manager.set_link_endpoint_dispatch_handle(dispatch.clone());
+        let mut active = active_link_entry_at(responder, 7);
+        active.interface_owner = Some(interface_owner);
+        manager.active_links.insert(link_id, active);
+        own_test_endpoint(&mut manager, link_id);
+        let token = dispatch
+            .try_bind(
+                manager.owned_endpoint_bindings[&link_id].binding,
+                manager.endpoint_lifecycle_tx.clone(),
+            )
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        manager.endpoint_dispatch_tokens.insert(link_id, token);
+        let (accounting_tx, mut accounting_rx) = mpsc::unbounded_channel();
+        manager.set_accounting_event_channel(accounting_tx);
+
+        let mut admission = manager
+            .send_link_packet_without_receipt(&link_id, b"datagram")
+            .unwrap();
+        actor_settled(&transport_tx).await;
+        manager.poll_link_endpoints();
+        assert!(
+            admission.try_recv().is_err(),
+            "waits in the FIFO behind the busy driver"
+        );
+
+        assert_eq!(driver_rx.recv().await.unwrap(), b"occupied"[..]);
+        transport_tx
+            .send(TransportMessage::Tick(TimerTick))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), driver_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        actor_settled(&transport_tx).await;
+        manager.poll_link_endpoints();
+        assert_eq!(
+            admission.try_recv().unwrap().unwrap(),
+            PacketAdmission::Sent
+        );
+        assert!(
+            accounting_rx.try_recv().is_err(),
+            "no receipt, no proof wait"
+        );
+        assert_eq!(manager.active_link_count(), 1);
+        actor_task.abort();
+    }
+
     #[tokio::test]
     async fn responder_best_effort_media_uses_typed_endpoint_and_reports_drop() {
         let (_initiator, responder) = handshaken_link_pair();
@@ -11626,6 +12121,35 @@ mod tests {
             Ok(TransportMessage::BindLinkEndpoint { binding, .. })
                 if binding.link_id == link_id && binding.interface_id == interface_id
         ));
+    }
+
+    #[test]
+    fn tombstones_retire_when_the_transport_is_gone() {
+        let (_initiator, responder) = handshaken_link_pair();
+        let link_id = responder.link_id;
+        let (transport_tx, mut transport_rx) = mpsc::channel(8);
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let mut manager = LinkManager::new(transport_tx, event_rx, [0x77; 16], None);
+        manager
+            .active_links
+            .insert(link_id, active_link_entry_at(responder, 10));
+        own_test_endpoint(&mut manager, link_id);
+
+        // An accepted atomic close waits for a lifecycle event and a barrier.
+        assert!(manager.close_active_link(link_id, CloseReason::DestinationClosed, true));
+        let TransportMessage::SendLinkEndpointAndUnbind { result_tx, .. } =
+            transport_rx.try_recv().expect("atomic Link close")
+        else {
+            panic!("expected atomic final send");
+        };
+        let _ = result_tx.send(LinkEndpointSendResult::Queued { depth: 1 });
+        manager.poll_link_endpoints();
+        assert!(manager.endpoint_tombstones.contains_key(&link_id));
+
+        // The transport goes away before either arrives.
+        drop(transport_rx);
+        assert!(manager.poll_link_endpoints());
+        assert!(manager.endpoint_tombstones.is_empty());
     }
 
     #[test]

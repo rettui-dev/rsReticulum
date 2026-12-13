@@ -318,6 +318,8 @@ pub struct TransportActor {
     /// decides whether a queued writer is still current.
     pub(crate) routing_save_lock: std::sync::Arc<std::sync::Mutex<()>>,
     pub(crate) hashlist_save_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `packet_hashlist.revision()` as last loaded or saved.
+    pub(crate) hashlist_saved_revision: u64,
 
     /// Persisted path entries waiting on their interface to re-register.
     /// Drained by `drain_pending_for_interface` on `RegisterInterface`.
@@ -389,6 +391,10 @@ pub struct RecentAnnounce {
     /// False for an entry restored from a row that carries no announce facts:
     /// `hops`, `name_hash`, and `is_path_response` are then unknown, not zero.
     pub facts_known: bool,
+    /// Emission time stamped into the random hash of the packet that last
+    /// refreshed this entry, which may be an older announce heard late; `None`
+    /// once restored from storage.
+    pub emitted: Option<u64>,
 }
 
 impl RecentAnnounce {
@@ -608,6 +614,7 @@ impl TransportActor {
             routing_save_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             routing_save_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             hashlist_save_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hashlist_saved_revision: 0,
             pending_path_entries: Vec::new(),
             recent_announces: HashMap::new(),
             startup_complete: false,
@@ -3325,6 +3332,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -3398,6 +3406,7 @@ mod tests {
                     stamp_value: 0.0,
                     lr_cost: None,
                     facts_known: true,
+                    emitted: None,
                 },
             );
         }
@@ -3497,6 +3506,7 @@ mod tests {
                     stamp_value: 0.0,
                     lr_cost: None,
                     facts_known: true,
+                    emitted: None,
                 },
             );
         }
@@ -3523,6 +3533,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
         let mut target_path =
@@ -5507,9 +5518,9 @@ mod tests {
     }
 
     #[test]
-    fn bound_link_endpoint_queue_exhaustion_is_terminal_and_bounded() {
+    fn bound_link_endpoint_full_fifo_drops_newest_and_keeps_the_link() {
         let (mut actor, _tx) = TransportActor::new();
-        let (target, _target_rx) = make_test_interface_with_capacity("blocked target", 1);
+        let (target, mut target_rx) = make_test_interface_with_capacity("blocked target", 1);
         target.tx.try_send(Bytes::from_static(b"occupied")).unwrap();
         actor.interfaces.insert(11, target);
 
@@ -5526,14 +5537,93 @@ mod tests {
             actor.bind_link_endpoint(binding, lifecycle_tx),
             crate::messages::LinkEndpointBindResult::Bound
         );
+        let tagged = |index: usize| {
+            let mut raw = make_link_data_packet(link_id, 0).to_vec();
+            raw.extend_from_slice(&(index as u32).to_be_bytes());
+            OutboundRequest {
+                raw: Bytes::from(raw),
+                destination_hash: link_id,
+            }
+        };
 
         for index in 0..LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY {
+            assert_eq!(
+                actor.send_link_endpoint(link_id, LinkEndpointRole::Responder, tagged(index)),
+                LinkEndpointSendResult::Queued { depth: index + 1 }
+            );
+        }
+
+        // Past the bound the newest packet is dropped and counted; the Link stays.
+        let dropped = tagged(9_999);
+        let dropped_len = dropped.raw.len() as u64;
+        assert_eq!(
+            actor.send_link_endpoint(link_id, LinkEndpointRole::Responder, dropped),
+            LinkEndpointSendResult::DroppedBackpressure
+        );
+        let key = (link_id, LinkEndpointRole::Responder);
+        assert_eq!(
+            actor.link_endpoints[&key].egress.len(),
+            LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY
+        );
+        assert_eq!(
+            actor.interfaces[&11]
+                .tx_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(actor.interfaces[&11].tx_dropped_bytes, dropped_len);
+        assert!(lifecycle_rx.try_recv().is_err());
+
+        // Room returns: the FIFO drains in order and new packets are admitted.
+        assert_eq!(
+            target_rx.try_recv().unwrap(),
+            Bytes::from_static(b"occupied")
+        );
+        actor.drain_link_endpoint_egress();
+        assert_eq!(target_rx.try_recv().unwrap(), tagged(0).raw);
+        // A new send first gives the freed slot to the FIFO head.
+        assert_eq!(
+            actor.send_link_endpoint(link_id, LinkEndpointRole::Responder, tagged(256)),
+            LinkEndpointSendResult::Queued {
+                depth: LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY - 1
+            }
+        );
+        assert_eq!(target_rx.try_recv().unwrap(), tagged(1).raw);
+        for index in 2..=LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY {
+            actor.drain_link_endpoint_egress();
+            assert_eq!(target_rx.try_recv().unwrap(), tagged(index).raw);
+        }
+        assert!(actor.link_endpoints[&key].egress.is_empty());
+        assert!(lifecycle_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn link_close_is_admitted_past_a_full_fifo_and_unbinds_after_the_drain() {
+        let (mut actor, _tx) = TransportActor::new();
+        let (target, mut target_rx) = make_test_interface_with_capacity("blocked target", 1);
+        target.tx.try_send(Bytes::from_static(b"occupied")).unwrap();
+        actor.interfaces.insert(11, target);
+
+        let link_id = [0xB7; 16];
+        let binding = LinkEndpointBinding {
+            interface_owner: actor.interfaces.get(&(11)).map(|entry| entry.owner.id()),
+
+            link_id,
+            interface_id: 11,
+            role: LinkEndpointRole::Initiator,
+        };
+        let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded_channel();
+        assert_eq!(
+            actor.bind_link_endpoint(binding, lifecycle_tx),
+            crate::messages::LinkEndpointBindResult::Bound
+        );
+        for index in 0..LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY {
             let mut raw = make_link_data_packet(link_id, 0).to_vec();
-            *raw.last_mut().unwrap() = index as u8;
+            raw.extend_from_slice(&(index as u32).to_be_bytes());
             assert_eq!(
                 actor.send_link_endpoint(
                     link_id,
-                    LinkEndpointRole::Responder,
+                    LinkEndpointRole::Initiator,
                     OutboundRequest {
                         raw: Bytes::from(raw),
                         destination_hash: link_id,
@@ -5543,25 +5633,51 @@ mod tests {
             );
         }
 
+        let close = make_link_data_packet_with_context(
+            link_id,
+            0,
+            rns_wire::context::PacketContext::LinkClose,
+        );
+        assert_eq!(
+            actor.send_link_endpoint_and_unbind(
+                link_id,
+                LinkEndpointRole::Initiator,
+                OutboundRequest {
+                    raw: close.clone(),
+                    destination_hash: link_id,
+                },
+            ),
+            LinkEndpointSendResult::Queued {
+                depth: LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY + 1
+            }
+        );
+        // Nothing follows the close.
         assert_eq!(
             actor.send_link_endpoint(
                 link_id,
-                LinkEndpointRole::Responder,
+                LinkEndpointRole::Initiator,
                 OutboundRequest {
                     raw: make_link_data_packet(link_id, 0),
                     destination_hash: link_id,
                 },
             ),
-            LinkEndpointSendResult::Terminated(LinkEndpointTerminalReason::EgressQueueExhausted)
+            LinkEndpointSendResult::Terminated(LinkEndpointTerminalReason::Unbound)
         );
-        let event = lifecycle_rx.try_recv().unwrap();
-        assert_eq!(event.binding, binding);
+
         assert_eq!(
-            event.reason,
-            LinkEndpointTerminalReason::EgressQueueExhausted
+            target_rx.try_recv().unwrap(),
+            Bytes::from_static(b"occupied")
         );
-        assert_eq!(event.dropped_packets, LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY);
-        assert!(lifecycle_rx.try_recv().is_err());
+        let mut last = Bytes::new();
+        for _ in 0..=LINK_ENDPOINT_EGRESS_QUEUE_CAPACITY {
+            actor.drain_link_endpoint_egress();
+            last = target_rx.try_recv().unwrap();
+        }
+        assert_eq!(last, close);
+        assert!(actor.link_endpoints.is_empty());
+        let event = lifecycle_rx.try_recv().unwrap();
+        assert_eq!(event.reason, LinkEndpointTerminalReason::Unbound);
+        assert_eq!(event.dropped_packets, 0);
     }
 
     #[test]
@@ -6346,6 +6462,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -6401,6 +6518,7 @@ mod tests {
                     stamp_value: 0.0,
                     lr_cost: None,
                     facts_known: true,
+                    emitted: None,
                 },
             );
         }
@@ -8648,6 +8766,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
         actor.blackhole_table.add_with_reason(
@@ -9361,6 +9480,7 @@ mod tests {
             stamp_value: 0.0,
             lr_cost: None,
             facts_known: true,
+            emitted: None,
         }];
 
         let dir = std::env::temp_dir().join("reticulum_rs_test_announce_cache");
@@ -9664,6 +9784,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -9928,6 +10049,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -11657,6 +11779,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -12305,6 +12428,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -12567,6 +12691,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -12658,6 +12783,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -12806,6 +12932,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
 
@@ -13288,6 +13415,39 @@ mod tests {
         assert_eq!(hrx.try_recv().unwrap().emitted, emitted);
     }
 
+    /// Once the path is gone an older announce is accepted again (Transport.py)
+    /// and refreshes the cache, so the entry carries its own, older emission.
+    #[test]
+    fn cached_announce_reports_the_emission_of_the_packet_that_refreshed_it() {
+        let (mut actor, _tx) = TransportActor::new();
+        let (entry, _rx) = make_test_interface("test_iface");
+        actor.interfaces.insert(1, entry);
+        let identity = rns_identity::identity::Identity::new();
+        for (prefix, emitted) in [(0x41, 1_700_000_100), (0x42, 1_700_000_000)] {
+            let (raw, dest_hash) = make_announce_for_with_random_blob(
+                &identity,
+                "test.emitted",
+                1,
+                random_blob(prefix, emitted),
+            );
+            actor.on_inbound(crate::messages::InboundPacket {
+                raw,
+                interface_id: 1,
+                rssi: None,
+                snr: None,
+                q: None,
+            });
+            let crate::messages::TransportQueryResponse::Announces(entries) =
+                actor.handle_query(crate::messages::TransportQuery::GetRecentAnnounces)
+            else {
+                panic!("expected Announces");
+            };
+            let cached = entries.iter().find(|e| e.dest_hash == dest_hash).unwrap();
+            assert_eq!(cached.emitted, Some(emitted));
+            actor.path_table.remove(&dest_hash);
+        }
+    }
+
     #[test]
     fn path_response_bypasses_announce_rate_limit() {
         let (mut actor, _tx) = TransportActor::new();
@@ -13583,6 +13743,7 @@ mod tests {
                 stamp_value: 0.0,
                 lr_cost: None,
                 facts_known: true,
+                emitted: None,
             },
         );
     }

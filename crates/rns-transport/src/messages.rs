@@ -294,7 +294,6 @@ pub enum LinkEndpointTerminalReason {
     InterfaceClosed,
     InterfaceOffline,
     InterfaceNotOutbound,
-    EgressQueueExhausted,
     TransportShutdown,
 }
 
@@ -321,8 +320,9 @@ pub enum LinkEndpointSendResult {
     Queued {
         depth: usize,
     },
-    /// A best-effort packet was discarded because reliable traffic was
-    /// already queued or the exact interface queue was full.
+    /// The packet was discarded and counted in the interface's `tx_drops`; the
+    /// Link stays up. Best-effort: reliable traffic was queued or the interface
+    /// queue was full. Reliable: the Link's FIFO was full.
     DroppedBackpressure,
     NotBound,
     RoleMismatch,
@@ -1107,6 +1107,9 @@ pub enum TransportQuery {
     /// Python 1.6.1 `Transport.link_distribution()`: relayed Links grouped by
     /// destination, answered as `LinkDistribution`.
     GetLinkDistribution,
+    /// How many entries the actor's in-memory tables hold, answered as
+    /// `TableSizes`, for a host that watches its memory. Rust-only.
+    GetTableSizes,
     GetRecentAnnounces,
     /// Return cached identity metadata without updating `last_used`. Locally
     /// restored cache metadata is trusted; this query performs no fresh signature
@@ -1340,6 +1343,7 @@ pub enum TransportQueryResponse {
     PathTable(Vec<PathTableRpcEntry>),
     InterfaceStats(Vec<InterfaceStatRpcEntry>),
     TrafficTotals(TrafficTotalsRpcEntry),
+    TableSizes(TableSizesRpcEntry),
     LinkDistribution(Vec<LinkDistributionRpcEntry>),
     KnownDestinations(Vec<crate::store::KnownDestinationRow>),
     RateTable(Vec<RateTableRpcEntry>),
@@ -1381,7 +1385,7 @@ pub struct LinkDistributionRpcEntry {
 
 /// Snapshot of a cached route. Times are Unix seconds; returned interface
 /// metadata can use fallback values if the interface is no longer registered.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct PathTableRpcEntry {
     pub hash: [u8; 16],
@@ -1525,6 +1529,21 @@ pub struct InterfaceStatRpcEntry {
     pub connect_failures: u32,
 }
 
+/// Entries the transport actor's in-memory tables hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TableSizesRpcEntry {
+    pub path_table: usize,
+    pub announce_table: usize,
+    pub held_announces: usize,
+    pub link_table: usize,
+    pub reverse_table: usize,
+    /// Both generations of the duplicate-packet hashlist.
+    pub packet_hashlist: usize,
+    /// The hashlist's cap; its generations rotate at half of it.
+    pub packet_hashlist_max: usize,
+}
+
 /// Python's top-level `get_interface_stats()` counters (Reticulum.py,
 /// Transport.py). Byte totals are cumulative over top-level,
 /// non-shared-instance interfaces; speeds are bits per second and frequencies
@@ -1618,6 +1637,10 @@ pub struct AnnounceRpcEntry {
     /// `hops`, `name_hash`, and `is_path_response` are then unknown, and hold
     /// zero and `false` only as placeholders.
     pub facts_known: bool,
+    /// Unix seconds the announcer stamped into the cached announce's random
+    /// hash. A copy of an older announce accepted late carries its own, older
+    /// time; `None` for an entry restored from storage.
+    pub emitted: Option<u64>,
 }
 
 /// Identity-bearing metadata returned by [`TransportQuery::RecallDestination`].

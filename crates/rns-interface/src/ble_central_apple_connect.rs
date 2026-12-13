@@ -5,10 +5,12 @@
 
 #![cfg(any(target_os = "ios", target_os = "macos"))]
 
+use crate::LockUnpoisoned;
+use crate::apple_objc::{cbuuid, nsarray, nsdata};
 use crate::ble_tx_queue::PacketQueue;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
-use objc2_foundation::NSString;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -112,10 +114,7 @@ fn last_disconnect_reason() -> &'static Mutex<HashMap<String, DisconnectReason>>
 }
 
 pub fn take_last_disconnect_reason(address: &str) -> Option<DisconnectReason> {
-    last_disconnect_reason()
-        .lock()
-        .ok()
-        .and_then(|mut g| g.remove(address))
+    last_disconnect_reason().lock_unpoisoned().remove(address)
 }
 
 /// Owns retained Objective-C connection objects until the final `Arc` is
@@ -135,7 +134,7 @@ pub struct ConnectedPeer {
 
 impl Drop for ConnectedPeer {
     fn drop(&mut self) {
-        unsafe {
+        autoreleasepool(|_| unsafe {
             // Clear the (weakly-retained) delegate first so a late callback
             // can't fire into freed memory after the release below.
             if !self.peripheral.0.is_null() {
@@ -157,7 +156,7 @@ impl Drop for ConnectedPeer {
                     let _: () = msg_send![p.0, release];
                 }
             }
-        }
+        });
     }
 }
 
@@ -212,13 +211,14 @@ pub async fn connect_peer(
             reason = %reason,
             "Apple BLE central connect: tearing down partial connection"
         );
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let _: () = msg_send![&*manager, cancelPeripheralConnection: peripheral];
             let _: () = msg_send![peripheral, setDelegate: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![delegate, release];
             let _: () = msg_send![peripheral, release];
-        }
-        if let Ok(mut g) = pending().lock() {
+        });
+        {
+            let mut g = pending().lock_unpoisoned();
             for kind in [
                 CallbackKind::Connect,
                 CallbackKind::Services,
@@ -239,11 +239,11 @@ pub async fn connect_peer(
         "Apple BLE central: connectPeripheral"
     );
     let rx = install_pending(&address, CallbackKind::Connect);
-    unsafe {
+    autoreleasepool(|_| unsafe {
         let _: () = msg_send![&*manager.0,
             connectPeripheral: peripheral.0,
             options: std::ptr::null::<AnyObject>()];
-    }
+    });
     if let Err(e) = await_step(rx, "connect", CONNECT_TIMEOUT).await {
         teardown_partial(&address, manager.0, peripheral.0, delegate.0, &e);
         return Err(e);
@@ -263,17 +263,19 @@ pub async fn connect_peer(
     // install_pending must run BEFORE the CB call so a fast-path callback
     // (cached service data) can't race ahead of its own entry.
     let rx = install_pending(&address, CallbackKind::Services);
-    unsafe {
+    autoreleasepool(|_| unsafe {
         let _: () = msg_send![peripheral.0, setDelegate: delegate.0];
         let svc_filter = build_cbuuid_array(&[target_service_uuid]);
-        let _: () = msg_send![peripheral.0, discoverServices: svc_filter];
-    }
+        let _: () = msg_send![peripheral.0, discoverServices: &*svc_filter];
+    });
     if let Err(e) = await_step(rx, "discoverServices", DISCOVERY_TIMEOUT).await {
         teardown_partial(&address, manager.0, peripheral.0, delegate.0, &e);
         return Err(e);
     }
 
-    let service = match unsafe { find_service(peripheral.0, target_service_uuid) } {
+    let service = match autoreleasepool(|_| unsafe {
+        find_service(peripheral.0, target_service_uuid)
+    }) {
         Some(p) => SendPtr(p),
         None => {
             let msg = format!("target service {target_service_uuid} not present after discovery");
@@ -295,39 +297,41 @@ pub async fn connect_peer(
         PeerProtocol::Columba => (COLUMBA_RX_UUID, COLUMBA_TX_UUID),
     };
     let rx = install_pending(&address, CallbackKind::Chars);
-    unsafe {
+    autoreleasepool(|_| unsafe {
         let chars_filter = build_cbuuid_array(&[rx_uuid, tx_uuid]);
         let _: () = msg_send![peripheral.0,
-            discoverCharacteristics: chars_filter,
+            discoverCharacteristics: &*chars_filter,
             forService: service.0];
-    }
+    });
     if let Err(e) = await_step(rx, "discoverCharacteristics", DISCOVERY_TIMEOUT).await {
         teardown_partial(&address, manager.0, peripheral.0, delegate.0, &e);
         return Err(e);
     }
 
-    let rx_char = match unsafe { find_char(service.0, rx_uuid) } {
-        Some(p) => SendPtr(p),
-        None => {
+    // The peripheral owns these; retain so they outlive any single
+    // delegate callback frame.
+    let found = autoreleasepool(|_| unsafe {
+        let rx_char = find_char(service.0, rx_uuid);
+        let tx_char = find_char(service.0, tx_uuid);
+        if let (Some(rx), Some(tx)) = (rx_char, tx_char) {
+            let _: *mut AnyObject = msg_send![rx, retain];
+            let _: *mut AnyObject = msg_send![tx, retain];
+        }
+        (rx_char, tx_char)
+    });
+    let (rx_char, tx_char) = match found {
+        (Some(rx), Some(tx)) => (SendPtr(rx), SendPtr(tx)),
+        (None, _) => {
             let msg = format!("rx characteristic {rx_uuid} missing after discovery");
             teardown_partial(&address, manager.0, peripheral.0, delegate.0, &msg);
             return Err(msg);
         }
-    };
-    let tx_char = match unsafe { find_char(service.0, tx_uuid) } {
-        Some(p) => SendPtr(p),
-        None => {
+        (_, None) => {
             let msg = format!("tx characteristic {tx_uuid} missing after discovery");
             teardown_partial(&address, manager.0, peripheral.0, delegate.0, &msg);
             return Err(msg);
         }
     };
-    // The peripheral owns these; retain so they outlive any single
-    // delegate callback frame.
-    unsafe {
-        let _: *mut AnyObject = msg_send![rx_char.0, retain];
-        let _: *mut AnyObject = msg_send![tx_char.0, retain];
-    }
     tracing::info!(
         target: "ble_trace",
         step = "apple_connect.chars_discovered",
@@ -339,11 +343,11 @@ pub async fn connect_peer(
 
     // Step 4: setNotifyValue:YES on tx_char (CB handles CCCD internally).
     let rx = install_pending(&address, CallbackKind::Notify);
-    unsafe {
+    autoreleasepool(|_| unsafe {
         let _: () = msg_send![peripheral.0,
             setNotifyValue: true,
             forCharacteristic: tx_char.0];
-    }
+    });
     if let Err(e) = await_step(rx, "setNotifyValue", DISCOVERY_TIMEOUT).await {
         // Balance the rx/tx retains on failure.
         unsafe {
@@ -363,7 +367,7 @@ pub async fn connect_peer(
 
     let online = Arc::new(AtomicBool::new(true));
     {
-        let mut g = online_flags().lock().expect("online_flags lock");
+        let mut g = online_flags().lock_unpoisoned();
         g.insert(address.clone(), online.clone());
     }
     // CB auto-negotiates the ATT MTU during connection setup and exposes the
@@ -395,7 +399,7 @@ pub async fn connect_peer(
         pending_write: Mutex::new(PacketQueue::default()),
     });
     {
-        let mut g = connected_peers().lock().expect("connected_peers lock");
+        let mut g = connected_peers().lock_unpoisoned();
         g.insert(address.clone(), peer.clone());
     }
     Ok(peer)
@@ -406,8 +410,7 @@ pub async fn connect_peer(
 /// complete-packet admission path so overload cannot admit a partial packet.
 pub fn write_peer(address: &str, data: &[u8]) -> Result<(), String> {
     let peer = connected_peers()
-        .lock()
-        .expect("connected_peers lock")
+        .lock_unpoisoned()
         .get(address)
         .cloned()
         .ok_or_else(|| "peer not connected".to_string())?;
@@ -423,7 +426,7 @@ pub(crate) fn write_packet(peer: &Arc<ConnectedPeer>, data: &[u8]) -> Result<boo
 }
 
 fn enqueue_packet(peer: &ConnectedPeer, frames: Vec<Vec<u8>>) -> Result<bool, String> {
-    let mut q = peer.pending_write.lock().expect("pending_write lock");
+    let mut q = peer.pending_write.lock_unpoisoned();
     if !peer.online.load(Ordering::SeqCst) {
         return Err("peer offline".into());
     }
@@ -437,17 +440,19 @@ fn enqueue_packet(peer: &ConnectedPeer, frames: Vec<Vec<u8>>) -> Result<bool, St
 }
 
 fn drain_peer_queue(peer: &ConnectedPeer, q: &mut PacketQueue) {
-    while q.drain_one(|data| {
-        if !peer.online.load(Ordering::SeqCst) {
-            return false;
-        }
-        let ready: bool = unsafe { msg_send![peer.peripheral.0, canSendWriteWithoutResponse] };
-        if !ready {
-            return false;
-        }
-        unsafe { issue_write(peer, data) };
-        true
-    }) {}
+    autoreleasepool(|_| {
+        while q.drain_one(|data| {
+            if !peer.online.load(Ordering::SeqCst) {
+                return false;
+            }
+            let ready: bool = unsafe { msg_send![peer.peripheral.0, canSendWriteWithoutResponse] };
+            if !ready {
+                return false;
+            }
+            unsafe { issue_write(peer, data) };
+            true
+        }) {}
+    });
 }
 
 /// Caller must have either confirmed `canSendWriteWithoutResponse` or be
@@ -457,11 +462,11 @@ fn drain_peer_queue(peer: &ConnectedPeer, q: &mut PacketQueue) {
 /// `peer.peripheral.0` and `peer.rx_char.0` must be retained, valid CB
 /// pointers.
 unsafe fn issue_write(peer: &ConnectedPeer, data: &[u8]) {
+    let value = nsdata(data);
+    const WRITE_WITHOUT_RESPONSE: i64 = 1;
     unsafe {
-        let nsdata = nsdata_from_slice(data);
-        const WRITE_WITHOUT_RESPONSE: i64 = 1;
         let _: () = msg_send![peer.peripheral.0,
-            writeValue: nsdata,
+            writeValue: &*value,
             forCharacteristic: peer.rx_char.0,
             type: WRITE_WITHOUT_RESPONSE];
     }
@@ -470,21 +475,22 @@ unsafe fn issue_write(peer: &ConnectedPeer, data: &[u8]) {
 /// Idempotent.
 pub fn disconnect_peer(address: &str) {
     let peer = {
-        let mut g = connected_peers().lock().expect("connected_peers lock");
+        let mut g = connected_peers().lock_unpoisoned();
         g.remove(address)
     };
     let Some(peer) = peer else {
         return;
     };
     peer.online.store(false, Ordering::SeqCst);
-    if let Ok(mut q) = peer.pending_write.lock() {
+    {
+        let mut q = peer.pending_write.lock_unpoisoned();
         *q = PacketQueue::default();
     }
     if let Some(manager_ptr) = crate::ble_central_apple::central_manager_ptr() {
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let _: () = msg_send![&*manager_ptr,
                 cancelPeripheralConnection: peer.peripheral.0];
-        }
+        });
     }
     // online_flags entry stays — the disconnect callback flips it.
     tracing::info!(
@@ -496,21 +502,19 @@ pub fn disconnect_peer(address: &str) {
 }
 
 pub fn is_connected(address: &str) -> bool {
-    connected_peers()
-        .lock()
-        .map(|g| g.contains_key(address))
-        .unwrap_or(false)
+    connected_peers().lock_unpoisoned().contains_key(address)
 }
 
 pub fn disconnect_all() {
     let addrs: Vec<String> = {
-        let g = connected_peers().lock().expect("connected_peers lock");
+        let g = connected_peers().lock_unpoisoned();
         g.keys().cloned().collect()
     };
     for addr in addrs {
         disconnect_peer(&addr);
     }
-    if let Ok(mut g) = online_flags().lock() {
+    {
+        let mut g = online_flags().lock_unpoisoned();
         g.clear();
     }
 }
@@ -575,8 +579,6 @@ pub unsafe fn adopt_restored_peer(
         Some(p) => SendPtr(p),
         None => {
             unsafe {
-                let _: () = msg_send![rx_char.0, retain];
-                let _: () = msg_send![rx_char.0, release];
                 let _: () = msg_send![peripheral, release];
             }
             return Err(format!(
@@ -602,7 +604,7 @@ pub unsafe fn adopt_restored_peer(
 
     let online = Arc::new(AtomicBool::new(true));
     {
-        let mut g = online_flags().lock().expect("online_flags lock");
+        let mut g = online_flags().lock_unpoisoned();
         g.insert(address.clone(), online.clone());
     }
     let peer = Arc::new(ConnectedPeer {
@@ -620,7 +622,7 @@ pub unsafe fn adopt_restored_peer(
         pending_write: Mutex::new(PacketQueue::default()),
     });
     {
-        let mut g = connected_peers().lock().expect("connected_peers lock");
+        let mut g = connected_peers().lock_unpoisoned();
         g.insert(address.clone(), peer);
     }
     tracing::info!(
@@ -636,15 +638,12 @@ pub unsafe fn adopt_restored_peer(
 /// Log connected-peer and pending-write counts when the app resigns active.
 /// This hook does not change connection state or guarantee background delivery.
 pub fn on_app_will_resign_active() {
-    let connected = connected_peers().lock().map(|g| g.len()).unwrap_or(0);
+    let connected = connected_peers().lock_unpoisoned().len();
     let pending = connected_peers()
-        .lock()
-        .map(|g| {
-            g.values()
-                .map(|p| p.pending_write.lock().map(|q| q.len()).unwrap_or(0))
-                .sum::<usize>()
-        })
-        .unwrap_or(0);
+        .lock_unpoisoned()
+        .values()
+        .map(|p| p.pending_write.lock_unpoisoned().len())
+        .sum::<usize>();
     tracing::info!(
         target: "ble_trace",
         step = "apple_connect.foregrounding_inventory",
@@ -658,11 +657,8 @@ pub fn on_app_will_resign_active() {
 /// remaining discovery and connection counts.
 pub fn on_app_did_become_active() {
     prune_discovered();
-    let discovered_remaining = match discovered().lock() {
-        Ok(g) => g.len(),
-        Err(_) => 0,
-    };
-    let connected = connected_peers().lock().map(|g| g.len()).unwrap_or(0);
+    let discovered_remaining = discovered().lock_unpoisoned().len();
+    let connected = connected_peers().lock_unpoisoned().len();
     tracing::info!(
         target: "ble_trace",
         step = "apple_connect.foregrounded",
@@ -684,10 +680,7 @@ pub unsafe fn record_discovered(address: String, peripheral: *mut AnyObject) {
         // Survive the scan delegate's autorelease-pool drain.
         let _: *mut AnyObject = msg_send![peripheral, retain];
     }
-    let mut g = match discovered().lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
+    let mut g = discovered().lock_unpoisoned();
     let entry = DiscoveredEntry {
         peripheral: SendPtr(peripheral),
         seen_at: Instant::now(),
@@ -696,15 +689,12 @@ pub unsafe fn record_discovered(address: String, peripheral: *mut AnyObject) {
 }
 
 pub fn prune_discovered() {
-    let mut g = match discovered().lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
+    let mut g = discovered().lock_unpoisoned();
     g.retain(|_, e| e.seen_at.elapsed() < DISCOVERED_TTL);
 }
 
 fn take_discovered(address: &str) -> Option<*mut AnyObject> {
-    let mut g = discovered().lock().ok()?;
+    let mut g = discovered().lock_unpoisoned();
     let entry = g.remove(address)?;
     // Forget so DiscoveredEntry::drop doesn't release — caller now owns the
     // +1 retain from record_discovered.
@@ -722,24 +712,17 @@ pub fn on_did_fail_connect(address: &str, err: String) {
 }
 
 pub fn on_did_disconnect(address: &str, err: Option<String>) {
-    let removed = {
-        let mut g = match connected_peers().lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        g.remove(address)
-    };
+    let removed = { connected_peers().lock_unpoisoned().remove(address) };
     if let Some(peer) = removed {
         peer.online.store(false, Ordering::SeqCst);
     }
-    if let Ok(mut g) = online_flags().lock()
-        && let Some(flag) = g.remove(address)
-    {
+    if let Some(flag) = online_flags().lock_unpoisoned().remove(address) {
         flag.store(false, Ordering::SeqCst);
     }
 
     let classified = classify_disconnect_reason(err.as_deref());
-    if let Ok(mut g) = last_disconnect_reason().lock() {
+    {
+        let mut g = last_disconnect_reason().lock_unpoisoned();
         g.insert(address.to_string(), classified);
     }
 
@@ -769,18 +752,16 @@ pub fn on_did_disconnect(address: &str, err: Option<String>) {
 
 fn install_pending(address: &str, kind: CallbackKind) -> oneshot::Receiver<Result<(), String>> {
     let (tx, rx) = oneshot::channel();
-    let mut g = pending().lock().expect("pending lock");
+    let mut g = pending().lock_unpoisoned();
     g.insert((address.to_owned(), kind), tx);
     rx
 }
 
 fn resolve_pending(address: &str, kind: CallbackKind, result: Result<(), String>) {
     let tx = {
-        let mut g = match pending().lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        g.remove(&(address.to_owned(), kind))
+        pending()
+            .lock_unpoisoned()
+            .remove(&(address.to_owned(), kind))
     };
     if let Some(tx) = tx {
         let _ = tx.send(result);
@@ -824,8 +805,8 @@ async fn await_step(
 
 fn peripheral_delegate_class() -> &'static AnyClass {
     DELEGATE_CLASS.get_or_init(|| {
-        let superclass = AnyClass::get("NSObject").expect("NSObject must exist");
-        let mut builder = ClassBuilder::new("RatspeakBlePeripheralDelegate", superclass)
+        let superclass = AnyClass::get(c"NSObject").expect("NSObject must exist");
+        let mut builder = ClassBuilder::new(c"RatspeakBlePeripheralDelegate", superclass)
             .expect("ClassBuilder for peripheral delegate must succeed");
 
         extern "C" fn did_discover_services(
@@ -941,16 +922,13 @@ fn peripheral_delegate_class() -> &'static AnyClass {
             if address.is_empty() {
                 return;
             }
-            let peer = connected_peers()
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&address).cloned());
+            let peer = connected_peers().lock_unpoisoned().get(&address).cloned();
             if let Some(peer) = peer {
                 // Old delegates cannot drain a replacement connection's queue.
                 if peer.peripheral.0 != peripheral || peer.delegate.0 != _this {
                     return;
                 }
-                let mut q = peer.pending_write.lock().expect("pending_write lock");
+                let mut q = peer.pending_write.lock_unpoisoned();
                 drain_peer_queue(&peer, &mut q);
             }
         }
@@ -1015,41 +993,11 @@ fn peripheral_delegate_class() -> &'static AnyClass {
     })
 }
 
-/// Autoreleased `NSArray<CBUUID>`; CB retains internally.
-fn build_cbuuid_array(uuids: &[Uuid]) -> *mut AnyObject {
-    if uuids.is_empty() {
-        return std::ptr::null_mut();
-    }
-    let cbuuid_cls = match AnyClass::get("CBUUID") {
-        Some(c) => c,
-        None => return std::ptr::null_mut(),
-    };
-    let nsarr_cls = match AnyClass::get("NSArray") {
-        Some(c) => c,
-        None => return std::ptr::null_mut(),
-    };
-    let mut raw_ptrs: Vec<*const AnyObject> = Vec::with_capacity(uuids.len());
-    for u in uuids {
-        let s = NSString::from_str(&u.to_string());
-        unsafe {
-            let cb: *mut AnyObject = msg_send![cbuuid_cls, UUIDWithString: &*s];
-            raw_ptrs.push(cb as *const AnyObject);
-        }
-    }
-    unsafe {
-        msg_send![nsarr_cls,
-            arrayWithObjects: raw_ptrs.as_ptr(),
-            count: raw_ptrs.len()]
-    }
-}
-
-/// Autoreleased `NSData` over a copy of `bytes`; valid for the synchronous
-/// CB call only.
-unsafe fn nsdata_from_slice(bytes: &[u8]) -> *mut AnyObject {
-    let cls = AnyClass::get("NSData").expect("NSData class must exist");
-    let ptr = bytes.as_ptr() as *const std::ffi::c_void;
-    let len = bytes.len();
-    unsafe { msg_send![cls, dataWithBytes: ptr, length: len] }
+/// Call inside `autoreleasepool`: the CBUUIDs autorelease.
+fn build_cbuuid_array(uuids: &[Uuid]) -> Retained<AnyObject> {
+    let owned: Vec<_> = uuids.iter().map(cbuuid).collect();
+    let refs: Vec<&AnyObject> = owned.iter().map(|u| &**u).collect();
+    nsarray(&refs)
 }
 
 unsafe fn find_service(peripheral: *mut AnyObject, uuid: Uuid) -> Option<*mut AnyObject> {
@@ -1205,6 +1153,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cbuuid_filter_holds_no_extra_retains() {
+        assert!(crate::apple_objc::tests::freed_on_drop(|| {
+            autoreleasepool(|_| vec![build_cbuuid_array(&[RATSPEAK_RX_UUID, RATSPEAK_TX_UUID])])
+        }));
+    }
+
+    #[test]
     fn expand_short_uuid_round_trip_16bit() {
         let u = expand_short_uuid("180D").expect("must parse");
         assert_eq!(
@@ -1231,7 +1186,7 @@ mod tests {
 
     #[test]
     fn pending_install_and_resolve_round_trip() {
-        let _ = pending().lock().unwrap().drain();
+        let _ = pending().lock_unpoisoned().drain();
         let mut rx = install_pending("test-addr", CallbackKind::Connect);
         resolve_pending("test-addr", CallbackKind::Connect, Ok(()));
         let got = rx.try_recv().unwrap();
@@ -1283,10 +1238,9 @@ mod tests {
 
     #[test]
     fn last_disconnect_reason_round_trip() {
-        let _ = last_disconnect_reason().lock().unwrap().drain();
+        let _ = last_disconnect_reason().lock_unpoisoned().drain();
         last_disconnect_reason()
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .insert("addr-x".into(), DisconnectReason::Rotation);
         let got = take_last_disconnect_reason("addr-x");
         assert_eq!(got, Some(DisconnectReason::Rotation));

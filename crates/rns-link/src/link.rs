@@ -125,7 +125,7 @@ pub enum RequestSendMode {
 /// Decode exactly one complete MessagePack value, rejecting trailing bytes.
 pub fn decode_single_value(packed: &[u8]) -> Option<rmpv::Value> {
     let mut cursor = std::io::Cursor::new(packed);
-    match rmpv::decode::read_value(&mut cursor) {
+    match rns_identity::msgpack::read_value(&mut cursor) {
         Ok(value) if cursor.position() as usize == packed.len() => Some(value),
         _ => None,
     }
@@ -693,7 +693,7 @@ impl Link {
             .decrypt(encrypted_data)
             .map_err(|_| HandshakeError::InvalidSignature)?;
 
-        let peer_rtt = rmpv::decode::read_value(&mut &plaintext[..])
+        let peer_rtt = rns_identity::msgpack::read_value(&mut &plaintext[..])
             .ok()
             .and_then(|value| match value {
                 rmpv::Value::Boolean(flag) => Some(f64::from(u8::from(flag))),
@@ -1100,7 +1100,7 @@ impl Link {
         let request_id = truncated_hash(plaintext);
 
         // Unpack msgpack array: [timestamp, path_hash, data]
-        let value = rmpv::decode::read_value(&mut &plaintext[..])
+        let value = rns_identity::msgpack::read_value(&mut &plaintext[..])
             .map_err(|_| LinkCryptoError::DecryptionFailed)?;
 
         let array = value.as_array().ok_or(LinkCryptoError::DecryptionFailed)?;
@@ -1231,7 +1231,7 @@ impl Link {
     pub fn parse_response_value(
         plaintext: &[u8],
     ) -> Result<([u8; 16], rmpv::Value), LinkCryptoError> {
-        let value = rmpv::decode::read_value(&mut &plaintext[..])
+        let value = rns_identity::msgpack::read_value(&mut &plaintext[..])
             .map_err(|_| LinkCryptoError::DecryptionFailed)?;
 
         let rmpv::Value::Array(mut array) = value else {
@@ -1282,7 +1282,7 @@ impl Link {
     ) -> Result<Duration, LinkCryptoError> {
         let plaintext = self.decrypt(encrypted_data)?;
 
-        let value = rmpv::decode::read_value(&mut &plaintext[..])
+        let value = rns_identity::msgpack::read_value(&mut &plaintext[..])
             .map_err(|_| LinkCryptoError::DecryptionFailed)?;
         let peer_rtt = value.as_f64().ok_or(LinkCryptoError::DecryptionFailed)?;
 
@@ -1656,13 +1656,19 @@ impl Link {
             }
             LinkState::Active => {
                 // One Link.py watchdog pass (Link.py): the keepalive
-                // and the STALE transition can happen together.
-                let send_keepalive = self.keepalive.should_send_keepalive_at(now);
+                // and the STALE transition can happen together. Link.py goes STALE
+                // on its first pass past the stale time, which runs up to a
+                // WATCHDOG_MAX_SLEEP late and sends any keepalive due by then.
+                let stale = self.keepalive.is_stale_at(now);
+                let send_keepalive = self.keepalive.should_send_keepalive_at(now)
+                    || (stale
+                        && now
+                            .checked_add(Duration::from_secs_f64(WATCHDOG_MAX_SLEEP))
+                            .is_some_and(|pass| self.keepalive.should_send_keepalive_at(pass)));
                 if send_keepalive {
                     self.keepalive.mark_keepalive_sent_at(now);
                 }
-                // Link.py's initiator only reaches STALE on a pass that also sends a keepalive.
-                if self.keepalive.is_stale_at(now) && (send_keepalive || !self.is_initiator) {
+                if stale {
                     self.state = LinkState::Stale;
                     self.stale_since = Some(now);
                     tracing::debug!(link_id = ?self.link_id, "link state -> Stale");
@@ -3693,8 +3699,8 @@ mod tests {
         }
     }
 
-    /// Link.py's initiator goes STALE only on a watchdog pass that also sends a
-    /// keepalive (Link.py), whatever the phase of a 1 s tick.
+    /// An idle initiator's STALE pass also carries its keepalive (Link.py),
+    /// whatever the phase of a 1 s tick.
     #[test]
     fn initiator_sends_a_keepalive_on_the_tick_it_goes_stale() {
         for phase_ms in [0u64, 300, 600, 900] {
@@ -3727,6 +3733,47 @@ mod tests {
                 }
             }
             assert_eq!(initiator.state, LinkState::Stale, "phase {phase_ms} ms");
+        }
+    }
+
+    /// A muted initiator keepalives on its own idle-outbound clock, out of phase
+    /// with the peer's last packet. It still goes STALE one stale time after that
+    /// packet (Link.py), not at its next keepalive up to an interval later.
+    #[test]
+    fn out_of_phase_initiator_goes_stale_one_stale_time_after_the_last_inbound() {
+        for (rtt_ms, offset_ms) in [(10u64, 100u64), (10, 2_500), (10, 4_900), (1_000, 150_000)] {
+            let (mut initiator, _, _) = make_active_link();
+            initiator
+                .keepalive
+                .update_from_rtt(Duration::from_millis(rtt_ms));
+            let interval = initiator.keepalive.keepalive_interval;
+            let stale_time = initiator
+                .keepalive
+                .stale_time
+                .mul_f64(1.0 + KEEPALIVE_SEND_MARGIN);
+            let base = Instant::now();
+            let vanished = base + interval * 4;
+            let keepalive_at = vanished - Duration::from_millis(offset_ms);
+            initiator.keepalive.activated_at = Some(base);
+            initiator.keepalive.last_inbound = vanished;
+            initiator.keepalive.last_outbound = Some(keepalive_at);
+            initiator.keepalive.last_keepalive_sent = Some(keepalive_at);
+            initiator.keepalive.last_proof = None;
+            let mut stale_after = None;
+            for n in 0..2_000u64 {
+                let now = vanished + Duration::from_millis(n * 1_000);
+                initiator.tick_at(now);
+                if initiator.state == LinkState::Stale {
+                    stale_after = Some(now - vanished);
+                    break;
+                }
+            }
+            let stale_after = stale_after.expect("initiator never went stale");
+            assert!(
+                stale_after >= stale_time && stale_after < stale_time + Duration::from_secs(1),
+                "rtt {rtt_ms} ms, keepalive {offset_ms} ms before the last inbound: \
+                 STALE {stale_after:?} after it, stale time {stale_time:?}"
+            );
         }
     }
 

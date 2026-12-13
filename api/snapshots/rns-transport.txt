@@ -17,6 +17,7 @@ pub async fn rns_transport::actor::PersistenceTrigger::request(&self) -> bool
 pub struct rns_transport::actor::RecentAnnounce
 pub rns_transport::actor::RecentAnnounce::app_data: core::option::Option<alloc::vec::Vec<u8>>
 pub rns_transport::actor::RecentAnnounce::dest_hash: [u8; 16]
+pub rns_transport::actor::RecentAnnounce::emitted: core::option::Option<u64>
 pub rns_transport::actor::RecentAnnounce::facts_known: bool
 pub rns_transport::actor::RecentAnnounce::hops: u8
 pub rns_transport::actor::RecentAnnounce::is_path_response: bool
@@ -83,6 +84,7 @@ pub rns_transport::background_egress::BackgroundRegistrationError::Duplicate
 pub struct rns_transport::background_egress::BackgroundAnnounceReceiver
 impl rns_transport::background_egress::BackgroundAnnounceReceiver
 pub fn rns_transport::background_egress::BackgroundAnnounceReceiver::has_offer(&self) -> bool
+pub async fn rns_transport::background_egress::BackgroundAnnounceReceiver::offered(&self)
 pub fn rns_transport::background_egress::BackgroundAnnounceReceiver::ordinary_is_empty(&self) -> bool
 pub fn rns_transport::background_egress::BackgroundAnnounceReceiver::register(&tokio::sync::mpsc::bounded::Sender<bytes::bytes::Bytes>) -> core::result::Result<Self, rns_transport::background_egress::BackgroundRegistrationError>
 pub fn rns_transport::background_egress::BackgroundAnnounceReceiver::retire_generation(&self)
@@ -733,6 +735,7 @@ pub fn rns_transport::hashlist::PacketHashlist::insert(&mut self, [u8; 32]) -> b
 pub fn rns_transport::hashlist::PacketHashlist::is_empty(&self) -> bool
 pub fn rns_transport::hashlist::PacketHashlist::len(&self) -> usize
 pub fn rns_transport::hashlist::PacketHashlist::load_from(&mut self, alloc::vec::Vec<[u8; 32]>)
+pub fn rns_transport::hashlist::PacketHashlist::max_size(&self) -> usize
 pub fn rns_transport::hashlist::PacketHashlist::new() -> Self
 pub fn rns_transport::hashlist::PacketHashlist::new_with_capacity(usize) -> Self
 pub fn rns_transport::hashlist::PacketHashlist::remove(&mut self, &[u8; 32])
@@ -1043,7 +1046,6 @@ pub rns_transport::messages::LinkEndpointSendResult::RoleMismatch
 pub rns_transport::messages::LinkEndpointSendResult::Sent
 pub rns_transport::messages::LinkEndpointSendResult::Terminated(rns_transport::messages::LinkEndpointTerminalReason)
 pub enum rns_transport::messages::LinkEndpointTerminalReason
-pub rns_transport::messages::LinkEndpointTerminalReason::EgressQueueExhausted
 pub rns_transport::messages::LinkEndpointTerminalReason::InterfaceClosed
 pub rns_transport::messages::LinkEndpointTerminalReason::InterfaceNotOutbound
 pub rns_transport::messages::LinkEndpointTerminalReason::InterfaceOffline
@@ -1265,6 +1267,7 @@ pub rns_transport::messages::TransportQuery::GetPathState::dest: [u8; 16]
 pub rns_transport::messages::TransportQuery::GetPathTable
 pub rns_transport::messages::TransportQuery::GetRateTable
 pub rns_transport::messages::TransportQuery::GetRecentAnnounces
+pub rns_transport::messages::TransportQuery::GetTableSizes
 pub rns_transport::messages::TransportQuery::GetTrafficTotals
 pub rns_transport::messages::TransportQuery::HaltInterface
 pub rns_transport::messages::TransportQuery::HaltInterface::id: rns_transport::messages::InterfaceId
@@ -1346,6 +1349,7 @@ pub rns_transport::messages::TransportQueryResponse::PathTable(alloc::vec::Vec<r
 pub rns_transport::messages::TransportQueryResponse::RateTable(alloc::vec::Vec<rns_transport::messages::RateTableRpcEntry>)
 pub rns_transport::messages::TransportQueryResponse::RecalledDestination(core::option::Option<rns_transport::messages::RecalledDestinationRpcEntry>)
 pub rns_transport::messages::TransportQueryResponse::StringResult(core::option::Option<alloc::string::String>)
+pub rns_transport::messages::TransportQueryResponse::TableSizes(rns_transport::messages::TableSizesRpcEntry)
 pub rns_transport::messages::TransportQueryResponse::TrafficTotals(rns_transport::messages::TrafficTotalsRpcEntry)
 pub struct rns_transport::messages::AnnounceHandlerEvent
 pub rns_transport::messages::AnnounceHandlerEvent::announce_packet_hash: [u8; 32]
@@ -1362,6 +1366,7 @@ pub struct rns_transport::messages::AnnounceHandlerId(_)
 #[non_exhaustive] pub struct rns_transport::messages::AnnounceRpcEntry
 pub rns_transport::messages::AnnounceRpcEntry::app_data: core::option::Option<alloc::vec::Vec<u8>>
 pub rns_transport::messages::AnnounceRpcEntry::dest_hash: [u8; 16]
+pub rns_transport::messages::AnnounceRpcEntry::emitted: core::option::Option<u64>
 pub rns_transport::messages::AnnounceRpcEntry::facts_known: bool
 pub rns_transport::messages::AnnounceRpcEntry::hops: u8
 pub rns_transport::messages::AnnounceRpcEntry::is_path_response: bool
@@ -1649,6 +1654,14 @@ pub rns_transport::messages::RecalledDestinationRpcEntry::ratchet: core::option:
 pub rns_transport::messages::RecalledDestinationRpcEntry::timestamp: f64
 impl core::default::Default for rns_transport::messages::RecalledDestinationRpcEntry
 pub fn rns_transport::messages::RecalledDestinationRpcEntry::default() -> Self
+#[non_exhaustive] pub struct rns_transport::messages::TableSizesRpcEntry
+pub rns_transport::messages::TableSizesRpcEntry::announce_table: usize
+pub rns_transport::messages::TableSizesRpcEntry::held_announces: usize
+pub rns_transport::messages::TableSizesRpcEntry::link_table: usize
+pub rns_transport::messages::TableSizesRpcEntry::packet_hashlist: usize
+pub rns_transport::messages::TableSizesRpcEntry::packet_hashlist_max: usize
+pub rns_transport::messages::TableSizesRpcEntry::path_table: usize
+pub rns_transport::messages::TableSizesRpcEntry::reverse_table: usize
 pub struct rns_transport::messages::TimerTick
 pub struct rns_transport::messages::TrackedReceiptRegistration
 pub rns_transport::messages::TrackedReceiptRegistration::destination_hash: [u8; 16]

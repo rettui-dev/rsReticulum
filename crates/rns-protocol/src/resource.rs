@@ -167,7 +167,8 @@ pub fn parse_hashmap_update(data: &[u8]) -> Result<([u8; 32], usize, Vec<u8>), R
     let mut resource_hash = [0u8; 32];
     resource_hash.copy_from_slice(&data[..32]);
 
-    let value = rmpv::decode::read_value(&mut &data[32..]).map_err(|_| ResourceError::Corrupt)?;
+    let value =
+        rns_link::msgpack::read_value(&mut &data[32..]).map_err(|_| ResourceError::Corrupt)?;
     let rmpv::Value::Array(items) = value else {
         return Err(ResourceError::Corrupt);
     };
@@ -567,6 +568,7 @@ pub struct InboundResource {
     pub sdu: usize,
     /// Metadata extracted at `assemble()` time when `flags.has_metadata` was set.
     pub metadata: Option<Vec<u8>>,
+    received_bytes: usize,
 }
 
 impl InboundResource {
@@ -646,12 +648,22 @@ impl InboundResource {
             map_hashes: initial_map_hashes,
             sdu: link_sdu.unwrap_or(SDU),
             metadata: None,
+            received_bytes: 0,
         })
     }
 
     /// Try to slot `data` into the current window by map-hash match. Returns
     /// true when the part was accepted into a previously-empty slot.
     pub fn receive_part(&mut self, data: Vec<u8>) -> bool {
+        // A sender slices exactly `total_size` bytes into parts; anything past
+        // that is a peer inflating its parts to the interface MTU.
+        let Some(received) = self
+            .received_bytes
+            .checked_add(data.len())
+            .filter(|received| *received <= self.total_size)
+        else {
+            return false;
+        };
         let mh = get_map_hash(&data, &self.random_hash);
 
         tracing::trace!(
@@ -681,6 +693,7 @@ impl InboundResource {
         for i in search_start..search_end {
             if i < self.map_hashes.len() && self.map_hashes[i] == mh && self.parts[i].is_none() {
                 self.parts[i] = Some(data);
+                self.received_bytes = received;
                 self.update_consecutive();
                 return true;
             }
@@ -1149,13 +1162,18 @@ impl LazyMultiSegmentOutbound {
 
 /// Collect independently verified Resource segments in order. Use
 /// `set_segment` with `assemble_segment`, or pass already verified payloads to
-/// `set_segment_data`. `reassemble` concatenates those payloads; it does not
-/// recompute or verify `original_hash` or impose a total byte limit.
+/// `set_segment_data`. Payloads that arrive in order are appended to one
+/// buffer at once; `take_reassembled` returns it. Neither recomputes or
+/// verifies `original_hash`.
 pub struct MultiSegmentInbound {
     pub original_hash: [u8; 32],
     pub total_segments: usize,
     pub segments: Vec<Option<InboundResource>>,
+    /// Payloads that arrived ahead of a missing segment, by 0-based index.
     pub assembled_segments: Vec<Option<Vec<u8>>>,
+    /// Segments `1..=assembled_through`, concatenated.
+    pub assembled: Vec<u8>,
+    pub assembled_through: usize,
     pub data_size: usize,
     /// First metadata supplied through `set_metadata`. Outbound constructors
     /// can attach metadata to the first segment; the owner must carry it here
@@ -1174,6 +1192,8 @@ impl MultiSegmentInbound {
             total_segments,
             segments: Vec::new(),
             assembled_segments: Vec::new(),
+            assembled: Vec::new(),
+            assembled_through: 0,
             data_size: 0,
             metadata: None,
             size_bound: None,
@@ -1215,10 +1235,40 @@ impl MultiSegmentInbound {
         let idx = segment_index - 1;
         if let Some(Some(resource)) = self.segments.get_mut(idx) {
             let data = resource.assemble(decrypt_fn)?;
-            *Self::slot(&mut self.assembled_segments, idx) = Some(data);
+            self.store(idx, data);
             Ok(())
         } else {
             Err(ResourceError::Incomplete)
+        }
+    }
+
+    fn has_segment(&self, idx: usize) -> bool {
+        idx < self.assembled_through || matches!(self.assembled_segments.get(idx), Some(Some(_)))
+    }
+
+    /// Append the payload when it is next in order, then any parked payloads
+    /// it unblocks; otherwise park it.
+    fn store(&mut self, idx: usize, data: Vec<u8>) {
+        if idx < self.assembled_through {
+            return;
+        }
+        if idx > self.assembled_through {
+            *Self::slot(&mut self.assembled_segments, idx) = Some(data);
+            return;
+        }
+        let mut next = Some(data);
+        while let Some(data) = next.take() {
+            // Grown as data arrives, never from the peer's segment count.
+            if self.assembled_through == 0 {
+                self.assembled = data;
+            } else {
+                self.assembled.extend_from_slice(&data);
+            }
+            self.assembled_through += 1;
+            next = self
+                .assembled_segments
+                .get_mut(self.assembled_through)
+                .and_then(Option::take);
         }
     }
 
@@ -1238,12 +1288,11 @@ impl MultiSegmentInbound {
         if self.size_bound.is_some_and(|bound| data_size > bound) {
             return Err(ResourceError::TooLarge);
         }
-        let slot = Self::slot(&mut self.assembled_segments, segment_index - 1);
-        if slot.is_some() {
+        if self.has_segment(segment_index - 1) {
             return Err(ResourceError::DuplicateSegment);
         }
         self.data_size = data_size;
-        *slot = Some(data);
+        self.store(segment_index - 1, data);
         Ok(())
     }
 
@@ -1258,23 +1307,31 @@ impl MultiSegmentInbound {
         self.assembled_count() == self.total_segments
     }
 
-    /// Concatenate every assembled segment into the original payload.
+    /// A copy of the original payload. [`Self::take_reassembled`] moves it.
     pub fn reassemble(&self) -> Result<Vec<u8>, ResourceError> {
         if !self.is_complete() {
             return Err(ResourceError::Incomplete);
         }
-        let mut result = Vec::new();
-        for seg in &self.assembled_segments {
-            result.extend_from_slice(seg.as_ref().ok_or(ResourceError::Incomplete)?);
+        Ok(self.assembled.clone())
+    }
+
+    /// Move out the original payload, leaving this collector empty.
+    pub fn take_reassembled(&mut self) -> Result<Vec<u8>, ResourceError> {
+        if !self.is_complete() {
+            return Err(ResourceError::Incomplete);
         }
-        Ok(result)
+        let mut payload = std::mem::take(&mut self.assembled);
+        payload.shrink_to_fit();
+        Ok(payload)
     }
 
     pub fn assembled_count(&self) -> usize {
-        self.assembled_segments
-            .iter()
-            .filter(|s| s.is_some())
-            .count()
+        self.assembled_through
+            + self
+                .assembled_segments
+                .iter()
+                .filter(|s| s.is_some())
+                .count()
     }
 
     /// Fraction of segments assembled so far, in `0.0..=1.0`.
@@ -2962,6 +3019,50 @@ mod tests {
     }
 
     #[test]
+    fn test_inbound_refuses_parts_past_advertised_transfer_size() {
+        // A peer advertises a tiny transfer, then sends MTU-sized parts whose
+        // map hashes it computed itself.
+        let random_hash = [7u8; RANDOM_HASH_SIZE];
+        let parts: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 64 * 1024]).collect();
+        let map_hashes = parts
+            .iter()
+            .map(|part| get_map_hash(part, &random_hash))
+            .collect();
+        let mut inbound = InboundResource::new(
+            parts.len(),
+            128,
+            1,
+            random_hash,
+            [0u8; 32],
+            ResourceFlags::default(),
+            map_hashes,
+        )
+        .unwrap();
+        for part in parts {
+            assert!(!inbound.receive_part(part));
+        }
+        assert!(inbound.parts.iter().all(Option::is_none));
+
+        // Parts summing to exactly the transfer size still complete.
+        let data: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
+        let outbound = OutboundResource::new(data.clone(), false, None).unwrap();
+        let mut inbound = InboundResource::new(
+            outbound.num_parts(),
+            outbound.total_size,
+            data.len(),
+            outbound.random_hash,
+            outbound.resource_hash,
+            ResourceFlags::default(),
+            outbound.map_hashes.clone(),
+        )
+        .unwrap();
+        for part in &outbound.parts {
+            assert!(inbound.receive_part(part.clone()));
+        }
+        assert_eq!(inbound.assemble(None).unwrap(), data);
+    }
+
+    #[test]
     fn test_proof_validation() {
         let data = b"Proof test data".to_vec();
         let mut outbound = OutboundResource::new(data.clone(), false, None).unwrap();
@@ -4438,6 +4539,32 @@ mod tests {
         let blob = inbound.reassemble().unwrap();
         assert_eq!(&blob[..4], &[0xAA; 4]);
         assert_eq!(&blob[4..], &[0xCC; 4]);
+    }
+
+    /// In-order payloads join one buffer as they arrive; a later one waits for
+    /// the gap, and a repeat of either is refused.
+    #[test]
+    fn multi_segment_payloads_join_in_order_as_they_arrive() {
+        let mut inbound = MultiSegmentInbound::new(3, [0x11; 32]);
+        inbound.set_segment_data(1, vec![1; 4]).unwrap();
+        assert_eq!(inbound.assembled, [1; 4]);
+        inbound.set_segment_data(3, vec![3; 2]).unwrap();
+        assert_eq!(inbound.assembled_count(), 2);
+        assert!(matches!(
+            inbound.set_segment_data(1, vec![9]),
+            Err(ResourceError::DuplicateSegment)
+        ));
+        assert!(matches!(
+            inbound.set_segment_data(3, vec![9]),
+            Err(ResourceError::DuplicateSegment)
+        ));
+        assert!(inbound.take_reassembled().is_err());
+        inbound.set_segment_data(2, vec![2; 4]).unwrap();
+        assert!(inbound.assembled_segments.iter().all(Option::is_none));
+        assert_eq!(
+            inbound.take_reassembled().unwrap(),
+            [vec![1; 4], vec![2; 4], vec![3; 2]].concat()
+        );
     }
 
     /// Out-of-range indices (`0` and `> total_segments`) must surface as
