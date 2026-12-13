@@ -950,6 +950,18 @@ impl std::fmt::Debug for RequestOutcome {
     }
 }
 
+/// Pack NomadNet / rncp-compatible Resource filename metadata:
+/// msgpack map `{"name": <utf-8 path as Binary>}`.
+pub fn pack_file_name_metadata(file_name: &str) -> Vec<u8> {
+    let entries = vec![(
+        rmpv::Value::String(rmpv::Utf8String::from("name")),
+        rmpv::Value::Binary(file_name.as_bytes().to_vec()),
+    )];
+    let mut buf = Vec::new();
+    let _ = rmpv::encode::write_value(&mut buf, &rmpv::Value::Map(entries));
+    buf
+}
+
 /// Context for a per-path Destination request handler. `remote_identity`
 /// comes from verified LinkIdentify, when present; the registered `AllowPolicy`
 /// is applied separately. `requested_at` is the sender's timestamp, not a

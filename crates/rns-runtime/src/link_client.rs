@@ -63,6 +63,17 @@ pub enum RequestFailure {
     LinkClosed(Option<CloseReason>),
 }
 
+/// Successful Link request response.
+///
+/// Ordinary replies carry packed response bytes in [`Self::data`] with
+/// [`Self::metadata`] unset. NomadNet `/file/...` replies are response Resources
+/// whose payload is raw file bytes plus optional msgpack filename metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkQueryResponse {
+    pub data: Vec<u8>,
+    pub metadata: Option<Vec<u8>>,
+}
+
 #[derive(Clone)]
 pub struct LinkClient {
     transport_tx: mpsc::Sender<TransportMessage>,
@@ -105,6 +116,22 @@ impl LinkClient {
         hops: u8,
         overall_timeout: Duration,
     ) -> Result<Vec<u8>, LinkClientError> {
+        self.query_response(remote_transport_hash, app_name, path, payload, hops, overall_timeout)
+            .await
+            .map(|response| response.data)
+    }
+
+    /// Like [`Self::query`], and also returns the Resource metadata of a file
+    /// response (NomadNet `/file/...`).
+    pub async fn query_response(
+        &self,
+        remote_transport_hash: [u8; 16],
+        app_name: &str,
+        path: &str,
+        payload: Vec<u8>,
+        hops: u8,
+        overall_timeout: Duration,
+    ) -> Result<LinkQueryResponse, LinkClientError> {
         let started = Instant::now();
         let deadline = started
             .checked_add(overall_timeout)
@@ -326,7 +353,7 @@ async fn wait_for_response(
     request_id: [u8; 16],
     deadline: Duration,
     req_timeout: Duration,
-) -> Result<Vec<u8>, LinkClientError> {
+) -> Result<LinkQueryResponse, LinkClientError> {
     // The request timeout, capped by the overall deadline, applies until a
     // response Resource is accepted;
     // after that the Resource watchdog ends a stalled transfer (Link.py).
@@ -338,6 +365,7 @@ async fn wait_for_response(
     // Split response: segment payloads in order, file metadata flag of segment 1.
     let mut split_response: Vec<u8> = Vec::new();
     let mut segments: HashMap<[u8; 32], (usize, usize, bool)> = HashMap::new();
+    let mut file_metadata: Option<Vec<u8>> = None;
     let mut completed_segments = 0usize;
     let mut receiving = false;
     {
@@ -407,7 +435,10 @@ async fn wait_for_response(
                             match link.handle_response(body) {
                                 Ok((id, response_data)) => {
                                     if id == request_id {
-                                        return Ok(response_data);
+                                        return Ok(LinkQueryResponse {
+                                            data: response_data,
+                                            metadata: None,
+                                        });
                                     }
                                 }
                                 Err(e) => {
@@ -551,7 +582,7 @@ async fn wait_for_response(
                             }
 
                             if let Some(rh) = completed_rh {
-                                let (assembled, proof) = {
+                                let (assembled, proof, metadata) = {
                                     let transfer =
                                         inbound_resources.get_mut(&rh).ok_or_else(|| {
                                             LinkClientError::UnexpectedResponse(
@@ -570,11 +601,13 @@ async fn wait_for_response(
                                             },
                                         )
                                     };
-                                    transfer.complete(Some(&decrypt_fn)).map_err(|e| {
-                                        LinkClientError::UnexpectedResponse(format!(
-                                            "resource assemble: {e:?}"
-                                        ))
-                                    })?
+                                    let (assembled, proof) =
+                                        transfer.complete(Some(&decrypt_fn)).map_err(|e| {
+                                            LinkClientError::UnexpectedResponse(format!(
+                                                "resource assemble: {e:?}"
+                                            ))
+                                        })?;
+                                    (assembled, proof, transfer.resource.metadata.clone())
                                 };
 
                                 send_link_proof(transport_tx, link_id, &proof).await?;
@@ -588,6 +621,10 @@ async fn wait_for_response(
                                         "response exceeds the in-memory limit".into(),
                                     ));
                                 }
+                                // Only segment 1 carries the metadata.
+                                if metadata.is_some() {
+                                    file_metadata = metadata;
+                                }
                                 split_response.extend_from_slice(&assembled);
                                 completed_segments = segment_index;
                                 if segment_index < total_segments {
@@ -598,12 +635,18 @@ async fn wait_for_response(
                                 // Link.response_resource_concluded: metadata marks a file response.
                                 if file_response {
                                     link.deliver_response_data(&request_id, Vec::new());
-                                    return Ok(assembled);
+                                    return Ok(LinkQueryResponse {
+                                        data: assembled,
+                                        metadata: file_metadata,
+                                    });
                                 }
                                 match link.handle_response_plaintext(&assembled) {
                                     Ok((id, response_data)) => {
                                         if id == request_id {
-                                            return Ok(response_data);
+                                            return Ok(LinkQueryResponse {
+                                                data: response_data,
+                                                metadata: None,
+                                            });
                                         }
                                     }
                                     Err(e) => {
